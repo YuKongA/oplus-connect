@@ -1,4 +1,4 @@
-use crate::cast_input;
+use crate::cast_input::{self, InputFrame};
 use crate::cast_media::VideoFrame;
 use crate::cast_session::InputSender;
 use gpui_kit::component::Icon;
@@ -30,7 +30,7 @@ impl WheelState {
         self.budget.abs() >= 1.0
     }
 
-    fn take_step(&mut self) -> Option<Vec<u8>> {
+    fn take_step(&mut self) -> Option<InputFrame> {
         if !self.has_step() {
             return None;
         }
@@ -109,7 +109,7 @@ impl CastWindow {
         let input = self.input.as_ref();
         self.keyboard.release(|frame| {
             if let Some(input) = input {
-                let _ = input.send(frame.to_vec());
+                let _ = input.send(frame);
             }
         });
         self.last_pointer = None;
@@ -165,7 +165,7 @@ impl CastWindow {
             pressed,
             |frame| {
                 if let Some(input) = input {
-                    let _ = input.send(frame.to_vec());
+                    let _ = input.send(frame);
                 }
             },
         );
@@ -198,7 +198,7 @@ impl CastWindow {
         self.send(cast_input::touch(action, x, y, self.size.0, self.size.1));
     }
 
-    fn send(&self, frame: Vec<u8>) {
+    fn send(&self, frame: InputFrame) {
         if let Some(input) = &self.input {
             let _ = input.send(frame);
         }
@@ -219,8 +219,8 @@ impl CastWindow {
     /// Press and release once with an Android navigation keycode.
     fn send_nav_key(&self, keycode: u8) {
         let Some(input) = &self.input else { return };
-        let _ = input.send(cast_input::key(keycode, 0, true).to_vec());
-        let _ = input.send(cast_input::key(keycode, 0, false).to_vec());
+        let _ = input.send(cast_input::key(keycode.into(), 0, true));
+        let _ = input.send(cast_input::key(keycode.into(), 0, false));
     }
 
     /// Bottom bar split into three equal, fully clickable thirds.
@@ -443,7 +443,7 @@ impl Render for CastWindow {
                             let input = this.input.as_ref();
                             this.keyboard.modifiers_changed(meta, |frame| {
                                 if let Some(input) = input {
-                                    let _ = input.send(frame.to_vec());
+                                    let _ = input.send(frame);
                                 }
                             });
                         },

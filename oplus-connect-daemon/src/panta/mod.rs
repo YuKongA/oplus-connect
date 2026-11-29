@@ -1639,8 +1639,8 @@ pub fn show_desktop_notification(
     }
 }
 
-/// Extracts `(topic, key)` from a decrypted `msg_normal_topic_data` frame.
-pub fn kv_message(body: &[u8]) -> Option<(String, String)> {
+/// Extracts `(topic, key, value)` from a decrypted `msg_normal_topic_data` frame.
+pub fn kv_message(body: &[u8]) -> Option<(String, String, serde_json::Value)> {
     let start = payload_json_start(body)?;
     let value: serde_json::Value = serde_json::from_slice(&body[start..]).ok()?;
     if value["dbs_msg_type"] != "msg_normal_topic_data" {
@@ -1650,10 +1650,22 @@ pub fn kv_message(body: &[u8]) -> Option<(String, String)> {
         .as_str()?
         .to_string();
     let payload = value["dbs_msg_payload"].as_str()?;
-    let inner: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let mut inner: serde_json::Value = serde_json::from_str(payload).ok()?;
     let key = inner["key"].as_str()?.to_string();
-    Some((topic, key))
+    Some((topic, key, inner["value"].take()))
 }
+
+fn cast_lock_update(value: &serde_json::Value) -> Option<(Option<bool>, bool)> {
+    let status: serde_json::Value = serde_json::from_str(value.as_str()?).ok()?;
+    let locked = match status["Lock_Status"].as_str() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    };
+    let cover = status.get("Lock_Cover").is_some();
+    (locked.is_some() || cover).then_some((locked, cover))
+}
+
 fn tablet_share_request(body: &[u8], device_id: Option<[u8; 6]>, category: u8) -> Option<String> {
     let device_id = device_id.filter(|_| category == 10)?;
     let start = payload_json_start(body)?;
@@ -3085,7 +3097,15 @@ async fn run_session<F, Fut>(
                                             peer
                                         );
                                     }
-                                    if let Some((topic, key)) = kv_message(&plain) {
+                                    if let Some((topic, key, value)) = kv_message(&plain) {
+                                        if topic == "Oplus_Cast"
+                                            && key == "SyncLockStatus"
+                                            && peer_device_id == authenticated_device_id
+                                            && let Some(controller) = cast_controller.as_mut()
+                                            && let Some((locked, cover)) = cast_lock_update(&value)
+                                        {
+                                            controller.sync_lock(locked, cover);
+                                        }
                                         if topic == "Oplus_MacConnect"
                                             && key == "screen_synergy"
                                             && peer_device_id == authenticated_device_id
@@ -3543,16 +3563,48 @@ mod tests {
     use super::*;
 
     // Preserve the received field order instead of relying on map ordering.
-    fn framed_topic_message(key: &str, value: serde_json::Value) -> Vec<u8> {
+    fn framed_topic_message_on(topic: &str, key: &str, value: serde_json::Value) -> Vec<u8> {
         let payload = serde_json::json!({"key": key, "value": value.to_string()}).to_string();
         let envelope = format!(
-            r#"{{"dbs_msg_type":"msg_normal_topic_data","dbs_msg_topic":{{"dbs_topic_name":"Oplus_MacConnect","extra":{}}},"dbs_msg_payload":{}}}"#,
+            r#"{{"dbs_msg_type":"msg_normal_topic_data","dbs_msg_topic":{{"dbs_topic_name":"{topic}","extra":{}}},"dbs_msg_payload":{}}}"#,
             serde_json::to_string("a \"{}\" and \\ slash").unwrap(),
             serde_json::to_string(&payload).unwrap()
         );
         let mut body = b"\0{header \"dbs_msg_payload\" \\\" {noise".to_vec();
         body.extend_from_slice(envelope.as_bytes());
         body
+    }
+
+    fn framed_topic_message(key: &str, value: serde_json::Value) -> Vec<u8> {
+        framed_topic_message_on("Oplus_MacConnect", key, value)
+    }
+
+    #[test]
+    fn cast_lock_status_accepts_partial_updates_without_treating_unknown_as_unlock() {
+        for (payload, expected) in [
+            (
+                serde_json::json!({"Lock_Pwd":"6","Lock_Cover":"1"}),
+                Some((None, true)),
+            ),
+            (
+                serde_json::json!({"Lock_Status":"1"}),
+                Some((Some(true), false)),
+            ),
+            (
+                serde_json::json!({"Lock_Status":"0"}),
+                Some((Some(false), false)),
+            ),
+            (serde_json::json!({"Lock_Status":"unknown"}), None),
+        ] {
+            let frame = framed_topic_message_on("Oplus_Cast", "SyncLockStatus", payload);
+            let (topic, key, value) = kv_message(&frame).unwrap();
+            assert_eq!(
+                (topic.as_str(), key.as_str()),
+                ("Oplus_Cast", "SyncLockStatus")
+            );
+            assert_eq!(cast_lock_update(&value), expected);
+        }
+        assert_eq!(cast_lock_update(&serde_json::json!("{broken")), None);
     }
 
     #[test]
@@ -3563,7 +3615,7 @@ mod tests {
             serde_json::json!({"phoneStartMirror": true, "phoneCastMode": "0", "note": "quote \" and slash \\ { }"}),
         );
         assert_eq!(
-            kv_message(&phone),
+            kv_message(&phone).map(|(topic, key, _)| (topic, key)),
             Some(("Oplus_MacConnect".into(), "phone_start_mirror".into()))
         );
         let event: serde_json::Value =
@@ -3576,7 +3628,7 @@ mod tests {
         let tablet =
             framed_topic_message("screen_synergy", serde_json::json!({"screenShareMode": 2}));
         assert_eq!(
-            kv_message(&tablet),
+            kv_message(&tablet).map(|(topic, key, _)| (topic, key)),
             Some(("Oplus_MacConnect".into(), "screen_synergy".into()))
         );
         let event: serde_json::Value =
@@ -3597,7 +3649,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            kv_message(&notification),
+            kv_message(&notification).map(|(topic, key, _)| (topic, key)),
             Some((
                 "Oplus_MacConnect".into(),
                 "HeySynergy_Notification_Add".into()

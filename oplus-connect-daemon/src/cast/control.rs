@@ -1,7 +1,7 @@
 //! Explicit cast startup and private signaling control on an authenticated Panta bus.
 use crate::cast::server::{IncomingMessage, Server, ServerConfig, SessionStatus};
 use crate::panta;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -72,11 +72,20 @@ impl Drop for BusLease {
     }
 }
 
+/// Latest state for one cast session. A sequence number preserves cover updates
+/// across status polls while the reverse-control channel is still negotiating.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CastLockStatus {
+    pub locked: bool,
+    pub wake_request: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CastStatusInfo {
     pub device_id: String,
     pub local_addr: Option<SocketAddr>,
     pub status: Option<SessionStatus>,
+    pub lock: CastLockStatus,
 }
 
 pub struct StartPublication {
@@ -92,6 +101,8 @@ pub struct Controller {
     peer_ip: IpAddr,
     local_ip: IpAddr,
     server: Option<Server>,
+    lock: CastLockStatus,
+    wake_sequence: u64,
 }
 
 impl CastRegistry {
@@ -127,6 +138,8 @@ impl CastRegistry {
             peer_ip,
             local_ip,
             server: None,
+            lock: CastLockStatus::default(),
+            wake_sequence: 0,
         })
     }
 
@@ -255,11 +268,30 @@ impl Controller {
             device_id: self.device_id.clone(),
             local_addr: self.server.as_ref().map(Server::local_addr),
             status: self.server.as_ref().map(Server::status),
+            lock: self.lock,
         }
+    }
+
+    pub(crate) fn sync_lock(&mut self, locked: Option<bool>, cover: bool) {
+        if self.server.is_none() {
+            return;
+        }
+        if let Some(locked) = locked {
+            self.lock.locked = locked;
+        }
+        if locked == Some(false) {
+            self.lock.wake_request = None;
+        } else if cover {
+            self.wake_sequence += 1;
+            self.lock.wake_request = Some(self.wake_sequence);
+        }
+        tracing::debug!(device_id = %self.device_id, lock = ?self.lock, "cast lock status updated");
     }
 
     pub async fn stop(&mut self) -> Result<(), String> {
         let mut server = self.server.take().ok_or("cast session is not active")?;
+        self.lock = CastLockStatus::default();
+        self.wake_sequence = 0;
         server.shutdown().await;
         Ok(())
     }
@@ -361,6 +393,37 @@ mod tests {
         let mut controller = registry.register_bus("phone", ip, ip).unwrap();
         assert!(controller.receive(1, 1).is_err());
         assert!(controller.send(1, json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lock_status_is_preserved_until_unlock_and_cleared_on_stop() {
+        let registry = CastRegistry::new();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut controller = registry.register_bus("phone", ip, ip).unwrap();
+        controller.sync_lock(Some(true), true);
+        assert_eq!(
+            controller.start().await.unwrap().info.lock,
+            CastLockStatus::default()
+        );
+
+        controller.sync_lock(None, true);
+        let first_wake = controller.status().lock.wake_request;
+        assert!(first_wake.is_some());
+        controller.sync_lock(Some(true), false);
+        assert!(controller.status().lock.locked);
+        assert_eq!(controller.status().lock.wake_request, first_wake);
+
+        controller.sync_lock(Some(false), false);
+        assert_eq!(controller.status().lock, CastLockStatus::default());
+        controller.sync_lock(Some(true), true);
+        assert_ne!(controller.status().lock.wake_request, first_wake);
+        assert!(controller.status().lock.locked);
+        controller.stop().await.unwrap();
+        assert_eq!(
+            controller.start().await.unwrap().info.lock,
+            CastLockStatus::default()
+        );
+        controller.stop().await.unwrap();
     }
 
     #[test]

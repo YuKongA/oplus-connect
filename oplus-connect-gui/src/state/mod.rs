@@ -7,6 +7,7 @@ use gpui_kit::SharedString;
 use history_list::HistoryList;
 
 use chrono::{DateTime, Local};
+use oplus_connect_daemon::cast::control::CastLockStatus;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -125,6 +126,8 @@ pub struct CastStatus {
     pub device_id: String,
     pub local_addr: Option<std::net::SocketAddr>,
     pub status: Option<CastSessionStatus>,
+    #[serde(default)]
+    pub lock: CastLockStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

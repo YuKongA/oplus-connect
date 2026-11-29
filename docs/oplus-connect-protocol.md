@@ -1047,7 +1047,7 @@ Panta 追加 `Oplus_Cast` topic 后，先发送带实际监听地址、端口和
 | 路径 | 请求字段 | 行为 |
 | --- | --- | --- |
 | `/cast/start` | device_id | 绑定动态端口并完成 Panta 通告；返回不表示有画面 |
-| `/cast/status` | device_id | 返回 local_addr、status.state、connection_ids、last_error；未启动时地址/status 为 null |
+| `/cast/status` | device_id | 返回 local_addr、status.state、connection_ids、last_error 及当前会话的 `lock` 状态；未启动时地址/status 为 null |
 | `/cast/stop` | device_id | 关闭全部 TCP 连接/监听，发送 screen_cast_disconnect，撤销 cast topic |
 | `/cast/send` | device_id、connection_id、payload（JSON 对象） | 将内层信令封装为 cmd=send/msg=JSON 字符串，加密写入指定 TCP 连接 |
 | `/cast/receive` | device_id、connection_id、max（可选，1..32） | 非阻塞批量收取；返回 payloads，默认单条模式同时保留 payload |
@@ -1098,11 +1098,21 @@ height=0），再转发实际生成的 offer/ICE。请求值不等于实际画�
 `resize` 窗口。关闭窗口等同于停止投屏（`on_window_closed` 在下一轮 effect 里处理，
 避免重入更新 `RootView`）。具体数值：720×1560 是示例手机的实际结果，不再是常量。
 
-**反控（UIBC over DataChannel）**：触摸载荷 34 字节、按键载荷 24 字节、滚轮载荷
-31 字节，发送时均追加 8 字节大端毫秒时间戳，线上长度分别为 42/32/39 字节。
-手机原生层移除时间戳后交给 Java 解析器；载荷以 `81 03 01 07` 开头，
-eventType 为 2（触摸）、0（按键）、3（滚轮）。触摸坐标空间与显示帧尺寸一致，
-尾部携带 `width u16/height u16/deviceId u32`，手机再映射到实际屏幕。
+**反控（UIBC over DataChannel）**：触摸载荷 34 字节、按键载荷 20 字节、滚轮载荷
+31 字节，发送时均追加 8 字节大端毫秒时间戳，线上长度分别为 42/28/39 字节。
+手机原生层移除时间戳后交给 Java 解析器。载荷以 `81 03 01 07` 开头，
+事件类别为 2（触摸）、0（按键）、3（滚轮）。三种载荷均以大端 `displayId u32`
+结尾，触摸的 `displayId` 前还有坐标空间 `width u16/height u16`。按键帧头以
+`00 0e` 声明 14 字节帧体，依次为 `class u8`、`action u8`、`keyCode u32`、
+`meta u32`、`displayId u32`，多字节字段均为大端。
+
+手机通过 Panta `Oplus_Cast` topic 的 `SyncLockStatus` 同步锁屏状态，`value`
+为 JSON 字符串。`Lock_Status:"1"` 将输入路由到锁屏显示 `996` 并跳过鼠标悬停，
+`Lock_Status:"0"` 恢复默认显示 `0`。仅含 `Lock_Cover` 的更新保留原锁屏状态。
+启用键鼠反控且收到遮罩通知时，向显示 `996` 发送 `keyCode=338`，按下后约 100 ms 抬起。SDP
+确认视频 peer 后，其数据通道就绪即可亮屏，无需等待首帧。解锁或结束投屏会清除
+待处理的亮屏请求。
+
 已实现：左键点击/拖拽、悬停（`ACTION_HOVER_MOVE`）、滚轮（累积预算、每 16 ms
 发 1 单位，避免"一格跳到底"）、键盘（Android keycode + meta，组合键会先补发
 Ctrl/Shift/Alt 的按下事件）。节流规则：`MOVE`/`HOVER` 位置未变或 <16 ms 丢弃，
@@ -1139,9 +1149,10 @@ Panta 主循环直接等待各控制器的命令队列，避免跨设备共享�
 投屏生效），编码方式用 `Select` 选择 H.264/H.265（默认 H.265）。设置持久化到
 `oppo-connect/cast-settings.json`。
 
-音频与编码偏好在会话启动时快照，重连 peer 沿用同一配置。输入只路由到实际出画且
-数据通道就绪的 peer；停用输入、失焦或关闭窗口会释放按键和触摸。队列有界，
-输入过载/传输失效会终止会话，避免静默丢失抬起事件。设置通过临时文件原子替换保存。
+音频与编码偏好在会话启动时快照，重连 peer 沿用同一配置。普通键鼠输入路由到实际出画且
+数据通道就绪的 peer。锁屏状态切换时，已按下的按键和拖动手势沿用按下时的显示，直至抬起。
+停用输入、失焦或关闭窗口会释放按键和触摸。队列有界，输入过载或传输失效会终止会话，
+避免静默丢失抬起事件。设置通过临时文件原子替换保存。
 
 **已知限制**：中文输入尚未实现，需要进一步验证 IME 提交文本与手机输入通道的对接；
 不能将“没有已接入的文本路径”归因为 GPUI 无 IME 能力。右键未实现；

@@ -1,14 +1,16 @@
 //! GUI-owned cast lifecycle. Only signaling crosses IPC; decoded frames are
 //! handed to the GPUI cast window, which sizes itself from the phone's own
 //! resolution.
+use crate::cast_input::{InputFrame, InputRouter};
 use crate::cast_media::{
-    FrameSender, MediaEvent, MediaReceiver, ReceiverConfig, SignalingMessage, probe_config,
-    spawn_receiver,
+    FrameSender, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig, SignalingMessage,
+    probe_config, spawn_receiver,
 };
 use crate::client::CastRequestRejected;
 use crate::client::DaemonClient;
 use crate::state::{CastEvent, CastIncoming, CastPhase};
 use anyhow::{Context, Result, anyhow};
+use oplus_connect_daemon::cast::control::CastLockStatus;
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use tokio::sync::{mpsc, watch};
@@ -54,15 +56,15 @@ const INPUT_CAPACITY: usize = 128;
 /// losing a release and leaving a key or touch held on the phone.
 #[derive(Clone)]
 pub struct InputSender {
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::Sender<InputFrame>,
     cancel: watch::Sender<bool>,
 }
 
 impl InputSender {
     pub fn send(
         &self,
-        frame: Vec<u8>,
-    ) -> std::result::Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        frame: InputFrame,
+    ) -> std::result::Result<(), mpsc::error::TrySendError<InputFrame>> {
         if self.is_closed() {
             return Err(mpsc::error::TrySendError::Closed(frame));
         }
@@ -130,7 +132,7 @@ async fn run_session(
     device_id: &str,
     events: &mpsc::Sender<CastEvent>,
     frames: &FrameSender,
-    inputs: mpsc::Receiver<Vec<u8>>,
+    inputs: mpsc::Receiver<InputFrame>,
     config: ReceiverConfig,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -182,14 +184,71 @@ struct Peer {
     cancel: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     dimensions: Option<(u32, u32)>,
-    input_ready: bool,
-    inputs: mpsc::Sender<Vec<u8>>,
+    input_status: PeerInputStatus,
+    // Losing a used channel can strand a release, even before the first picture.
+    input_used: bool,
+    inputs: mpsc::Sender<MediaInput>,
+}
+
+impl Peer {
+    fn queue_input(&mut self, input: MediaInput) -> Result<()> {
+        self.inputs
+            .try_send(input)
+            .map_err(|_| anyhow!("键鼠反控队列已满或通道已关闭"))?;
+        self.input_used = true;
+        Ok(())
+    }
+
+    fn update_input_status(&mut self, status: PeerInputStatus) -> Result<()> {
+        self.input_status = status;
+        if self.input_used && !status.ready {
+            return Err(anyhow!("键鼠反控通道已关闭"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PeerInputStatus {
+    ready: bool,
+    sends_video: bool,
 }
 
 enum PeerEvent {
     Displaying(u64, u32, u32),
-    InputReady(u64, bool),
+    InputStatus(u64, PeerInputStatus),
     Ended(u64, Result<()>),
+}
+
+fn queue_wake(
+    request: Option<u64>,
+    handled: &mut Option<u64>,
+    input_enabled: bool,
+    displayed: Option<u64>,
+    peers: &mut HashMap<u64, Peer>,
+) -> Result<()> {
+    let Some(request) = request.filter(|request| Some(*request) != *handled) else {
+        return Ok(());
+    };
+    if input_enabled {
+        let ready_video = |peer: &Peer| peer.input_status.ready && peer.input_status.sends_video;
+        // When there is no picture yet, use SDP to exclude audio peers. Once
+        // a peer owns the picture, keep wake and ordinary input on that peer.
+        let target = match displayed {
+            Some(id) => peers.get_mut(&id).filter(|peer| peer.input_status.ready),
+            None => peers
+                .iter_mut()
+                .filter(|(_, peer)| ready_video(peer))
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, peer)| peer),
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        target.queue_input(MediaInput::WakeLockScreen)?;
+    }
+    *handled = Some(request);
+    Ok(())
 }
 
 async fn stop_peer(peer: Peer) {
@@ -201,19 +260,21 @@ async fn pump_session(
     device_id: &str,
     events: &mpsc::Sender<CastEvent>,
     frames: &FrameSender,
-    mut inputs: mpsc::Receiver<Vec<u8>>,
+    mut inputs: mpsc::Receiver<InputFrame>,
     config: ReceiverConfig,
     client: &DaemonClient,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let (peer_tx, mut peer_rx) = mpsc::channel(16);
     let mut peers: HashMap<u64, Peer> = HashMap::new();
-    let mut input_peer = None;
+    let mut input_router = InputRouter::default();
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut has_frame = false;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_event = None;
+    let mut lock = CastLockStatus::default();
+    let mut handled_wake = None;
     let result = loop {
         tokio::select! {
             _ = cancelled(cancel) => break Ok(()),
@@ -223,16 +284,12 @@ async fn pump_session(
             },
             input = inputs.recv() => {
                 let Some(input) = input else { break Ok(()); };
-                let target = input_peer.or_else(|| frames.video_peer().filter(|id|
-                    peers.get(id).is_some_and(|peer| peer.input_ready)));
-                if let Some(id) = target {
-                    let Some(peer) = peers.get(&id).filter(|peer| peer.input_ready) else {
-                        break Err(anyhow!("键鼠反控通道已关闭"));
-                    };
-                    if peer.inputs.try_send(input).is_err() {
-                        break Err(anyhow!("键鼠反控队列已满或通道已关闭"));
-                    }
-                    input_peer = Some(id);
+                if let Some(peer) = frames.video_peer().and_then(|id| peers.get_mut(&id))
+                    && peer.input_status.ready
+                    && let Some(input) = input_router.route(input, lock.locked)
+                    && let Err(error) = peer.queue_input(MediaInput::Frame(input))
+                {
+                    break Err(error);
                 }
             }
             event = peer_rx.recv() => {
@@ -240,10 +297,10 @@ async fn pump_session(
                     Some(PeerEvent::Displaying(id, width, height)) => {
                         if let Some(peer) = peers.get_mut(&id) { peer.dimensions = Some((width, height)); }
                     }
-                    Some(PeerEvent::InputReady(id, ready)) => {
-                        if let Some(peer) = peers.get_mut(&id) { peer.input_ready = ready; }
-                        if input_peer == Some(id) && !ready {
-                            break Err(anyhow!("键鼠反控通道已关闭"));
+                    Some(PeerEvent::InputStatus(id, status)) => {
+                        if let Some(peer) = peers.get_mut(&id)
+                            && let Err(error) = peer.update_input_status(status) {
+                            break Err(error);
                         }
                     }
                     Some(PeerEvent::Ended(id, result)) if peers.contains_key(&id) => {
@@ -256,7 +313,7 @@ async fn pump_session(
                             };
                             if let Ok(status) = status
                                 && status.status.as_ref().is_some_and(|s| !s.connection_ids.contains(&id)) {
-                                    if input_peer == Some(id) { break result; }
+                                    if peers[&id].input_used { break result; }
                                     if let Some(peer) = peers.remove(&id) { stop_peer(peer).await; }
                                     frames.remove_peer(id);
                                     continue;
@@ -273,10 +330,11 @@ async fn pump_session(
                     status = client.cast_status(device_id) => status,
                 };
                 let status = match status { Ok(status) => status, Err(error) => break Err(error) };
+                lock = status.lock;
                 let Some(status) = status.status else { break Err(anyhow!("手机投屏监听已关闭")); };
                 if status.state == "closed" { break Err(anyhow!("{}", status.last_error.as_deref().unwrap_or("投屏连接已关闭"))); }
                 let stale: Vec<_> = peers.keys().copied().filter(|id| !status.connection_ids.contains(id)).collect();
-                if input_peer.is_some_and(|id| stale.contains(&id)) {
+                if stale.iter().any(|id| peers[id].input_used) {
                     break Err(anyhow!("键鼠反控连接已关闭"));
                 }
                 for id in stale {
@@ -301,11 +359,21 @@ async fn pump_session(
                             _ = peer_events.send(PeerEvent::Ended(id, result)) => {},
                         }
                     });
-                    peers.insert(id, Peer { cancel: peer_cancel, task, dimensions: None, input_ready: false, inputs: peer_input_tx });
+                    peers.insert(id, Peer { cancel: peer_cancel, task, dimensions: None,
+                        input_status: PeerInputStatus::default(), input_used: false, inputs: peer_input_tx });
                 }
             }
         }
         let video_peer = frames.video_peer();
+        if let Err(error) = queue_wake(
+            lock.wake_request,
+            &mut handled_wake,
+            crate::cast_settings::input(),
+            video_peer,
+            &mut peers,
+        ) {
+            break Err(error);
+        }
         has_frame |= video_peer.is_some();
         let event = if let Some((width, height)) = video_peer
             .and_then(|id| peers.get(&id))
@@ -340,7 +408,7 @@ async fn run_peer(
     device_id: &str,
     id: u64,
     events: &mpsc::Sender<PeerEvent>,
-    inputs: mpsc::Receiver<Vec<u8>>,
+    inputs: mpsc::Receiver<MediaInput>,
     config: ReceiverConfig,
     frames: FrameSender,
     mut cancel: watch::Receiver<bool>,
@@ -362,7 +430,7 @@ async fn pump_peer(
     device_id: &str,
     id: u64,
     events: &mpsc::Sender<PeerEvent>,
-    mut inputs: mpsc::Receiver<Vec<u8>>,
+    mut inputs: mpsc::Receiver<MediaInput>,
     h265: bool,
 ) -> Result<()> {
     let client = DaemonClient::new();
@@ -376,7 +444,7 @@ async fn pump_peer(
         .await?;
     client.cast_configure(device_id, id, 1080, 60).await?;
     let mut last_dimensions = None;
-    let mut last_input_ready = false;
+    let mut last_input_status = PeerInputStatus::default();
     let mut last_stats = std::time::Instant::now();
     let mut last_received = 0u64;
     let mut last_decoded = 0u64;
@@ -389,11 +457,15 @@ async fn pump_peer(
             }
         }
         let status = receiver.status();
-        if status.input_ready != last_input_ready {
+        let input_status = PeerInputStatus {
+            ready: status.input_ready,
+            sends_video: status.remote_sends_video,
+        };
+        if input_status != last_input_status {
             events
-                .send(PeerEvent::InputReady(id, status.input_ready))
+                .send(PeerEvent::InputStatus(id, input_status))
                 .await?;
-            last_input_ready = status.input_ready;
+            last_input_status = input_status;
         }
         if let Some(error) = status.last_error {
             return Err(anyhow!(error));
@@ -432,9 +504,9 @@ async fn pump_peer(
         // ICE candidates, and awaiting a burst of outbound writes before reading
         // kept the answer unapplied for seconds.
         for _ in 0..INPUT_CAPACITY {
-            let Ok(frame) = inputs.try_recv() else { break };
+            let Ok(input) = inputs.try_recv() else { break };
             // Once routed, input must not be silently lost (especially releases).
-            receiver.send_input(&frame).context("发送键鼠反控失败")?;
+            receiver.send_input(input).context("发送键鼠反控失败")?;
         }
         let received = client.cast_receive_batch(device_id, id, 16).await?;
         let empty = received.is_empty();
@@ -552,19 +624,73 @@ fn is_remote_disconnect(payload: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SignalingMessage, signaling_to_json};
-    use serde_json::json;
+    use super::*;
+    use crate::cast_input::key;
 
     #[test]
     fn input_overflow_stops_instead_of_losing_a_release() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let input = super::InputSender { sender, cancel };
-        input.send(vec![1]).unwrap();
-        assert!(input.send(vec![2]).is_err());
+        let input = InputSender { sender, cancel };
+        input.send(key(8, 0, true)).unwrap();
+        assert!(input.send(key(8, 0, false)).is_err());
         assert!(*cancelled.borrow());
         assert!(input.is_closed());
-        assert_eq!(receiver.try_recv().unwrap(), vec![1]);
+        assert_eq!(receiver.try_recv().unwrap(), key(8, 0, true));
+    }
+
+    #[tokio::test]
+    async fn wake_waits_for_video_channel_but_does_not_wait_for_a_picture() {
+        fn peer(ready: bool, sends_video: bool) -> (Peer, mpsc::Receiver<MediaInput>) {
+            let (cancel, _) = watch::channel(false);
+            let (inputs, rx) = mpsc::channel(2);
+            (
+                Peer {
+                    cancel,
+                    task: tokio::spawn(async {}),
+                    dimensions: None,
+                    input_status: PeerInputStatus { ready, sends_video },
+                    input_used: false,
+                    inputs,
+                },
+                rx,
+            )
+        }
+
+        let (audio, mut audio_inputs) = peer(true, false);
+        let (video, mut video_inputs) = peer(false, true);
+        let mut peers = HashMap::from([(1, audio), (2, video)]);
+        let mut handled = None;
+
+        queue_wake(Some(1), &mut handled, true, None, &mut peers).unwrap();
+        assert!(video_inputs.try_recv().is_err());
+        assert!(audio_inputs.try_recv().is_err());
+
+        peers.get_mut(&2).unwrap().input_status.ready = true;
+        queue_wake(Some(1), &mut handled, true, None, &mut peers).unwrap();
+        assert!(matches!(
+            video_inputs.try_recv(),
+            Ok(MediaInput::WakeLockScreen)
+        ));
+        assert!(audio_inputs.try_recv().is_err());
+        queue_wake(Some(1), &mut handled, true, Some(2), &mut peers).unwrap();
+        assert!(video_inputs.try_recv().is_err());
+
+        // A disappearing audio channel is harmless. Losing the wake channel
+        // before any keyboard or mouse input must terminate the session.
+        let closed = PeerInputStatus::default();
+        peers
+            .get_mut(&1)
+            .unwrap()
+            .update_input_status(closed)
+            .unwrap();
+        assert!(
+            peers
+                .get_mut(&2)
+                .unwrap()
+                .update_input_status(closed)
+                .is_err()
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! Video is decoded with VA-API (H.264 or H.265), scaled in GPU memory and then
 //! copied once into BGRA buffers that the GPUI cast window paints; audio is
 //! Opus decoded straight into the desktop audio sink.
+use crate::cast_input::{InputFrame, KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer_sdp as gst_sdp;
@@ -72,6 +73,7 @@ pub struct ReceiverStatus {
     pub running: bool,
     pub remote_description_set: bool,
     pub input_ready: bool,
+    pub remote_sends_video: bool,
     pub frames_received: u64,
     pub frames_decoded: u64,
     pub frames_presented: u64,
@@ -221,6 +223,7 @@ struct SharedStatus {
     display_width: AtomicU32,
     display_height: AtomicU32,
     input_ready: AtomicBool,
+    remote_sends_video: AtomicBool,
     video_pad_seen: AtomicBool,
     width: AtomicU32,
     height: AtomicU32,
@@ -247,6 +250,7 @@ impl SharedStatus {
             running: self.running.load(Ordering::Acquire),
             remote_description_set: self.remote_description_set.load(Ordering::Acquire),
             input_ready: self.input_ready.load(Ordering::Acquire),
+            remote_sends_video: self.remote_sends_video.load(Ordering::Acquire),
             frames_received: self.frames_received.load(Ordering::Relaxed),
             frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
             frames_presented: self.frames_presented.load(Ordering::Relaxed),
@@ -258,6 +262,11 @@ impl SharedStatus {
     }
 }
 
+pub(crate) enum MediaInput {
+    Frame(InputFrame),
+    WakeLockScreen,
+}
+
 /// One peer connection. A phone's audio-only peer legitimately decodes no video.
 pub struct MediaReceiver {
     incoming: mpsc::Sender<SignalingMessage>,
@@ -265,7 +274,7 @@ pub struct MediaReceiver {
     events: mpsc::Receiver<MediaEvent>,
     stop: Arc<AtomicBool>,
     status: Arc<SharedStatus>,
-    inputs: mpsc::Sender<Vec<u8>>,
+    inputs: mpsc::Sender<MediaInput>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -399,17 +408,13 @@ impl MediaReceiver {
     }
 
     /// Queue reverse-control bytes for the pipeline worker.
-    pub fn send_input(&self, frame: &[u8]) -> Result<()> {
+    pub(crate) fn send_input(&self, input: MediaInput) -> Result<()> {
         if !self.status.input_ready.load(Ordering::Acquire) {
             bail!("cast data channel is not open");
         }
-        let permit = self
-            .inputs
-            .try_reserve()
+        self.inputs
+            .try_send(input)
             .map_err(|_| anyhow!("cast input queue is closed or full"))?;
-        let mut message = Vec::with_capacity(frame.len() + 8);
-        message.extend_from_slice(frame);
-        permit.send(message);
         Ok(())
     }
 
@@ -699,32 +704,45 @@ fn patch_audio_section(lines: &mut Vec<String>) {
     }
 }
 
-fn audio_only_without_data(sdp: &gst_sdp::SDPMessageRef) -> bool {
+/// Media the remote SDP allows the phone to send. This is available before
+/// the first RTP packet and distinguishes the phone's video and audio peers.
+#[derive(Default)]
+struct RemoteMedia {
+    video: bool,
+    audio: bool,
+    data: bool,
+}
+
+fn remote_media(sdp: &gst_sdp::SDPMessageRef) -> RemoteMedia {
+    fn is_direction(key: &str) -> bool {
+        matches!(key, "inactive" | "recvonly" | "sendonly" | "sendrecv")
+    }
+
     let session_direction = sdp
         .attributes()
-        .map(|attribute| attribute.key())
-        .find(|key| matches!(*key, "inactive" | "recvonly" | "sendonly" | "sendrecv"))
+        .map(|a| a.key())
+        .find(|key| is_direction(key))
         .unwrap_or("sendrecv");
-    let mut audio = false;
+    let mut remote = RemoteMedia::default();
     for media in sdp.medias().filter(|media| media.port() != 0) {
         if media.media() == Some("application") {
-            return false;
+            remote.data = true;
+            continue;
         }
         let direction = media
             .attributes()
-            .map(|attribute| attribute.key())
-            .find(|key| matches!(*key, "inactive" | "recvonly" | "sendonly" | "sendrecv"))
+            .map(|a| a.key())
+            .find(|key| is_direction(key))
             .unwrap_or(session_direction);
-        if matches!(direction, "inactive" | "recvonly") {
-            continue;
-        }
-        match media.media() {
-            Some("video") => return false,
-            Some("audio") => audio = true,
-            _ => {}
+        if matches!(direction, "sendonly" | "sendrecv") {
+            match media.media() {
+                Some("video") => remote.video = true,
+                Some("audio") => remote.audio = true,
+                _ => {}
+            }
         }
     }
-    audio
+    remote
 }
 
 /// Ordered `a=mid:` values of the local offer, used to answer ICE candidates
@@ -945,7 +963,7 @@ fn attach_audio(pipeline: &gst::Pipeline, pad: &gst::Pad) -> Result<()> {
 
 fn run_pipeline(
     mut incoming: mpsc::Receiver<SignalingMessage>,
-    mut inputs: mpsc::Receiver<Vec<u8>>,
+    mut inputs: mpsc::Receiver<MediaInput>,
     outgoing: mpsc::Sender<SignalingMessage>,
     stop: &Arc<AtomicBool>,
     status: &Arc<SharedStatus>,
@@ -1124,11 +1142,11 @@ fn run_pipeline(
     let mut pending_ice = VecDeque::with_capacity(MAX_PENDING_ICE);
     let mut remote_set = false;
     let mut optional_sctp = false;
+    let mut wake_release = None;
     while !stop.load(Ordering::Acquire) {
         let input_ready = channel.ready_state() == gst_webrtc::WebRTCDataChannelState::Open;
         status.input_ready.store(input_ready, Ordering::Release);
-        for _ in 0..64 {
-            let Ok(frame) = inputs.try_recv() else { break };
+        let send = |frame: InputFrame| -> Result<()> {
             if !input_ready {
                 bail!("cast data channel closed with queued input");
             }
@@ -1136,16 +1154,50 @@ fn run_pipeline(
                 bail!("cast data channel input buffer is full");
             }
             // ODMF strips the trailing timestamp before parsing UIBC.
-            let mut message = frame;
+            let display_id = frame.display();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis() as u64)
                 .unwrap_or(0);
-            message.extend_from_slice(&now.to_be_bytes());
-            tracing::debug!("reverse control send {} bytes", message.len());
+            let message = frame.timestamped(now);
+            tracing::debug!(
+                display_id,
+                bytes = message.as_ref().len(),
+                "reverse control send"
+            );
             if let Err(error) = channel.send_data_full(Some(&gst::glib::Bytes::from_owned(message)))
             {
                 bail!("reverse control send failed: {error}");
+            }
+            Ok(())
+        };
+        if wake_release.is_some_and(|deadline| Instant::now() >= deadline) {
+            send(key_for_display(
+                KEYCODE_WAKE_LOCK_SCREEN,
+                0,
+                false,
+                LOCK_DISPLAY,
+            ))?;
+            tracing::debug!("cast lock screen wake key released");
+            wake_release = None;
+        }
+        for _ in 0..64 {
+            match inputs.try_recv() {
+                Ok(MediaInput::Frame(frame)) => send(frame)?,
+                Ok(MediaInput::WakeLockScreen)
+                    if wake_release.is_none() && crate::cast_settings::input() =>
+                {
+                    send(key_for_display(
+                        KEYCODE_WAKE_LOCK_SCREEN,
+                        0,
+                        true,
+                        LOCK_DISPLAY,
+                    ))?;
+                    tracing::debug!("cast lock screen wake key pressed");
+                    wake_release = Some(Instant::now() + Duration::from_millis(100));
+                }
+                Ok(MediaInput::WakeLockScreen) => {} // Already pressed, or input was disabled.
+                Err(_) => break,
             }
         }
         if let Some(error) = status.error() {
@@ -1192,8 +1244,14 @@ fn run_pipeline(
                             .emit_by_name::<()>("set-remote-description", &[&description, promise]);
                     })
                     .context("applying remote SDP")?;
+                    let media = remote_media(description.sdp());
                     optional_sctp = kind == gst_webrtc::WebRTCSDPType::Answer
-                        && audio_only_without_data(description.sdp());
+                        && media.audio
+                        && !media.video
+                        && !media.data;
+                    status
+                        .remote_sends_video
+                        .store(media.video, Ordering::Release);
                     remote_set = true;
                     status.remote_description_set.store(true, Ordering::Release);
                     tracing::info!(
@@ -1249,8 +1307,8 @@ fn run_pipeline(
 #[cfg(test)]
 mod tests {
     use super::{
-        SignalingMessage, audio_only_without_data, display_size, flush_pending_ice,
-        normalize_offer, offer_mids, packed_bgra,
+        SignalingMessage, display_size, flush_pending_ice, normalize_offer, offer_mids,
+        packed_bgra, remote_media,
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -1368,7 +1426,8 @@ mod tests {
         let audio = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n";
         let permits = |text: &str| {
             let sdp = gstreamer_sdp::SDPMessage::parse_buffer(text.as_bytes()).unwrap();
-            audio_only_without_data(&sdp)
+            let media = remote_media(&sdp);
+            media.audio && !media.video && !media.data
         };
         assert!(permits(audio));
         assert!(permits(&format!(
@@ -1381,6 +1440,23 @@ mod tests {
             "{audio}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
         )));
         assert!(!permits("v=0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\n"));
+    }
+
+    #[test]
+    fn remote_video_role_respects_sdp_direction_and_rejected_sections() {
+        gstreamer::init().unwrap();
+        let video = |session_attrs: &str, port: u16, media_attrs: &str| {
+            let sdp = format!(
+                "v=0\r\n{session_attrs}m=video {port} UDP/TLS/RTP/SAVPF 100\r\n{media_attrs}"
+            );
+            remote_media(&gstreamer_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).unwrap()).video
+        };
+        assert!(video("", 9, "a=sendonly\r\n"));
+        assert!(video("", 9, ""));
+        assert!(video("a=inactive\r\n", 9, "a=sendrecv\r\n"));
+        assert!(!video("a=sendonly\r\n", 9, "a=inactive\r\n"));
+        assert!(!video("a=recvonly\r\n", 9, ""));
+        assert!(!video("", 0, "a=sendonly\r\n"));
     }
 
     #[tokio::test]
