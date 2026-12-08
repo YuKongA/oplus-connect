@@ -138,10 +138,28 @@ impl WindowFrame {
         // Keep the glyph light in both themes; dark success_foreground is green.
         let icon_color: Hsla = rgb(0xfafafa).into();
         let icon_radius = kit_theme.radius;
-        let (name, name_color) = if let Some(dev) = &state.connected_device {
-            (dev.device_name.clone(), Theme::text_primary())
-        } else {
-            ("未连接设备".to_string(), Theme::text_secondary())
+        // No device is "current" any more; the card summarises the peers that
+        // are actually online.
+        let mut connected = state
+            .known_devices
+            .iter()
+            .filter(|device| device.is_connected);
+        let first = connected.next();
+        let second = connected.next();
+        let (name, name_color) = match (first, second) {
+            (None, _) => ("未连接设备".to_string(), Theme::text_secondary()),
+            (Some(device), None) => (device.device_name.clone(), Theme::text_primary()),
+            (Some(_), Some(_)) => (
+                format!(
+                    "{} 台设备已连接",
+                    state
+                        .known_devices
+                        .iter()
+                        .filter(|device| device.is_connected)
+                        .count()
+                ),
+                Theme::text_primary(),
+            ),
         };
 
         div()

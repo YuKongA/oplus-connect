@@ -893,12 +893,11 @@ impl RootView {
         }
         if self
             .state
-            .connected_device
-            .as_ref()
-            .is_some_and(|device| device.device_id.eq_ignore_ascii_case(&device_id))
+            .connect_pending
+            .as_deref()
+            .is_some_and(|pending| pending.eq_ignore_ascii_case(&device_id))
         {
-            self.state.connected_device = None;
-            self.state.remote_details = None;
+            self.state.connect_pending = None;
         }
         self.state.known_devices_dirty = true;
         self.flush_known_devices(cx);
@@ -993,17 +992,32 @@ impl RootView {
                     }
                 }
 
-                if self.state.connected_device.is_some() {
-                    if self.state.connect_pending {
-                        self.state.connect_pending = false;
-                        self.state.set_toast("已连接");
-                        changed = true;
-                    }
-                    // A stale approval dialog cannot stay open once a device is
-                    // already connected; the daemon rejects its decision.
-                    if self.state.connection_request.take().is_some() {
-                        changed = true;
-                    }
+                // Finish the PC-initiated connect only when the device it
+                // targets is online; another connected peer must not make a
+                // pending request look successful.
+                if let Some(pending) = self.state.connect_pending.clone()
+                    && self.state.known_devices.iter().any(|device| {
+                        device.is_connected && device.device_id.eq_ignore_ascii_case(&pending)
+                    })
+                {
+                    self.state.connect_pending = None;
+                    self.state.set_toast("已连接");
+                    changed = true;
+                }
+                // An approval is stale only when the peer that asked is already
+                // connected. A different device being online is irrelevant.
+                if let Some(request) = self
+                    .state
+                    .connection_request
+                    .as_ref()
+                    .map(|pending| pending.request.clone())
+                    && self.state.known_devices.iter().any(|device| {
+                        device.is_connected
+                            && device.ip_address.as_deref() == Some(request.device_address.as_str())
+                    })
+                {
+                    self.state.connection_request = None;
+                    changed = true;
                 }
                 changed
             }
@@ -1114,9 +1128,31 @@ impl RootView {
                                 .get("source")
                                 .and_then(|s| s.as_str())
                                 .unwrap_or("remote");
-                            return self
-                                .state
-                                .add_clipboard_record(content, source_type == "local");
+                            let is_local = source_type == "local";
+                            let device_name = if is_local {
+                                None
+                            } else {
+                                val.get("device_name")
+                                    .and_then(|name| name.as_str())
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        let id = val.get("device_id")?.as_str()?;
+                                        self.state
+                                            .known_devices
+                                            .iter()
+                                            .find(|device| {
+                                                device.device_id.eq_ignore_ascii_case(id)
+                                            })
+                                            .map(|device| device.device_name.clone())
+                                    })
+                            };
+                            return self.state.add_clipboard_record(
+                                content,
+                                is_local,
+                                device_name.as_deref(),
+                            );
                         }
                     }
                     "notification_deleted" => {
@@ -1126,15 +1162,42 @@ impl RootView {
                         }
                     }
                     "connect_failed" => {
-                        self.state.connect_pending = false;
+                        let failed_id = val["data"]["device_id"].as_str();
+                        if self
+                            .state
+                            .connect_pending
+                            .as_deref()
+                            .is_some_and(|pending| {
+                                failed_id.is_none_or(|id| pending.eq_ignore_ascii_case(id))
+                            })
+                        {
+                            self.state.connect_pending = None;
+                        }
                         let reason = val["data"]["reason"].as_str().unwrap_or("连接失败");
                         self.state.set_toast(format!("连接失败：{reason}"));
                         return true;
                     }
                     "connect_connected" => {
-                        self.state.connection_request = None;
-                        if self.state.connect_pending {
-                            self.state.connect_pending = false;
+                        let connected_id = val["data"]["device_id"].as_str();
+                        if let Some(request) = self
+                            .state
+                            .connection_request
+                            .as_ref()
+                            .map(|pending| pending.request.clone())
+                            && connected_id
+                                .is_some_and(|id| request.device_id.eq_ignore_ascii_case(id))
+                        {
+                            self.state.connection_request = None;
+                        }
+                        if self
+                            .state
+                            .connect_pending
+                            .as_deref()
+                            .is_some_and(|pending| {
+                                connected_id.is_none_or(|id| pending.eq_ignore_ascii_case(id))
+                            })
+                        {
+                            self.state.connect_pending = None;
                             self.state.set_toast("已连接");
                         }
                         return true;
@@ -1151,39 +1214,63 @@ impl RootView {
                         return false;
                     }
                     "disconnect_callback" => {
-                        let disconnected_id = val["data"]["device_id"]
-                            .as_str()
-                            .map(str::to_string)
-                            .or_else(|| {
-                                self.state
-                                    .connected_device
-                                    .as_ref()
-                                    .map(|device| device.device_id.clone())
-                            });
+                        let disconnected_id = val["data"]["device_id"].as_str().map(str::to_string);
+                        // Only the approval opened by this peer's address is
+                        // stale; another connected device disconnecting leaves
+                        // an unrelated request open.
+                        let disconnected_address = disconnected_id.as_deref().and_then(|id| {
+                            self.state
+                                .known_devices
+                                .iter()
+                                .find(|device| device.device_id.eq_ignore_ascii_case(id))
+                                .and_then(|device| device.ip_address.clone())
+                        });
+                        // Daemon disconnect ids are normalised to uppercase;
+                        // the GUI keeps the device list's casing.
                         if disconnected_id
                             .as_deref()
-                            .is_none_or(|id| id == self.state.cast.device_id)
+                            .is_none_or(|id| id.eq_ignore_ascii_case(&self.state.cast.device_id))
                         {
                             self.stop_cast(cx);
                         }
                         if disconnected_id
                             .as_deref()
-                            .is_none_or(|id| id == self.kms.device_id)
+                            .is_none_or(|id| id.eq_ignore_ascii_case(&self.kms.device_id))
                         {
                             self.stop_kms(cx);
                         }
                         if disconnected_id
                             .as_deref()
-                            .is_none_or(|id| id == self.expand_cast.device_id)
+                            .is_none_or(|id| id.eq_ignore_ascii_case(&self.expand_cast.device_id))
                         {
                             self.stop_expand_cast(cx);
                         }
                         self.state
                             .mark_device_disconnected(disconnected_id.as_deref());
-                        self.state.connected_device = None;
-                        self.state.remote_details = None;
-                        self.state.connection_request = None;
-                        self.state.connect_pending = false;
+                        if disconnected_id.is_none()
+                            || self
+                                .state
+                                .connection_request
+                                .as_ref()
+                                .is_some_and(|pending| {
+                                    disconnected_address.as_deref()
+                                        == Some(pending.request.device_address.as_str())
+                                })
+                        {
+                            self.state.connection_request = None;
+                        }
+                        if self
+                            .state
+                            .connect_pending
+                            .as_deref()
+                            .is_some_and(|pending| {
+                                disconnected_id
+                                    .as_deref()
+                                    .is_none_or(|id| pending.eq_ignore_ascii_case(id))
+                            })
+                        {
+                            self.state.connect_pending = None;
+                        }
                         self.state.set_toast("设备已断开");
                         return true;
                     }

@@ -832,11 +832,13 @@ async fn handle_frame(
 
                 if !session.accepted && !session.approval_requested {
                     note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
-                    let dev = state.get_active_device().await;
+                    // The peer's device id only arrives with SyncSecure after
+                    // approval; reporting the current active device here would
+                    // mislabel a second device's request.
                     let payload = serde_json::json!({
                         "event": "onConnectRequested",
                         "data": {
-                            "device_id": dev.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
+                            "device_id": "",
                             "device_name": device_name,
                             "device_type": device_type,
                             "connect_type": "wlan",
@@ -943,13 +945,11 @@ async fn handle_frame(
                     session.pending_server_init = Some(server_init);
                     note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
                     if !session.approval_requested {
-                        let dev = state.get_active_device().await;
                         let device_name = session
                             .sync_identity
                             .as_ref()
                             .map(|sync| sync.device_name.clone())
                             .filter(|name| !name.trim().is_empty())
-                            .or_else(|| dev.as_ref().map(|d| d.device_name.clone()))
                             .unwrap_or_default();
                         let device_type = session
                             .sync_identity
@@ -959,7 +959,9 @@ async fn handle_frame(
                         let payload = serde_json::json!({
                             "event": "onConnectRequested",
                             "data": {
-                                "device_id": dev.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
+                                // Unknown until SyncSecure; do not report the
+                                // active device for another peer's request.
+                                "device_id": "",
                                 "device_name": device_name,
                                 "device_type": device_type,
                                 "connect_type": "wlan",

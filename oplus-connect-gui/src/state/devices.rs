@@ -104,55 +104,21 @@ impl AppState {
         let complete = devices.is_some();
         let mut live = devices.unwrap_or_default();
         live.retain(|d| d.is_connected);
-        // Choose the final active peer once. Only its newer fields should
-        // reach the cache, even when the earlier list contained this peer.
-        let candidate = if let Ok(Some(r)) = &remote {
+        // Fold the newer single-device observation into the list before
+        // applying either to the cache. The list remains the source of truth
+        // for how many devices are connected; there is no "current" device.
+        if let Ok(Some(r)) = &remote {
             let incoming = DeviceInfo::from_remote(r);
-            let index = live
-                .iter()
-                .position(|d| d.device_id.eq_ignore_ascii_case(&incoming.device_id));
-            if let Some(index) = index {
-                live[index] = incoming;
-                Some(&live[index])
+            if let Some(known) = live
+                .iter_mut()
+                .find(|d| d.device_id.eq_ignore_ascii_case(&incoming.device_id))
+            {
+                *known = incoming;
             } else {
                 live.push(incoming);
-                live.last()
-            }
-        } else {
-            live.first()
-        };
-        let mut changed = false;
-        if complete || candidate.is_some() {
-            match (&self.connected_device, candidate) {
-                (Some(old), Some(new)) if old.same_cache_fields(new) && old.same_battery(new) => {}
-                (None, None) => {}
-                _ => {
-                    self.connected_device = candidate.cloned();
-                    changed = true;
-                }
             }
         }
-        match remote {
-            Ok(details) if self.remote_details != details => {
-                self.remote_details = details;
-                changed = true;
-            }
-            // Don't leave the previous peer's details attached to its replacement.
-            Err(_)
-                if complete
-                    && self.remote_details.as_ref().is_some_and(|r| {
-                        self.connected_device
-                            .as_ref()
-                            .is_none_or(|d| !d.device_id.eq_ignore_ascii_case(&r.device_id))
-                    }) =>
-            {
-                self.remote_details = None;
-                changed = true;
-            }
-            _ => {}
-        }
-        changed |= self.apply_device_list(live, complete);
-        changed
+        self.apply_device_list(live, complete)
     }
 
     fn apply_device_list(&mut self, live: Vec<DeviceInfo>, complete: bool) -> bool {
@@ -281,7 +247,7 @@ mod tests {
         assert!(std::mem::take(&mut state.known_devices_dirty));
         assert!(poll(&mut state, vec![a.clone(), b.clone()]));
         assert!(std::mem::take(&mut state.known_devices_dirty));
-        assert_eq!(state.connected_device.as_ref().unwrap().device_id, "B");
+        assert!(state.known_devices.iter().any(|d| d.device_id == "B"));
         assert!(!poll(&mut state, vec![a.clone(), b.clone()]));
         assert!(!state.known_devices_dirty);
 
@@ -312,7 +278,6 @@ mod tests {
         assert!(state.reconcile_devices(None, Ok(Some(remote("A")))));
         assert!(state.known_devices.iter().all(|d| d.is_connected));
         assert!(state.reconcile_devices(Some(vec![]), Err("IPC unavailable".into())));
-        assert!(state.connected_device.is_none() && state.remote_details.is_none());
         assert!(state.known_devices.iter().all(|d| !d.is_connected));
     }
 

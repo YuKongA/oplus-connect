@@ -3215,15 +3215,42 @@ async fn run_session<F, Fut>(
                                                 text.len(),
                                                 preview
                                             );
+                                            // Attribute the entry to the peer that
+                                            // sent it: several devices can be
+                                            // connected to the same daemon.
+                                            let clip_device_id =
+                                                authenticated_device_id.map(|id| hex(&id));
+                                            let clip_device_name =
+                                                match (params.lifecycle, clip_device_id.as_deref())
+                                                {
+                                                    (Some(state), Some(device_id)) => state
+                                                        .devices
+                                                        .read()
+                                                        .await
+                                                        .values()
+                                                        .find(|device| {
+                                                            device
+                                                                .device_id
+                                                                .eq_ignore_ascii_case(device_id)
+                                                        })
+                                                        .map(|device| device.device_name.clone()),
+                                                    _ => None,
+                                                };
                                             if let Some(broadcaster) =
                                                 params.event_broadcaster.as_ref()
                                             {
-                                                let clip_evt = serde_json::json!({
+                                                let mut clip_evt = serde_json::json!({
                                                     "event": "clipboard_callback",
                                                     "type": "text",
                                                     "source": "remote",
                                                     "content": text,
                                                 });
+                                                if let Some(device_id) = clip_device_id {
+                                                    clip_evt["device_id"] = device_id.into();
+                                                }
+                                                if let Some(device_name) = clip_device_name {
+                                                    clip_evt["device_name"] = device_name.into();
+                                                }
                                                 broadcaster(&clip_evt.to_string());
                                             }
                                             // Do not send a read requested before this remote write.

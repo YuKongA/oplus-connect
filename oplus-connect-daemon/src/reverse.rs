@@ -51,16 +51,24 @@ async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Res
     }
     let _guard = ConnectGuard;
 
-    if !state.devices.read().await.is_empty() {
-        return Err("已有设备连接".into());
+    // Several devices may be connected at once; only refuse when the target
+    // itself is already online. Data channels are multiplexed per device id.
+    if state
+        .devices
+        .read()
+        .await
+        .values()
+        .any(|device| device.device_id.eq_ignore_ascii_case(&device_id))
+    {
+        return Err("该设备已连接".into());
     }
-    let result = connect_inner(addr, device_id, &state).await;
+    let result = connect_inner(addr, device_id.clone(), &state).await;
     if let Err(error) = &result {
         warn!("reverse connect to {} failed: {}", addr, error);
         broadcast(
             &state,
             "connect_failed",
-            serde_json::json!({ "reason": error }),
+            serde_json::json!({ "reason": error, "device_id": device_id }),
         );
     }
     result

@@ -63,6 +63,13 @@ pub struct ClipboardItem {
     pub source: String, // "local" or "remote"
     pub content: String,
     pub timestamp: u64,
+    // Remote entries carry the peer that sent them; several devices can be
+    // connected at once, so the source can no longer be inferred from a
+    // single active device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -342,6 +349,16 @@ impl AppState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("text")
                     .to_string();
+                let device_id = val
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                let device_name = val
+                    .get("device_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
                 if !content.is_empty() {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -352,6 +369,8 @@ impl AppState {
                         source: source.clone(),
                         content: content.clone(),
                         timestamp: now,
+                        device_id,
+                        device_name,
                     };
                     if source == "remote" {
                         let remote_clip = self.last_remote_clipboard.clone();
@@ -540,6 +559,8 @@ mod tests {
             "type": "text",
             "source": "remote",
             "content": "Copied from phone",
+            "device_id": "c77c702ec021",
+            "device_name": "一加 15T",
         });
         state.broadcast_event(&clip_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -548,6 +569,8 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "Copied from phone");
         assert_eq!(history[0].source, "remote");
+        assert_eq!(history[0].device_id.as_deref(), Some("c77c702ec021"));
+        assert_eq!(history[0].device_name.as_deref(), Some("一加 15T"));
         drop(history);
 
         let remote = state.last_remote_clipboard.read().await;

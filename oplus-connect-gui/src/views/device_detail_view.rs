@@ -352,7 +352,11 @@ impl DeviceDetailView {
         state: &AppState,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
-        let pending = state.connect_pending;
+        let pending = state.connect_pending.is_some();
+        let waiting_for_this = state
+            .connect_pending
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&device.device_id));
         let address = device
             .ip_address
             .clone()
@@ -391,19 +395,20 @@ impl DeviceDetailView {
                     Button::new("btn-reverse-connect")
                         .primary()
                         .disabled(pending)
-                        .label(if pending {
+                        .label(if waiting_for_this {
                             "等待手机确认…"
                         } else {
                             "连接"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.state.connect_pending {
+                            if this.state.connect_pending.is_some() {
                                 return;
                             }
-                            this.state.connect_pending = true;
+                            this.state.connect_pending = Some(click_id.clone());
                             this.state.set_toast("正在连接，请在手机上确认");
                             let address = click_address.clone();
                             let device_id = click_id.clone();
+                            let failed_id = click_id.clone();
                             cx.notify();
                             cx.spawn(async move |this, app| {
                                 let client = DaemonClient::new();
@@ -415,8 +420,12 @@ impl DeviceDetailView {
                                     .await;
                                 if let Err(error) = result {
                                     let _ = this.update(app, |view, cx| {
-                                        view.state.connect_pending = false;
-                                        view.state.set_toast(format!("连接失败：{error}"));
+                                        if view.state.connect_pending.as_deref().is_some_and(
+                                            |pending| pending.eq_ignore_ascii_case(&failed_id),
+                                        ) {
+                                            view.state.connect_pending = None;
+                                            view.state.set_toast(format!("连接失败：{error}"));
+                                        }
                                         cx.notify();
                                     });
                                 }
