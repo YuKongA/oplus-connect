@@ -60,11 +60,14 @@
           pipewire
         ]);
 
+      # GPUI uses std::mem::DropGuard, stabilized in Rust 1.100.
+      rustToolchain = pkgs: pkgs.rustPackages_1_100;
+
       # The repository is not a Cargo workspace, so the crate directory and
       # lock file are named explicitly.
       oplus-connect =
         pkgs:
-        pkgs.rustPlatform.buildRustPackage {
+        (rustToolchain pkgs).rustPlatform.buildRustPackage {
           pname = "oplus-connect";
           version = (lib.importTOML ./oplus-connect-gui/Cargo.toml).package.version;
           src = lib.fileset.toSource {
@@ -139,10 +142,10 @@
               buildDeps pkgs
               ++ nativeDeps pkgs
               ++ gstRuntimePlugins pkgs
-              ++ (with pkgs; [
+              ++ [ pkgs.iproute2 ]
+              ++ (with rustToolchain pkgs; [
                 cargo
                 clippy
-                iproute2
                 rustc
                 rustfmt
               ]);
