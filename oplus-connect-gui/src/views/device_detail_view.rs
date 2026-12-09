@@ -44,7 +44,7 @@ impl DeviceDetailView {
                             .text_xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(Theme::text_primary())
-                            .child("设备详情"),
+                            .child("设备"),
                     )
                     .child(div().text_xs().text_color(Theme::text_muted()).child(
                         if device_count == 0 {
@@ -57,18 +57,67 @@ impl DeviceDetailView {
             .child(if state.known_devices.is_empty() {
                 Self::render_no_device_view().into_any_element()
             } else {
-                Self::render_device_list(state, kms, expand_cast, cx).into_any_element()
+                let offline_count = device_count - connected_count;
+                let mut groups =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(Self::render_device_group(
+                            state,
+                            kms,
+                            expand_cast,
+                            cx,
+                            true,
+                            connected_count,
+                        ));
+                if offline_count > 0 {
+                    groups = groups.child(Self::render_device_group(
+                        state,
+                        kms,
+                        expand_cast,
+                        cx,
+                        false,
+                        offline_count,
+                    ));
+                }
+                groups.into_any_element()
             })
     }
 
-    fn render_device_list(
+    fn render_device_group(
         state: &AppState,
         kms: &KmsViewState,
         expand_cast: &ExpandCastViewState,
         cx: &mut Context<crate::RootView>,
+        connected: bool,
+        count: usize,
     ) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap(px(16.0));
-        for device in &state.known_devices {
+        let title = if connected {
+            "已连接"
+        } else {
+            "离线设备"
+        };
+        let mut list = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Theme::text_secondary())
+                .child(format!("{title} · {count}")),
+        );
+        if count == 0 {
+            return list.child(
+                div()
+                    .text_sm()
+                    .text_color(Theme::text_muted())
+                    .child("暂无设备在线，可从下方连接已保存的设备。"),
+            );
+        }
+        for device in state
+            .known_devices
+            .iter()
+            .filter(|device| device.is_connected == connected)
+        {
             list = list.child(Self::render_device_card(
                 device,
                 state,

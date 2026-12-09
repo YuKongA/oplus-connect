@@ -2,12 +2,9 @@ use crate::models::*;
 use crate::state::AppState;
 use crate::theme::Theme;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
-use gpui_kit::component::Selectable;
-use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::component::sidebar::{
-    Sidebar as KitSidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
+    Sidebar as KitSidebar, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::*;
 
@@ -44,21 +41,29 @@ impl WindowFrame {
 
     pub fn render_sidebar(
         state: &AppState,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let online = state
+            .known_devices
+            .iter()
+            .filter(|device| device.is_connected)
+            .count();
         KitSidebar::new("app-sidebar")
             .w_full()
             .border_0()
             .collapsible(false)
-            .header(
-                SidebarHeader::new()
-                    .selected(state.active_tab == NavTab::DeviceDetail)
-                    .child(Self::render_device_card(state, window, cx)),
-            )
             .child(
                 SidebarGroup::new("导航").child(
                     SidebarMenu::new()
+                        .child(Self::nav_item(
+                            NavTab::DeviceDetail,
+                            IconName::Monitor,
+                            "设备",
+                            Some(online),
+                            state.active_tab == NavTab::DeviceDetail,
+                            cx,
+                        ))
                         .child(Self::nav_item(
                             NavTab::Clipboard,
                             IconName::Clipboard,
@@ -128,68 +133,6 @@ impl WindowFrame {
             )
     }
 
-    pub fn render_device_card(
-        state: &AppState,
-        _window: &mut Window,
-        cx: &mut Context<crate::RootView>,
-    ) -> impl IntoElement {
-        let kit_theme = KitTheme::global(cx);
-        let icon_bg = kit_theme.success;
-        // Keep the glyph light in both themes; dark success_foreground is green.
-        let icon_color: Hsla = rgb(0xfafafa).into();
-        let icon_radius = kit_theme.radius;
-        let mut connected = state
-            .known_devices
-            .iter()
-            .filter(|device| device.is_connected);
-        let (name, name_color) = match connected.next() {
-            None => ("未连接设备".to_string(), Theme::text_secondary()),
-            Some(device) => {
-                let remaining = connected.count();
-                let name = if remaining == 0 {
-                    device.device_name.clone()
-                } else {
-                    format!("{} 台设备已连接", remaining + 1)
-                };
-                (name, Theme::text_primary())
-            }
-        };
-
-        div()
-            .id("sidebar-device-card")
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.active_tab = NavTab::DeviceDetail;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .size_8()
-                    .rounded(icon_radius)
-                    .bg(icon_bg)
-                    .text_color(icon_color)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(Icon::new(IconName::Smartphone)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(name_color)
-                    .child(name),
-            )
-    }
-
     fn nav_item(
         tab: NavTab,
         icon: IconName,
@@ -207,7 +150,7 @@ impl WindowFrame {
                 cx.notify();
             }));
 
-        if let Some(count) = badge_count.filter(|count| *count > 0) {
+        if let Some(count) = badge_count.filter(|count| *count > 0 || tab == NavTab::DeviceDetail) {
             item.suffix(move |_, _| {
                 div()
                     .px(px(6.0))
