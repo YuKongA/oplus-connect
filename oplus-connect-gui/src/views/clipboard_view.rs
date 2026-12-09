@@ -164,22 +164,19 @@ impl ClipboardView {
 
         let (source_icon, source_label) = match &record.source {
             ClipboardSource::Local => (IconName::Monitor, SharedString::new_static("本机电脑")),
-            ClipboardSource::Remote(dev) => {
-                let is_tablet = state
-                    .known_devices
-                    .iter()
-                    .any(|d| d.device_name == dev.as_str() && d.device_type == "tablet");
+            ClipboardSource::Remote { device_id, name } => {
+                let is_tablet = device_id.as_ref().is_some_and(|id| {
+                    state.known_devices.iter().any(|device| {
+                        device.device_type == "tablet"
+                            && device.device_id.eq_ignore_ascii_case(id.as_str())
+                    })
+                });
                 let icon = if is_tablet {
                     IconName::Tablet
                 } else {
                     IconName::Smartphone
                 };
-                let label = if dev.is_empty() {
-                    SharedString::new_static("移动设备")
-                } else {
-                    dev.clone()
-                };
-                (icon, label)
+                (icon, name.clone())
             }
         };
 

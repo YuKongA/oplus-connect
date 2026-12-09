@@ -37,7 +37,10 @@ pub enum NotificationFilter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardSource {
     Local,
-    Remote(SharedString),
+    Remote {
+        device_id: Option<SharedString>,
+        name: SharedString,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +67,6 @@ pub struct NotificationRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionRequest {
-    pub device_id: String,
     pub device_name: String,
     pub device_type: String,
     pub connect_type: String,
@@ -300,31 +302,62 @@ impl AppState {
         self.toast_message = Some(message.into());
     }
 
-    /// `device_name` identifies the peer for remote entries; with several
-    /// devices connected the event must say who sent the content instead of
-    /// inferring a single "current" device.
-    pub fn add_clipboard_record(
+    pub(crate) fn take_pending_connect(&mut self, device_id: &str) -> bool {
+        self.connect_pending
+            .take_if(|pending| pending.eq_ignore_ascii_case(device_id))
+            .is_some()
+    }
+
+    pub(crate) fn add_clipboard_record(
         &mut self,
         content: &str,
         is_local: bool,
+        device_id: Option<&str>,
         device_name: Option<&str>,
     ) -> bool {
+        let device_id = device_id.filter(|id| !id.is_empty());
         if content.trim().is_empty()
-            || self
-                .clipboard_history
-                .first()
-                .is_some_and(|r| r.content == content)
+            || self.clipboard_history.first().is_some_and(|row| {
+                row.content == content
+                    && (is_local
+                        || match (&row.source, device_id) {
+                            (
+                                ClipboardSource::Remote {
+                                    device_id: Some(previous),
+                                    ..
+                                },
+                                Some(id),
+                            ) => previous.as_str().eq_ignore_ascii_case(id),
+                            (
+                                ClipboardSource::Remote {
+                                    device_id: None, ..
+                                },
+                                None,
+                            ) => true,
+                            _ => false,
+                        })
+            })
         {
             return false;
         }
         let source = if is_local {
             ClipboardSource::Local
         } else {
-            let device = device_name
+            let name = device_name
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .unwrap_or("移动设备");
-            ClipboardSource::Remote(device.into())
+                .or_else(|| {
+                    let id = device_id?;
+                    self.known_devices
+                        .iter()
+                        .find(|device| device.device_id.eq_ignore_ascii_case(id))
+                        .map(|device| device.device_name.trim())
+                        .filter(|name| !name.is_empty())
+                });
+            ClipboardSource::Remote {
+                device_id: device_id.map(Into::into),
+                name: name.unwrap_or("移动设备").into(),
+            }
         };
 
         let record = ClipboardRecord {

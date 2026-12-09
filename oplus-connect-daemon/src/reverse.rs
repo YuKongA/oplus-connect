@@ -43,6 +43,40 @@ pub async fn connect(ip: IpAddr, device_id: String, state: AppState) -> Result<(
 }
 
 async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Result<(), String> {
+    let (mut sock, device_name) = match connect_inner(addr, &device_id, &state).await {
+        Ok(connected) => connected,
+        Err(error) => {
+            warn!(%addr, %device_id, %error, "reverse connect failed");
+            broadcast(
+                &state,
+                "connect_failed",
+                serde_json::json!({ "reason": error, "device_id": device_id }),
+            );
+            return Err(error);
+        }
+    };
+    broadcast(
+        &state,
+        "connect_connected",
+        serde_json::json!({ "device_id": device_id, "device_name": device_name }),
+    );
+
+    // The panta data channel owns the connection lifetime. Drain the SCP
+    // handshake socket in the background so more attempts can start.
+    tokio::spawn(async move {
+        while read_frame(&mut sock).await.is_ok() {}
+        state
+            .schedule_device_removal(&device_id, Duration::from_secs(5))
+            .await;
+    });
+    Ok(())
+}
+
+async fn connect_inner(
+    addr: SocketAddr,
+    device_id: &str,
+    state: &AppState,
+) -> Result<(TcpStream, String), String> {
     if CONNECTING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -51,34 +85,14 @@ async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Res
     }
     let _guard = ConnectGuard;
 
-    // Several devices may be connected at once; only refuse when the target
-    // itself is already online. Data channels are multiplexed per device id.
     if state
         .devices
         .read()
         .await
-        .values()
-        .any(|device| device.device_id.eq_ignore_ascii_case(&device_id))
+        .contains_key(&device_id.to_ascii_uppercase())
     {
         return Err("该设备已连接".into());
     }
-    let result = connect_inner(addr, device_id.clone(), &state).await;
-    if let Err(error) = &result {
-        warn!("reverse connect to {} failed: {}", addr, error);
-        broadcast(
-            &state,
-            "connect_failed",
-            serde_json::json!({ "reason": error, "device_id": device_id }),
-        );
-    }
-    result
-}
-
-async fn connect_inner(
-    addr: SocketAddr,
-    device_id: String,
-    state: &AppState,
-) -> Result<(), String> {
     info!("reverse connect: dialling {}", addr);
     let mut sock = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect(addr))
         .await
@@ -195,7 +209,7 @@ async fn connect_inner(
         .filter(|key| key.len() == 16)
         .unwrap_or_else(|| ksc.key.clone());
     // panta authenticates the phone's data channel through this registry.
-    crate::probe::remember_session_ksc(&device_id, &channel_ksc).await;
+    crate::probe::remember_session_ksc(device_id, &channel_ksc).await;
 
     // Business interaction: the phone may still require user confirmation.
     let mut interaction = ScpFrame::new(
@@ -208,7 +222,7 @@ async fn connect_inner(
 
     let accepted = read_until_business_accept(&mut sock, &channel).await;
     if let Err(error) = accepted {
-        state.remove_device(&device_id).await;
+        state.remove_device(device_id).await;
         return Err(error);
     }
     info!("reverse connect: phone accepted the connection");
@@ -220,9 +234,9 @@ async fn connect_inner(
         .unwrap_or_default()
         .as_secs();
     let device = DeviceInfo {
-        device_id: device_id.clone(),
+        device_id: device_id.to_owned(),
         device_name: phone.name.clone(),
-        device_model: phone.model.clone(),
+        device_model: phone.model,
         device_type: crate::state::device_type_name(phone.device_type).into(),
         brand: String::new(),
         os_version: String::new(),
@@ -234,25 +248,7 @@ async fn connect_inner(
         last_seen: now,
     };
     state.upsert_device(device).await;
-    broadcast(
-        state,
-        "connect_connected",
-        serde_json::json!({ "device_id": device_id, "device_name": phone.name }),
-    );
-
-    // The SCP handshake socket may stay open or close; the data channel is
-    // handled by the panta server and owns the connection lifetime. Drain the
-    // socket in the background so this request returns and stops blocking
-    // further connect attempts.
-    let cleanup_state = state.clone();
-    let cleanup_device = device_id.clone();
-    tokio::spawn(async move {
-        while read_frame(&mut sock).await.is_ok() {}
-        cleanup_state
-            .schedule_device_removal(&cleanup_device, Duration::from_secs(5))
-            .await;
-    });
-    Ok(())
+    Ok((sock, phone.name))
 }
 
 struct PhoneSync {
@@ -435,14 +431,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_connected_only_after_phone_accepts() {
+    async fn reports_scoped_outcomes_for_reverse_connect_attempts() {
+        use serde_json::json;
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
+
+        const TARGET: &str = "C77C702EC021";
+        const OTHER_TARGET: &str = "B77C702EC021";
+        const ONLINE_DEVICE: &str = "D77C702EC021";
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = AppState::new();
-        let server_state = state.clone();
+        state
+            .upsert_device(DeviceInfo {
+                device_id: ONLINE_DEVICE.into(),
+                device_name: "Already online".into(),
+                device_model: String::new(),
+                device_type: "phone".into(),
+                brand: String::new(),
+                os_version: String::new(),
+                battery: 100,
+                is_charging: false,
+                connect_type: "wifi".into(),
+                ip_address: None,
+                is_connected: true,
+                last_seen: 0,
+            })
+            .await;
+        let mut events = state.event_sender.subscribe();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let (allow_tx, allow_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -483,7 +500,7 @@ mod tests {
             .unwrap();
 
             // UKEY2
-            let (mut server, _) = (crate::scp::ukey2::ServerHandshake::new(), ());
+            let mut server = crate::scp::ukey2::ServerHandshake::new();
             let init = read_test_frame(&mut sock).await;
             let init_wrap = decode_wrap(&init).unwrap();
             assert_eq!(init_wrap.msg_type, MSG_UKEY2_INIT);
@@ -526,8 +543,12 @@ mod tests {
             reply.is_encrypted = true;
             sock.write_all(&reply.encode()).await.unwrap();
 
-            // SyncSecure is done, but the phone has not approved yet.
-            assert!(server_state.devices.read().await.is_empty());
+            // Wait for the client to request business acceptance.
+            let interaction = read_test_frame(&mut sock).await;
+            assert_eq!(
+                channel.decrypt(&interaction[12..]).unwrap(),
+                b"interact hello"
+            );
             ready_tx.send(()).unwrap();
             allow_rx.await.unwrap();
 
@@ -536,23 +557,37 @@ mod tests {
             accept.is_encrypted = true;
             accept.is_business = true;
             sock.write_all(&accept.encode()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            (listener, sock)
         });
 
-        let client_state = state.clone();
-        let client =
-            tokio::spawn(
-                async move { connect_at(addr, "C77C702EC021".into(), client_state).await },
-            );
+        let client = tokio::spawn(connect_at(addr, TARGET.into(), state.clone()));
 
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
-            .expect("server reaches SyncSecure")
+            .expect("client requests business acceptance")
             .unwrap();
-        assert!(
-            state.devices.read().await.is_empty(),
-            "device must not appear before the phone accepts"
+        let busy = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_at(addr, OTHER_TARGET.into(), state.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy, "已有连接请求正在进行");
+        assert_eq!(
+            next_event(&mut events),
+            json!({ "event": "connect_failed", "data": { "device_id": OTHER_TARGET, "reason": busy } }),
         );
+        assert!(!client.is_finished());
+        {
+            let devices = state.devices.read().await;
+            assert_eq!(devices.len(), 1);
+            assert!(devices.contains_key(ONLINE_DEVICE));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
 
         allow_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), client)
@@ -560,8 +595,27 @@ mod tests {
             .expect("reverse connect completes")
             .unwrap()
             .unwrap();
-        assert!(state.devices.read().await.contains_key("C77C702EC021"));
-        server.await.unwrap();
+        assert!(state.devices.read().await.contains_key(TARGET));
+        assert_eq!(
+            next_event(&mut events),
+            json!({ "event": "connect_connected", "data": { "device_id": TARGET, "device_name": "一加 15T" } }),
+        );
+
+        let (listener, _peer) = server.await.unwrap();
+        let redial = "c77c702ec021";
+        let already_connected = tokio::select! {
+            result = connect_at(addr, redial.into(), state) => result.unwrap_err(),
+            _ = listener.accept() => panic!("already connected request dialled the peer"),
+        };
+        assert_eq!(already_connected, "该设备已连接");
+        assert_eq!(
+            next_event(&mut events),
+            json!({ "event": "connect_failed", "data": { "device_id": redial, "reason": already_connected } }),
+        );
+    }
+
+    fn next_event(events: &mut tokio::sync::broadcast::Receiver<String>) -> serde_json::Value {
+        serde_json::from_str(&events.try_recv().unwrap()).unwrap()
     }
 
     async fn read_test_frame(sock: &mut tokio::net::TcpStream) -> Vec<u8> {

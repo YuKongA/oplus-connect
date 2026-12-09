@@ -384,7 +384,6 @@ impl DeviceDetailView {
                 .child(forget);
         };
 
-        let click_address = address.clone();
         let click_id = device.device_id.clone();
         div().flex().flex_col().gap(px(8.0)).child(
             div()
@@ -406,27 +405,19 @@ impl DeviceDetailView {
                             }
                             this.state.connect_pending = Some(click_id.clone());
                             this.state.set_toast("正在连接，请在手机上确认");
-                            let address = click_address.clone();
+                            let address = address.clone();
                             let device_id = click_id.clone();
-                            let failed_id = click_id.clone();
                             cx.notify();
                             cx.spawn(async move |this, app| {
-                                let client = DaemonClient::new();
-                                let result = app
-                                    .background_executor()
-                                    .spawn(async move {
-                                        client.connect_device(&address, &device_id).await
-                                    })
+                                let result = DaemonClient::new()
+                                    .connect_device(&address, &device_id)
                                     .await;
                                 if let Err(error) = result {
                                     let _ = this.update(app, |view, cx| {
-                                        if view.state.connect_pending.as_deref().is_some_and(
-                                            |pending| pending.eq_ignore_ascii_case(&failed_id),
-                                        ) {
-                                            view.state.connect_pending = None;
+                                        if view.state.take_pending_connect(&device_id) {
                                             view.state.set_toast(format!("连接失败：{error}"));
+                                            cx.notify();
                                         }
-                                        cx.notify();
                                     });
                                 }
                             })

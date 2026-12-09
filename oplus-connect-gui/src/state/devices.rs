@@ -178,21 +178,16 @@ impl AppState {
         true
     }
 
-    pub(crate) fn mark_device_disconnected(&mut self, device_id: Option<&str>) -> bool {
-        let mut changed = false;
-        for known in &mut self.known_devices {
-            if known.is_connected
-                && device_id.is_none_or(|id| known.device_id.eq_ignore_ascii_case(id))
-            {
-                known.disconnect();
-                changed = true;
-            }
-        }
-        if changed {
+    pub(crate) fn mark_device_disconnected(&mut self, device_id: &str) {
+        if let Some(device) = self
+            .known_devices
+            .iter_mut()
+            .find(|device| device.is_connected && device.device_id.eq_ignore_ascii_case(device_id))
+        {
+            device.disconnect();
             self.known_devices_dirty = true;
             self.sort_known_devices();
         }
-        changed
     }
 
     fn sort_known_devices(&mut self) {
@@ -235,6 +230,19 @@ mod tests {
             device_address: "192.168.1.2".into(),
             support_link_change: true,
         }
+    }
+
+    #[test]
+    fn disconnect_leaves_other_peers_online_and_waits_for_the_dial_outcome() {
+        let mut state = AppState::new();
+        state.known_devices = vec![peer("a"), peer("b")];
+        state.connect_pending = Some("a".into());
+        state.mark_device_disconnected("A");
+        assert_eq!(state.known_devices[0].device_id, "b");
+        assert!(state.known_devices[0].is_connected);
+        assert!(!state.known_devices[1].is_connected);
+        assert!(!state.take_pending_connect("B"));
+        assert!(state.take_pending_connect("A"));
     }
 
     #[test]
