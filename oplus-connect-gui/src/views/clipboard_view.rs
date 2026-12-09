@@ -164,10 +164,7 @@ impl ClipboardView {
 
         let (source_icon, source_label) = match &record.source {
             ClipboardSource::Local => (
-                Icon::new(IconName::Monitor)
-                    .size(px(20.0))
-                    .text_color(Theme::text_muted())
-                    .into_any_element(),
+                super::device_artwork("devices/pc.svg", px(20.0)).into_any_element(),
                 SharedString::new_static("本机电脑"),
             ),
             ClipboardSource::Remote { device_id, name } => {

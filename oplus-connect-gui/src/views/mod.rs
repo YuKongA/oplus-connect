@@ -25,10 +25,11 @@ fn device_icon(kind: DeviceKind, size: Pixels, fallback_color: Hsla) -> AnyEleme
                 .into_any_element();
         }
     };
-    img(path)
-        .size(size)
-        .object_fit(ObjectFit::Contain)
-        .into_any_element()
+    device_artwork(path, size).into_any_element()
+}
+
+fn device_artwork(path: &'static str, size: Pixels) -> impl IntoElement {
+    img(path).size(size).object_fit(ObjectFit::Contain)
 }
 
 /// Dropdown the settings page renders for protocol selections.

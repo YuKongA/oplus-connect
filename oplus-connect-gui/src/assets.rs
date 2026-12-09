@@ -88,6 +88,7 @@ impl AssetSource for LocalAssets {
         let device_icon: &[u8] = match path {
             "devices/phone.svg" => include_bytes!("../assets/devices/phone.svg"),
             "devices/pad.svg" => include_bytes!("../assets/devices/pad.svg"),
+            "devices/pc.svg" => include_bytes!("../assets/devices/pc.svg"),
             _ => &[],
         };
         if !device_icon.is_empty() {
