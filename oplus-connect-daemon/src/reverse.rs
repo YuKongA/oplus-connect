@@ -1,7 +1,7 @@
 //! PC-initiated LAN connection.
 //!
-//! The phone listens for SCP on `10152`; the desktop becomes the SCP client for
-//! this direction. After `interact hello` the phone opens its data channel back
+//! The device listens for SCP on `10152`; the desktop becomes the SCP client for
+//! this direction. After `interact hello` the device opens its data channel back
 //! to the port advertised in our `Sync.custom_data`, so the existing panta
 //! server and device lifecycle handle the rest.
 
@@ -36,8 +36,7 @@ impl Drop for ConnectGuard {
     }
 }
 
-/// Starts one PC-initiated LAN connection. Returns after the phone accepted and
-/// the data channel had a chance to attach.
+/// Starts one PC-initiated LAN connection and waits for the device to accept.
 pub async fn connect(ip: IpAddr, device_id: String, state: AppState) -> Result<(), String> {
     connect_at(SocketAddr::new(ip, REVERSE_SCP_PORT), device_id, state).await
 }
@@ -96,8 +95,8 @@ async fn connect_inner(
     info!("reverse connect: dialling {}", addr);
     let mut sock = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect(addr))
         .await
-        .map_err(|_| "连接手机超时".to_string())?
-        .map_err(|error| format!("无法连接手机：{error}"))?;
+        .map_err(|_| "连接设备超时".to_string())?
+        .map_err(|error| format!("无法连接设备：{error}"))?;
 
     // Hello
     let hello = ScpHelloData {
@@ -117,7 +116,7 @@ async fn connect_inner(
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     expect_wrap(&reply, MSG_HELLO)?;
 
-    // Sync: advertise the data port the phone should dial back.
+    // Sync: advertise the port for the peer's data channel.
     let data_port = std::env::var("OPLUS_DATA_PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
@@ -136,9 +135,9 @@ async fn connect_inner(
     )
     .await?;
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
-    let phone = parse_phone_sync(&reply)?;
+    let peer = parse_peer_sync(&reply)?;
 
-    // UKEY2 as initiator. The phone shows its connection confirmation before
+    // UKEY2 as initiator. The peer shows its connection confirmation before
     // replying with ServerInit.
     let (mut handshake, client_init) =
         crate::scp::ukey2::ClientHandshake::start().map_err(|error| error.to_string())?;
@@ -150,11 +149,13 @@ async fn connect_inner(
         ),
     )
     .await?;
-    info!("reverse connect: waiting for phone confirmation");
-    let reply = read(&mut sock, APPROVAL_TIMEOUT).await?;
-    let server_wrap = decode_wrap(&reply).ok_or("手机返回了无法解析的 UKEY2 响应")?;
+    info!("reverse connect: waiting for device confirmation");
+    let reply = tokio::time::timeout(APPROVAL_TIMEOUT, read_frame(&mut sock))
+        .await
+        .map_err(|_| "等待设备确认超时".to_string())??;
+    let server_wrap = decode_wrap(&reply).ok_or("设备返回了无法解析的 UKEY2 响应")?;
     if server_wrap.msg_type != MSG_UKEY2_INIT {
-        return Err(error_reason(&server_wrap).unwrap_or_else(|| "手机拒绝了连接".into()));
+        return Err(error_reason(&server_wrap).unwrap_or_else(|| "设备拒绝了连接".into()));
     }
     let client_finished = handshake
         .handle_server_init(&server_wrap.data)
@@ -178,7 +179,7 @@ async fn connect_inner(
     )
     .map_err(|error| error.to_string())?;
 
-    // SyncSecure carries the desktop identity and KSC. The phone echoes it.
+    // SyncSecure carries the desktop identity and KSC.
     let ksc = crate::probe::KSC
         .as_ref()
         .map_err(|error| format!("无法读取 KSC：{error}"))?;
@@ -193,14 +194,14 @@ async fn connect_inner(
     send(&mut sock, frame).await?;
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     if reply.get(1).map(|byte| byte & 0x08) != Some(0x08) {
-        return Err("手机未返回加密的 SyncSecure".into());
+        return Err("设备未返回加密的 SyncSecure".into());
     }
     let decrypted = channel.decrypt(&reply[12..]).map_err(err)?;
     let wrap = ScpWrapData::decode(&decrypted).ok_or("SyncSecure 响应无法解析")?;
     if wrap.msg_type != MSG_SYNC_SECURE {
-        return Err(error_reason(&wrap).unwrap_or_else(|| "手机拒绝了安全同步".into()));
+        return Err(error_reason(&wrap).unwrap_or_else(|| "设备拒绝了安全同步".into()));
     }
-    // The phone echoes our SyncSecure; the target device id comes from the
+    // The peer echoes our SyncSecure; the target device id comes from the
     // last paired device stored by the GUI, because Sync does not carry it.
     let peer_secure = ScpSyncSecureData::decode(&wrap.data);
     let channel_ksc = peer_secure
@@ -208,10 +209,10 @@ async fn connect_inner(
         .map(|secure| secure.ksc.clone())
         .filter(|key| key.len() == 16)
         .unwrap_or_else(|| ksc.key.clone());
-    // panta authenticates the phone's data channel through this registry.
+    // panta authenticates the peer's data channel through this registry.
     crate::probe::remember_session_ksc(device_id, &channel_ksc).await;
 
-    // Business interaction: the phone may still require user confirmation.
+    // Business interaction: the peer may still require user confirmation.
     let mut interaction = ScpFrame::new(
         CMD_ACTIVE_CONNECTION,
         channel.encrypt(b"interact hello").map_err(err)?,
@@ -220,14 +221,19 @@ async fn connect_inner(
     interaction.is_business = true;
     send(&mut sock, interaction).await?;
 
-    let accepted = read_until_business_accept(&mut sock, &channel).await;
+    let accepted = tokio::time::timeout(
+        STEP_TIMEOUT,
+        read_until_business_accept(&mut sock, &channel),
+    )
+    .await
+    .unwrap_or_else(|_| Err("等待设备确认超时".into()));
     if let Err(error) = accepted {
         state.remove_device(device_id).await;
         return Err(error);
     }
-    info!("reverse connect: phone accepted the connection");
+    info!("reverse connect: device accepted the connection");
 
-    // Report "connected" only after the phone user approved the interaction;
+    // Report "connected" only after the user approved the interaction;
     // SyncSecure alone can complete before the confirmation dialog is answered.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -235,9 +241,9 @@ async fn connect_inner(
         .as_secs();
     let device = DeviceInfo {
         device_id: device_id.to_owned(),
-        device_name: phone.name.clone(),
-        device_model: phone.model,
-        device_type: crate::state::device_type_name(phone.device_type).into(),
+        device_name: peer.device_name.clone(),
+        device_model: peer.model_id,
+        device_type: crate::state::device_type_name(peer.device_type).into(),
         brand: String::new(),
         os_version: String::new(),
         battery: 100,
@@ -248,26 +254,15 @@ async fn connect_inner(
         last_seen: now,
     };
     state.upsert_device(device).await;
-    Ok((sock, phone.name))
+    Ok((sock, peer.device_name))
 }
 
-struct PhoneSync {
-    name: String,
-    model: String,
-    device_type: u64,
-}
-
-fn parse_phone_sync(frame: &[u8]) -> Result<PhoneSync, String> {
-    let wrap = decode_wrap(frame).ok_or("手机 Sync 响应无法解析")?;
+fn parse_peer_sync(frame: &[u8]) -> Result<ScpSyncData, String> {
+    let wrap = decode_wrap(frame).ok_or("设备 Sync 响应无法解析")?;
     if wrap.msg_type != MSG_SYNC {
-        return Err(error_reason(&wrap).unwrap_or_else(|| "手机未返回 Sync".into()));
+        return Err(error_reason(&wrap).unwrap_or_else(|| "设备未返回 Sync".into()));
     }
-    let sync = ScpSyncData::decode(&wrap.data).ok_or("手机 Sync 字段无法解析")?;
-    Ok(PhoneSync {
-        name: sync.device_name,
-        model: sync.model_id,
-        device_type: sync.device_type,
-    })
+    ScpSyncData::decode(&wrap.data).ok_or_else(|| "设备 Sync 字段无法解析".into())
 }
 
 fn encode_hello(hello: &ScpHelloData) -> Vec<u8> {
@@ -330,13 +325,8 @@ async fn read_until_business_accept(
     sock: &mut TcpStream,
     channel: &crate::scp::ukey2::SecureChannel,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("等待手机确认超时".into());
-        }
-        let frame = read(sock, remaining).await?;
+        let frame = read_frame(sock).await?;
         if frame.get(1).map(|byte| byte & 0x08) != Some(0x08) {
             continue;
         }
@@ -348,7 +338,7 @@ async fn read_until_business_accept(
                 return Ok(());
             }
             if plain == b"reject" {
-                return Err("手机拒绝了连接".into());
+                return Err("设备拒绝了连接".into());
             }
         }
     }
@@ -357,28 +347,28 @@ async fn read_until_business_accept(
 async fn send(sock: &mut TcpStream, frame: ScpFrame) -> Result<(), String> {
     sock.write_all(&frame.encode())
         .await
-        .map_err(|error| format!("写入手机失败：{error}"))
+        .map_err(|error| format!("向设备发送数据失败：{error}"))
 }
 
 async fn read(sock: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, String> {
     tokio::time::timeout(timeout, read_frame(sock))
         .await
-        .map_err(|_| "等待手机响应超时".to_string())?
+        .map_err(|_| "等待设备响应超时".to_string())?
 }
 
 async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut head = [0u8; 12];
     sock.read_exact(&mut head)
         .await
-        .map_err(|error| format!("读取手机数据失败：{error}"))?;
+        .map_err(|error| format!("读取设备数据失败：{error}"))?;
     let len = u16::from_be_bytes([head[2], head[3]]) as usize;
     if len > MAX_FRAME_LEN {
-        return Err("手机返回了超长 SCP 帧".into());
+        return Err("设备返回了超长 SCP 帧".into());
     }
     let mut payload = vec![0u8; len];
     sock.read_exact(&mut payload)
         .await
-        .map_err(|error| format!("读取手机数据失败：{error}"))?;
+        .map_err(|error| format!("读取设备数据失败：{error}"))?;
     let mut frame = head.to_vec();
     frame.extend_from_slice(&payload);
     Ok(frame)
@@ -410,10 +400,10 @@ mod tests {
         let frame = hex(
             "40340020000000007b08ad120801121c0a0ae4b880e58aa02031355410032008280132063242313438383801",
         );
-        let phone = parse_phone_sync(&frame).unwrap();
-        assert_eq!(phone.name, "一加 15T");
-        assert_eq!(phone.model, "2B1488");
-        assert_eq!(crate::state::device_type_name(phone.device_type), "phone");
+        let peer = parse_peer_sync(&frame).unwrap();
+        assert_eq!(peer.device_name, "一加 15T");
+        assert_eq!(peer.model_id, "2B1488");
+        assert_eq!(crate::state::device_type_name(peer.device_type), "phone");
     }
 
     #[test]
@@ -488,11 +478,11 @@ mod tests {
             // Sync
             let sync = read_test_frame(&mut sock).await;
             assert_eq!(decode_wrap(&sync).unwrap().msg_type, MSG_SYNC);
-            let phone_sync = ScpSyncData::new("一加 15T", Vec::new(), 8, "2B1488");
+            let tablet_sync = ScpSyncData::new("OPPO Pad Mini", Vec::new(), 10, "OPD2413");
             sock.write_all(
                 &ScpFrame::new(
                     CMD_ACTIVE_CONNECTION,
-                    ScpWrapData::new(MSG_SYNC, phone_sync.encode()).encode(),
+                    ScpWrapData::new(MSG_SYNC, tablet_sync.encode()).encode(),
                 )
                 .encode(),
             )
@@ -595,10 +585,10 @@ mod tests {
             .expect("reverse connect completes")
             .unwrap()
             .unwrap();
-        assert!(state.devices.read().await.contains_key(TARGET));
+        assert_eq!(state.devices.read().await[TARGET].device_type, "tablet");
         assert_eq!(
             next_event(&mut events),
-            json!({ "event": "connect_connected", "data": { "device_id": TARGET, "device_name": "一加 15T" } }),
+            json!({ "event": "connect_connected", "data": { "device_id": TARGET, "device_name": "OPPO Pad Mini" } }),
         );
 
         let (listener, _peer) = server.await.unwrap();

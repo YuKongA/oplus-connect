@@ -29,7 +29,7 @@ use client::DaemonClient;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use models::*;
-use state::{AppState, CastEvent, CastPhase, CastViewState};
+use state::{AppState, CastEvent, CastPhase, CastViewState, DeviceKind};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -395,7 +395,7 @@ impl RootView {
             || !self.state.known_devices.iter().any(|device| {
                 device.device_id == device_id
                     && device.is_connected
-                    && device.device_type == "tablet"
+                    && device.kind() == DeviceKind::Tablet
             })
         {
             return;
@@ -505,7 +505,7 @@ impl RootView {
             || !self.state.known_devices.iter().any(|device| {
                 device.device_id == device_id
                     && device.is_connected
-                    && device.device_type == "phone"
+                    && device.kind() == DeviceKind::Phone
             })
         {
             return;
@@ -734,17 +734,13 @@ impl RootView {
         });
     }
 
-    async fn requested_device(id: &str, device_type: &str) -> Option<DeviceInfo> {
+    async fn requested_device(id: &str, kind: DeviceKind) -> Option<DeviceInfo> {
         let mut peer = DaemonClient::new()
             .get_devices()
             .await
             .ok()?
             .into_iter()
-            .find(|d| {
-                d.is_connected
-                    && d.device_type == device_type
-                    && d.device_id.eq_ignore_ascii_case(id)
-            })?;
+            .find(|d| d.is_connected && d.kind() == kind && d.device_id.eq_ignore_ascii_case(id))?;
         let local = tokio::task::spawn_blocking(state::LocalDeviceInfo::discover)
             .await
             .ok()?;
@@ -800,7 +796,8 @@ impl RootView {
                                     else {
                                         continue;
                                     };
-                                    let Some(device) = Self::requested_device(id, "tablet").await
+                                    let Some(device) =
+                                        Self::requested_device(id, DeviceKind::Tablet).await
                                     else {
                                         continue;
                                     };
@@ -818,7 +815,8 @@ impl RootView {
                                     else {
                                         continue;
                                     };
-                                    let Some(device) = Self::requested_device(id, "phone").await
+                                    let Some(device) =
+                                        Self::requested_device(id, DeviceKind::Phone).await
                                     else {
                                         continue;
                                     };
@@ -1072,7 +1070,7 @@ impl RootView {
                             .filter(|name| !name.is_empty())
                             .unwrap_or("OPLUS 设备")
                             .to_string(),
-                        device_type: data["device_type"].as_str().unwrap_or("phone").to_string(),
+                        device_type: data["device_type"].as_str().unwrap_or_default().to_string(),
                         connect_type: data["connect_type"].as_str().unwrap_or("wlan").to_string(),
                         device_address: data["device_address"]
                             .as_str()

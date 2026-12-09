@@ -7,10 +7,18 @@ pub mod settings_view;
 pub mod window_frame;
 
 use crate::models::NavTab;
-use crate::state::AppState;
+use crate::state::{AppState, DeviceKind};
 use crate::theme::Theme;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
+
+fn device_icon(kind: DeviceKind) -> IconName {
+    match kind {
+        DeviceKind::Tablet => IconName::Tablet,
+        DeviceKind::Phone | DeviceKind::Unknown => IconName::Smartphone,
+    }
+}
 
 /// Dropdown the settings page renders for protocol selections.
 pub type SelectState = gpui_kit::component::select::SelectState<

@@ -111,11 +111,7 @@ impl ConfirmModal {
                     .child(Self::row("名称", &req.device_name))
                     .child(Self::row(
                         "类型",
-                        match req.device_type.as_str() {
-                            "tablet" => "平板",
-                            "phone" => "手机",
-                            _ => "未知设备",
-                        },
+                        crate::state::DeviceKind::from(req.device_type.as_str()).label(),
                     ))
                     .child(Self::row(
                         "连接",

@@ -75,6 +75,33 @@ pub struct ConnectionRequest {
     pub connection_id: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceKind {
+    Phone,
+    Tablet,
+    Unknown,
+}
+
+impl From<&str> for DeviceKind {
+    fn from(value: &str) -> Self {
+        match value {
+            "phone" => Self::Phone,
+            "tablet" => Self::Tablet,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl DeviceKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Phone => "手机",
+            Self::Tablet => "平板",
+            Self::Unknown => "设备",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DeviceInfo {
     pub device_id: String,
@@ -93,9 +120,20 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    pub(crate) fn kind(&self) -> DeviceKind {
+        DeviceKind::from(self.device_type.as_str())
+    }
+
+    pub(crate) fn reconnect_address(&self) -> Option<&str> {
+        self.ip_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+    }
+
     /// Only tablets expose keyboard/mouse sharing (KMS).
     pub fn kms_capable(&self) -> bool {
-        self.device_type == "tablet"
+        self.kind() == DeviceKind::Tablet
     }
 }
 

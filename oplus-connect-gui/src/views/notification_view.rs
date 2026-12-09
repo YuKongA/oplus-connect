@@ -97,7 +97,7 @@ impl NotificationView {
         let id_for_del = item.id.clone();
         let id_for_copy = item.id.clone();
         let app_label = if item.label.is_empty() {
-            SharedString::new_static("手机应用")
+            SharedString::new_static("设备应用")
         } else {
             item.label.clone()
         };
@@ -263,7 +263,7 @@ impl NotificationView {
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("手机通知会显示在这里"),
+                    .child("已同步的设备通知会显示在这里"),
             )
     }
 }

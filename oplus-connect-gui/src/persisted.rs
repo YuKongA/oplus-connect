@@ -286,11 +286,6 @@ fn save_vec_at(path: &Path, devices: &[DeviceInfo]) -> io::Result<()> {
     save_bytes(path, &bytes)
 }
 
-fn save_at(path: &Path, device: &DeviceInfo) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(device).map_err(io::Error::other)?;
-    save_bytes(path, &bytes)
-}
-
 fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -474,21 +469,28 @@ mod tests {
     #[test]
     fn round_trips_multiple_devices() {
         let path = temp_path();
-        let devices = vec![
-            device("3B161P013CM00000", "一加 15T"),
-            device("3B161P013CM00001", "一加 13"),
-        ];
+        let phone = device("3B161P013CM00000", "一加 15T");
+        let mut tablet = device("3B161P013CM00001", "OPPO Pad Mini");
+        tablet.device_type = "tablet".into();
+        let devices = vec![phone, tablet];
         save_vec_at(&path, &devices).unwrap();
-        assert_eq!(load_vec_at(&path).unwrap(), Some(devices));
+        let loaded = load_vec_at(&path).unwrap().expect("saved devices");
+        assert_eq!(loaded, devices);
+        assert_eq!(loaded[0].kind().label(), "手机");
+        assert_eq!(loaded[1].kind().label(), "平板");
         let _ = fs::remove_file(path);
     }
 
     #[test]
     fn legacy_single_device_cache_still_loads() {
         let path = temp_path();
-        save_at(&path, &device("3B161P013CM00000", "一加 15T")).unwrap();
+        let mut saved = serde_json::to_value(device("3B161P013CM00000", "一加 15T")).unwrap();
+        saved.as_object_mut().unwrap().remove("device_type");
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_at(&path).unwrap().expect("legacy device");
         assert_eq!(loaded.device_id, "3B161P013CM00000");
+        assert_eq!(loaded.kind().label(), "设备");
+        assert_eq!(loaded.reconnect_address(), Some("192.168.2.181"));
         let _ = fs::remove_file(path);
     }
 

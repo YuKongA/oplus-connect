@@ -88,11 +88,13 @@ impl DeviceDetailView {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let is_connected = device.is_connected;
-        let ip_display = device
-            .ip_address
+        let kind = device.kind();
+        let address = device.reconnect_address();
+        let ip_display = address.unwrap_or("未提供");
+        let waiting = state
+            .connect_pending
             .as_deref()
-            .filter(|address| !address.is_empty())
-            .unwrap_or("未提供");
+            .is_some_and(|id| id.eq_ignore_ascii_case(&device.device_id));
         let link = if device.connect_type == "usb" {
             "USB"
         } else {
@@ -101,6 +103,8 @@ impl DeviceDetailView {
         let meta = format!("{link} · {ip_display}");
         let status_label = if is_connected {
             "已连接"
+        } else if waiting {
+            "连接中"
         } else {
             "未连接"
         };
@@ -134,12 +138,23 @@ impl DeviceDetailView {
                     .gap(px(16.0))
                     .min_w_0()
                     .child(
-                        // The device artwork keeps its transparent margins; cover
-                        // crops them so the phone fills the square thumbnail.
-                        img("phone.png")
+                        div()
                             .size(px(48.0))
-                            .object_fit(ObjectFit::Cover)
-                            .flex_shrink_0(),
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if kind == DeviceKind::Phone {
+                                img("phone.png")
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                Icon::new(super::device_icon(kind))
+                                    .size(px(40.0))
+                                    .text_color(Theme::text_secondary())
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -186,7 +201,7 @@ impl DeviceDetailView {
         if is_connected {
             let device_id = device.device_id.clone();
             let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
-            if device.device_type == "phone" {
+            if kind == DeviceKind::Phone {
                 let casting = state.cast.device_id == device.device_id && state.cast.active();
                 let cast_label = if casting {
                     match state.cast.phase {
@@ -224,7 +239,7 @@ impl DeviceDetailView {
                     actions.child(Self::render_kms_action(device, state, kms, expand_cast, cx));
             }
 
-            if device.device_type == "tablet" {
+            if kind == DeviceKind::Tablet {
                 let ext_active = expand_cast.device_id == device.device_id && expand_cast.active();
                 if ext_active {
                     let ext_label = match expand_cast.phase {
@@ -305,7 +320,9 @@ impl DeviceDetailView {
             );
             card = card.child(actions);
         } else {
-            card = card.child(Self::render_disconnected_actions(device, state, cx));
+            card = card.child(Self::render_disconnected_actions(
+                device, state, address, waiting, cx,
+            ));
         }
 
         div().flex().flex_col().gap(px(8.0)).child(card)
@@ -350,17 +367,11 @@ impl DeviceDetailView {
     fn render_disconnected_actions(
         device: &DeviceInfo,
         state: &AppState,
+        address: Option<&str>,
+        waiting: bool,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
-        let pending = state.connect_pending.is_some();
-        let waiting_for_this = state
-            .connect_pending
-            .as_deref()
-            .is_some_and(|id| id.eq_ignore_ascii_case(&device.device_id));
-        let address = device
-            .ip_address
-            .clone()
-            .filter(|address| !address.trim().is_empty());
+        let target = device.kind().label();
 
         let forget_id = device.device_id.clone();
         let forget = Button::new("btn-forget")
@@ -379,53 +390,53 @@ impl DeviceDetailView {
                     div()
                         .text_xs()
                         .text_color(Theme::text_muted())
-                        .child("缺少上次连接地址，请在手机控制中心选择本机"),
+                        .child(format!("缺少上次连接地址，请在{target}的控制中心选择本机")),
                 )
                 .child(forget);
         };
 
         let click_id = device.device_id.clone();
-        div().flex().flex_col().gap(px(8.0)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    Button::new("btn-reverse-connect")
-                        .primary()
-                        .disabled(pending)
-                        .label(if waiting_for_this {
-                            "等待手机确认…"
-                        } else {
-                            "连接"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.state.connect_pending.is_some() {
-                                return;
+        let address = address.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                Button::new("btn-reverse-connect")
+                    .primary()
+                    .disabled(state.connect_pending.is_some())
+                    .label(if waiting {
+                        format!("等待{target}确认…")
+                    } else {
+                        "连接".into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.connect_pending.is_some() {
+                            return;
+                        }
+                        this.state.connect_pending = Some(click_id.clone());
+                        this.state
+                            .set_toast(format!("正在连接，请在{target}上确认"));
+                        let address = address.clone();
+                        let device_id = click_id.clone();
+                        cx.notify();
+                        cx.spawn(async move |this, app| {
+                            let result = DaemonClient::new()
+                                .connect_device(&address, &device_id)
+                                .await;
+                            if let Err(error) = result {
+                                let _ = this.update(app, |view, cx| {
+                                    if view.state.take_pending_connect(&device_id) {
+                                        view.state.set_toast(format!("连接失败：{error}"));
+                                        cx.notify();
+                                    }
+                                });
                             }
-                            this.state.connect_pending = Some(click_id.clone());
-                            this.state.set_toast("正在连接，请在手机上确认");
-                            let address = address.clone();
-                            let device_id = click_id.clone();
-                            cx.notify();
-                            cx.spawn(async move |this, app| {
-                                let result = DaemonClient::new()
-                                    .connect_device(&address, &device_id)
-                                    .await;
-                                if let Err(error) = result {
-                                    let _ = this.update(app, |view, cx| {
-                                        if view.state.take_pending_connect(&device_id) {
-                                            view.state.set_toast(format!("连接失败：{error}"));
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            })
-                            .detach();
-                        })),
-                )
-                .child(forget),
-        )
+                        })
+                        .detach();
+                    })),
+            )
+            .child(forget)
     }
 
     fn render_no_device_view() -> impl IntoElement {
@@ -453,7 +464,7 @@ impl DeviceDetailView {
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("连接同一 Wi-Fi 后，在手机控制中心选择本机"),
+                    .child("连接同一 Wi-Fi 后，在手机或平板的控制中心选择本机"),
             )
     }
 }
