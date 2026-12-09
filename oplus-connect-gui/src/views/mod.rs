@@ -10,14 +10,25 @@ use crate::models::NavTab;
 use crate::state::{AppState, DeviceKind};
 use crate::theme::Theme;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::*;
 
-fn device_icon(kind: DeviceKind) -> IconName {
-    match kind {
-        DeviceKind::Tablet => IconName::Tablet,
-        DeviceKind::Phone | DeviceKind::Unknown => IconName::Smartphone,
-    }
+fn device_icon(kind: DeviceKind, size: Pixels, fallback_color: Hsla) -> AnyElement {
+    let path = match kind {
+        DeviceKind::Phone => "devices/phone.svg",
+        DeviceKind::Tablet => "devices/pad.svg",
+        DeviceKind::Unknown => {
+            return Icon::new(IconName::Smartphone)
+                .size(size)
+                .text_color(fallback_color)
+                .into_any_element();
+        }
+    };
+    img(path)
+        .size(size)
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
 }
 
 /// Dropdown the settings page renders for protocol selections.

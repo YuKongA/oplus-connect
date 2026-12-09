@@ -144,17 +144,7 @@ impl DeviceDetailView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if kind == DeviceKind::Phone {
-                                img("phone.png")
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else {
-                                Icon::new(super::device_icon(kind))
-                                    .size(px(40.0))
-                                    .text_color(Theme::text_secondary())
-                                    .into_any_element()
-                            }),
+                            .child(super::device_icon(kind, px(48.0), Theme::text_secondary())),
                     )
                     .child(
                         div()

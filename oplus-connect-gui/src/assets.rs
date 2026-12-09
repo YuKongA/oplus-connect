@@ -85,6 +85,15 @@ impl AssetSource for LocalAssets {
             return Ok(Some(std::borrow::Cow::Owned(bytes)));
         }
 
+        let device_icon: &[u8] = match path {
+            "devices/phone.svg" => include_bytes!("../assets/devices/phone.svg"),
+            "devices/pad.svg" => include_bytes!("../assets/devices/pad.svg"),
+            _ => &[],
+        };
+        if !device_icon.is_empty() {
+            return Ok(Some(std::borrow::Cow::Borrowed(device_icon)));
+        }
+
         // Native Kit assets are embedded; missing optional paths remain `None`.
         Ok(AppIcons
             .load(path)?

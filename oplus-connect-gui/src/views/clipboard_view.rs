@@ -163,7 +163,13 @@ impl ClipboardView {
         let is_recently_copied = state.last_copied_id.as_ref() == Some(&record.id);
 
         let (source_icon, source_label) = match &record.source {
-            ClipboardSource::Local => (IconName::Monitor, SharedString::new_static("本机电脑")),
+            ClipboardSource::Local => (
+                Icon::new(IconName::Monitor)
+                    .size(px(20.0))
+                    .text_color(Theme::text_muted())
+                    .into_any_element(),
+                SharedString::new_static("本机电脑"),
+            ),
             ClipboardSource::Remote { device_id, name } => {
                 let kind = device_id
                     .as_ref()
@@ -174,7 +180,10 @@ impl ClipboardView {
                             .find(|device| device.device_id.eq_ignore_ascii_case(id.as_str()))
                     })
                     .map_or(DeviceKind::Unknown, DeviceInfo::kind);
-                (super::device_icon(kind), name.clone())
+                (
+                    super::device_icon(kind, px(20.0), Theme::text_muted()),
+                    name.clone(),
+                )
             }
         };
 
@@ -204,12 +213,7 @@ impl ClipboardView {
                             .items_center()
                             .gap(px(10.0))
                             .min_w_0()
-                            .child(
-                                Icon::new(source_icon)
-                                    .size(px(20.0))
-                                    .text_color(Theme::text_muted())
-                                    .flex_shrink_0(),
-                            )
+                            .child(div().size(px(20.0)).flex_shrink_0().child(source_icon))
                             .child(
                                 div()
                                     .min_w_0()
