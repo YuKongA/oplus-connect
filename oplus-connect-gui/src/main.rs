@@ -1,7 +1,6 @@
 use gpui_kit::*;
 use oplus_connect_gui::assets::LocalAssets;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use oplus_connect_gui::tray::TrayCommand;
 use tracing::{info, warn};
 
 fn main() {
@@ -20,84 +19,60 @@ fn main() {
             let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel();
             oplus_connect_gui::tray::start(tray_tx);
 
-            let main_window_id = Rc::new(Cell::new(None));
-            // Sharing sessions belong to the root entity, not the visible window.
-            let root_holder = Rc::new(RefCell::new(None));
-            let tray_window_id = main_window_id.clone();
-            let tray_root_holder = root_holder.clone();
+            let startup = oplus_connect_gui::open_main_window(cx, None);
             cx.spawn(async move |app| {
+                // Keep the root alive while the main window is closed to the tray.
+                let (mut window, root) = match startup.await {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        warn!("cannot open main window: {error:#}");
+                        app.update(|cx| cx.quit());
+                        return;
+                    }
+                };
+                app.update(|cx| cx.activate(true));
+
                 while let Some(command) = tray_rx.recv().await {
-                    match command {
-                        oplus_connect_gui::tray::TrayCommand::ToggleMainWindow => {
-                            let existing = app.update(|cx| {
-                                let window_id = tray_window_id.get();
-                                cx.windows()
-                                    .into_iter()
-                                    .find(|window| Some(window.window_id()) == window_id)
-                            });
-                            if let Some(window) = existing {
-                                let visible = app
-                                    .update(|cx| {
-                                        window.update(cx, |_, window, _| {
-                                            if window.is_visible() {
-                                                window.remove_window();
-                                                true
-                                            } else {
-                                                window.activate_window();
-                                                false
-                                            }
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                                if !visible {
-                                    app.update(|cx| cx.activate(true));
-                                }
-                            } else if let Err(error) = app.update(|cx| {
-                                oplus_connect_gui::open_main_window(
-                                    cx,
-                                    tray_window_id.clone(),
-                                    tray_root_holder.clone(),
-                                )
-                            }) {
-                                warn!("cannot reopen main window: {error:#}");
+                    if matches!(command, TrayCommand::Quit) {
+                        app.update(|cx| cx.quit());
+                        break;
+                    }
+                    let toggle = matches!(command, TrayCommand::ToggleMainWindow);
+                    let existing = app.update(|cx| {
+                        window.update(cx, |_, window, _| {
+                            if toggle && window.is_visible() {
+                                window.remove_window();
+                                false
                             } else {
-                                app.update(|cx| cx.activate(true));
+                                window.activate_window();
+                                true
                             }
-                        }
-                        oplus_connect_gui::tray::TrayCommand::ShowMainWindow => {
-                            let is_open = app.update(|cx| {
-                                let window_id = tray_window_id.get();
-                                window_id.is_some_and(|window_id| {
-                                    cx.windows()
-                                        .iter()
-                                        .any(|window| window.window_id() == window_id)
-                                })
+                        })
+                    });
+                    let activate = match existing {
+                        Ok(activate) => activate,
+                        Err(_) => {
+                            let opening = app.update(|cx| {
+                                oplus_connect_gui::open_main_window(cx, Some(root.clone()))
                             });
-                            if !is_open
-                                && let Err(error) = app.update(|cx| {
-                                    oplus_connect_gui::open_main_window(
-                                        cx,
-                                        tray_window_id.clone(),
-                                        tray_root_holder.clone(),
-                                    )
-                                })
-                            {
-                                warn!("cannot reopen main window: {error:#}");
+                            match opening.await {
+                                Ok((opened, _)) => {
+                                    window = opened;
+                                    true
+                                }
+                                Err(error) => {
+                                    warn!("cannot reopen main window: {error:#}");
+                                    false
+                                }
                             }
-                            app.update(|cx| cx.activate(true));
                         }
-                        oplus_connect_gui::tray::TrayCommand::Quit => {
-                            app.update(|cx| cx.quit());
-                            break;
-                        }
+                    };
+                    if activate {
+                        app.update(|cx| cx.activate(true));
                     }
                 }
             })
             .detach();
-
-            oplus_connect_gui::open_main_window(cx, main_window_id, root_holder)
-                .expect("Failed to open main window");
-            cx.activate(true);
         });
 
     info!("OPLUS CONNECT GUI exiting, shutting down in-process daemon...");

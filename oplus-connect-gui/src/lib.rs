@@ -30,8 +30,6 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use models::*;
 use state::{AppState, CastEvent, CastPhase, CastViewState, DeviceKind};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -70,9 +68,8 @@ pub fn shutdown_in_process_daemon() {
 /// Opens or reattaches the main window without dropping active sharing sessions.
 pub fn open_main_window(
     cx: &mut App,
-    main_window_id: Rc<Cell<Option<WindowId>>>,
-    root_holder: Rc<RefCell<Option<Entity<RootView>>>>,
-) -> anyhow::Result<AnyWindowHandle> {
+    root: Option<Entity<RootView>>,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<RootView>)>> {
     let bounds = Bounds::centered(None, size(px(1020.0), px(680.0)), cx);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -86,17 +83,9 @@ pub fn open_main_window(
         show: true,
         ..gpui_kit::component::TitleBar::window_options()
     };
-    let root_for_window = root_holder.clone();
-    let (handle, _) = gpui_kit::open_window(window_options, cx, move |_, cx| {
-        if let Some(root) = root_for_window.borrow().clone() {
-            return root;
-        }
-        let root = cx.new(RootView::new);
-        *root_for_window.borrow_mut() = Some(root.clone());
-        root
-    })?;
-    main_window_id.set(Some(handle.window_id()));
-    Ok(handle)
+    gpui_kit::open_window(window_options, cx, move |_, cx| {
+        root.unwrap_or_else(|| cx.new(RootView::new))
+    })
 }
 
 pub struct RootView {
@@ -539,13 +528,14 @@ impl RootView {
         .detach();
         cx.spawn(async move |this, app| {
             while let Some(frame) = frame_rx.recv().await {
-                if this
-                    .update(app, |view, cx| {
-                        view.present_cast_frame(generation, frame, cx)
-                    })
-                    .is_err()
-                {
-                    break;
+                match this.update(app, |view, cx| {
+                    view.present_cast_frame(generation, frame, cx)
+                }) {
+                    // The frame channel retains only the newest frame while the
+                    // window opens. Await here so this session opens one window.
+                    Ok(Some(opening)) => opening.await,
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -560,9 +550,9 @@ impl RootView {
         generation: u64,
         frame: crate::cast_media::VideoFrame,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Task<()>> {
         if !self.state.cast.accepts_frames(generation) || self.cast_session.is_none() {
-            return;
+            return None;
         }
         let (width, height) = (frame.width, frame.height);
         let resized = self.cast_frame_size != (width, height);
@@ -574,35 +564,51 @@ impl RootView {
                 view.set_frame(frame, window, cx);
             });
             if updated.is_ok() {
-                self.cast_window = Some(handle);
                 self.cast_frame_size = (width, height);
-                return;
+                return None;
             }
             // A user-closed window must not be recreated before its deferred
             // close notification arrives.
             self.cast_window = None;
             self.stop_cast_session();
-            return;
+            return None;
         }
         let options = self.cast_window_options(width, height, cx);
         let input = self.cast_input.clone();
-        let cast = match cx.open_window(options, |_window, cx| {
-            cx.new(|cx| views::cast_window::CastWindow::new(input.clone(), cx))
-        }) {
-            Ok(handle) => handle,
-            Err(error) => {
-                tracing::warn!("cannot open cast window: {error:#}");
-                return;
+        let opening = cx.open_window(options, move |_window, cx| {
+            cx.new(|cx| views::cast_window::CastWindow::new(input, cx))
+        });
+        Some(cx.spawn(async move |this, app| {
+            let cast = match opening.await {
+                Ok(cast) => cast,
+                Err(error) => {
+                    tracing::warn!("cannot open cast window: {error:#}");
+                    return;
+                }
+            };
+            let attached = this.update(app, |view, cx| {
+                if !view.state.cast.accepts_frames(generation) || view.cast_session.is_none() {
+                    return false;
+                }
+                let input_enabled = view.state.cast_input;
+                if cast
+                    .update(cx, |view, window, cx| {
+                        view.set_input_enabled(input_enabled);
+                        view.set_frame(frame, window, cx);
+                    })
+                    .is_err()
+                {
+                    view.stop_cast_session();
+                    return false;
+                }
+                view.cast_window = Some(cast);
+                view.cast_frame_size = (width, height);
+                true
+            });
+            if !matches!(attached, Ok(true)) {
+                let _ = cast.update(app, |_, window, _| window.remove_window());
             }
-        };
-        if cast
-            .update(cx, |view, window, cx| view.set_frame(frame, window, cx))
-            .is_err()
-        {
-            return;
-        }
-        self.cast_window = Some(cast);
-        self.cast_frame_size = (width, height);
+        }))
     }
 
     /// Outer window size for a phone-sized picture, including the titlebar and
