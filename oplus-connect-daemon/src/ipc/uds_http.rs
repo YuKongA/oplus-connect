@@ -1049,14 +1049,7 @@ async fn handle_client(
         ("POST", "/connect_device") | ("GET", "/connect_device") => {
             match connect_device_params(path_and_query, body) {
                 (Some(ip), Some(device_id)) => {
-                    let state = state.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) =
-                            crate::reverse::connect(ip, device_id, state.clone()).await
-                        {
-                            warn!("reverse connect failed: {}", error);
-                        }
-                    });
+                    tokio::spawn(crate::reverse::connect(ip, device_id, state.clone()));
                     (200, serde_json::to_string(&ApiResponse::ok()).unwrap())
                 }
                 _ => {

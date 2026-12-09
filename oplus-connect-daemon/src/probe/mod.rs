@@ -101,14 +101,17 @@ async fn note_awaiting_approval(peer_ip: &str, connection_id: &str) {
     }
 }
 
-async fn clear_awaiting_approval(peer_ip: &str, connection_id: &str) {
-    let mut active = peers().lock().await;
-    if let Some(peer) = active.get_mut(peer_ip)
-        && peer.connection_id == connection_id
-    {
-        peer.approval_deadline = None;
-        peer.decision_made = true;
-    }
+fn broadcast_approval_outcome(
+    state: &crate::state::AppState,
+    event: &str,
+    peer_ip: &str,
+    connection_id: &str,
+) {
+    let message = serde_json::json!({
+        "event": event,
+        "data": { "device_address": peer_ip, "connection_id": connection_id },
+    });
+    state.broadcast_event(&message.to_string());
 }
 
 /// True for loopback and for this machine's own interface addresses.
@@ -144,8 +147,6 @@ async fn decide_peer(peer_ip: &str, connection_id: &str, command: PeerCommand) -
         return false;
     };
     if tokio::time::Instant::now() >= deadline {
-        peer.approval_deadline = None;
-        peer.decision_made = true;
         return false;
     }
     // Enqueue while holding the registry lock so a replacement connection
@@ -335,7 +336,10 @@ async fn serve_peer_with_policy(
 
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; READ_CHUNK_LEN];
-    let mut session = ProbeSession::default();
+    let mut session = ProbeSession {
+        accepted: auto_accept,
+        ..ProbeSession::default()
+    };
 
     let handshake_deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
     let mut read_deadline = tokio::time::Instant::now();
@@ -354,7 +358,7 @@ async fn serve_peer_with_policy(
             Some(command) = rx.recv() => match command {
                 PeerCommand::Accept => {
                     session.accepted = true;
-                    clear_awaiting_approval(&peer_ip, &connection_id).await;
+                    broadcast_approval_outcome(&state, "connect_request_resolved", &peer_ip, &connection_id);
                     info!("probe[{}]: accepted connection request from {}", port, peer);
                     if let Some(server_init) = session.pending_server_init.take()
                         && let Err(error) = send_ukey2_server_init(port, &mut sock, server_init).await {
@@ -363,7 +367,7 @@ async fn serve_peer_with_policy(
                         }
                 }
                 PeerCommand::Close => {
-                    clear_awaiting_approval(&peer_ip, &connection_id).await;
+                    broadcast_approval_outcome(&state, "connect_request_resolved", &peer_ip, &connection_id);
                     info!("probe[{}]: rejected connection from {}", port, peer);
                     break;
                 }
@@ -447,21 +451,6 @@ async fn serve_peer_with_policy(
                             warn!("probe[{}]: frame handling failed: {}", port, e);
                             break 'connection;
                         }
-                        if !session.accepted && auto_accept
-                            && let Some(server_init) = session.pending_server_init.take() {
-                                session.accepted = true;
-                                clear_awaiting_approval(&peer_ip, &connection_id).await;
-                                match send_ukey2_server_init(port, &mut sock, server_init).await {
-                                    Ok(()) => info!(
-                                        "probe[{}]: auto-accepted the connection (automatic approval enabled)",
-                                        port
-                                    ),
-                                    Err(error) => {
-                                        warn!("probe[{}]: auto-accept failed: {}", port, error);
-                                        break 'connection;
-                                    }
-                                }
-                            }
                     }
                 }
                 Err(e) => {
@@ -485,14 +474,7 @@ async fn serve_peer_with_policy(
     drop(active);
     lease.0 = None;
     if approval_expired {
-        let event = serde_json::json!({
-            "event": "connect_request_expired",
-            "data": {
-                "device_address": peer.ip().to_string(),
-                "connection_id": connection_id,
-            }
-        });
-        state.broadcast_event(&event.to_string());
+        broadcast_approval_outcome(&state, "connect_request_expired", &peer_ip, &connection_id);
     }
 
     if let Some(device_id) = session.device_id.take() {
@@ -675,6 +657,42 @@ struct ProbeSession {
     accepted: bool,
 }
 
+async fn request_approval(ctx: &FrameContext<'_>, session: &mut ProbeSession) {
+    if session.accepted || session.approval_requested {
+        return;
+    }
+    let peer_ip = ctx.peer.ip().to_string();
+    note_awaiting_approval(&peer_ip, ctx.connection_id).await;
+    let (device_name, device_type) =
+        session
+            .sync_identity
+            .as_ref()
+            .map_or(("", "unknown"), |sync| {
+                (
+                    sync.device_name.as_str(),
+                    crate::state::device_type_name(sync.device_type),
+                )
+            });
+    let event = serde_json::json!({
+        "bridge": "connect_callback",
+        "payload": {
+            "event": "onConnectRequested",
+            "data": {
+                // The device id is only known after SyncSecure.
+                "device_id": "",
+                "device_name": device_name,
+                "device_type": device_type,
+                "connect_type": "wlan",
+                "device_address": peer_ip,
+                "device_lan_address": phone_lan_address(*ctx.peer).map(|ip| ip.to_string()),
+                "connection_id": ctx.connection_id,
+            },
+        },
+    });
+    ctx.state.broadcast_event(&event.to_string());
+    session.approval_requested = true;
+}
+
 async fn handle_frame(
     ctx: &FrameContext<'_>,
     session: &mut ProbeSession,
@@ -807,7 +825,9 @@ async fn handle_frame(
                 // The phone names itself in the Sync frame that follows Hello.
                 // Mark the peer pending here, but wait for Sync before asking the
                 // user so the dialog can show the real name and device type.
-                note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
+                if !session.accepted {
+                    note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
+                }
             }
         } else if wrap.msg_type == crate::scp::proto::MSG_SYNC {
             if let Some(sync) = ScpSyncData::decode(&wrap.data) {
@@ -815,10 +835,6 @@ async fn handle_frame(
                     "probe[{}]: phone Sync name={} type={} model_id={}",
                     port, sync.device_name, sync.device_type, sync.model_id
                 );
-                // The phone names itself here, before SyncSecure. Keep these
-                // values for this connection rather than reporting placeholders.
-                let device_name = sync.device_name.clone();
-                let device_type = crate::state::device_type_name(sync.device_type);
                 let peer_key_type = sync.key_type;
                 session.sync_identity = Some(sync);
                 send_sync_identity(
@@ -830,28 +846,7 @@ async fn handle_frame(
                 )
                 .await?;
 
-                if !session.accepted && !session.approval_requested {
-                    note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
-                    let dev = state.get_active_device().await;
-                    let payload = serde_json::json!({
-                        "event": "onConnectRequested",
-                        "data": {
-                            "device_id": dev.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
-                            "device_name": device_name,
-                            "device_type": device_type,
-                            "connect_type": "wlan",
-                            "device_address": peer.ip().to_string(),
-                            "device_lan_address": phone_lan_address(*peer).map(|ip| ip.to_string()),
-                            "connection_id": connection_id,
-                        }
-                    });
-                    let evt = serde_json::json!({
-                        "bridge": "connect_callback",
-                        "payload": payload,
-                    });
-                    state.broadcast_event(&evt.to_string());
-                    session.approval_requested = true;
-                }
+                request_approval(ctx, session).await;
             }
         } else if wrap.msg_type == crate::scp::proto::MSG_SYNC_SECURE {
             let secure = ScpSyncSecureData::decode(&wrap.data)
@@ -941,41 +936,7 @@ async fn handle_frame(
                     send_ukey2_server_init(port, sock, server_init).await?;
                 } else {
                     session.pending_server_init = Some(server_init);
-                    note_awaiting_approval(&peer.ip().to_string(), connection_id).await;
-                    if !session.approval_requested {
-                        let dev = state.get_active_device().await;
-                        let device_name = session
-                            .sync_identity
-                            .as_ref()
-                            .map(|sync| sync.device_name.clone())
-                            .filter(|name| !name.trim().is_empty())
-                            .or_else(|| dev.as_ref().map(|d| d.device_name.clone()))
-                            .unwrap_or_default();
-                        let device_type = session
-                            .sync_identity
-                            .as_ref()
-                            .map(|sync| crate::state::device_type_name(sync.device_type))
-                            .unwrap_or("unknown");
-                        let payload = serde_json::json!({
-                            "event": "onConnectRequested",
-                            "data": {
-                                "device_id": dev.as_ref().map(|d| d.device_id.clone()).unwrap_or_default(),
-                                "device_name": device_name,
-                                "device_type": device_type,
-                                "connect_type": "wlan",
-                                "device_address": peer.ip().to_string(),
-                                "device_lan_address": phone_lan_address(*peer)
-                                    .map(|ip| ip.to_string()),
-                                "connection_id": connection_id,
-                            }
-                        });
-                        let evt = serde_json::json!({
-                            "bridge": "connect_callback",
-                            "payload": payload,
-                        });
-                        state.broadcast_event(&evt.to_string());
-                        session.approval_requested = true;
-                    }
+                    request_approval(ctx, session).await;
                     info!(
                         "probe[{}]: received phone UKEY2 ClientInit; awaiting approval",
                         port
@@ -1522,13 +1483,9 @@ mod tests {
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         let (server, peer) = listener.accept().await.unwrap();
         let peer_ip = peer.ip().to_string();
-        let session = tokio::spawn(serve_peer_with_policy(
-            server,
-            10152,
-            peer,
-            crate::state::AppState::new(),
-            false,
-        ));
+        let state = crate::state::AppState::new();
+        let mut events = state.event_sender.subscribe();
+        let session = tokio::spawn(serve_peer_with_policy(server, 10152, peer, state, false));
         timeout(Duration::from_secs(1), async {
             while !has_peer(&peer_ip).await {
                 tokio::task::yield_now().await;
@@ -1578,7 +1535,27 @@ mod tests {
         );
 
         let connection_id = peer_connection_id(&peer_ip).await.unwrap();
+        let requested: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(requested["payload"]["event"], "onConnectRequested");
+        assert_eq!(requested["payload"]["data"]["connection_id"], connection_id);
+        assert_eq!(requested["payload"]["data"]["device_address"], peer_ip);
         assert!(accept_peer(&peer_ip, &connection_id).await);
+        let resolved: serde_json::Value = serde_json::from_str(
+            &timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved["event"], "connect_request_resolved");
+        assert_eq!(resolved["data"]["connection_id"], connection_id);
+        assert_eq!(resolved["data"]["device_address"], peer_ip);
         let server_frame = timeout(Duration::from_secs(1), read_frame(&mut client))
             .await
             .unwrap();

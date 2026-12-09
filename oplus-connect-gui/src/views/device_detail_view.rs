@@ -352,7 +352,11 @@ impl DeviceDetailView {
         state: &AppState,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
-        let pending = state.connect_pending;
+        let pending = state.connect_pending.is_some();
+        let waiting_for_this = state
+            .connect_pending
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&device.device_id));
         let address = device
             .ip_address
             .clone()
@@ -380,7 +384,6 @@ impl DeviceDetailView {
                 .child(forget);
         };
 
-        let click_address = address.clone();
         let click_id = device.device_id.clone();
         div().flex().flex_col().gap(px(8.0)).child(
             div()
@@ -391,33 +394,30 @@ impl DeviceDetailView {
                     Button::new("btn-reverse-connect")
                         .primary()
                         .disabled(pending)
-                        .label(if pending {
+                        .label(if waiting_for_this {
                             "等待手机确认…"
                         } else {
                             "连接"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.state.connect_pending {
+                            if this.state.connect_pending.is_some() {
                                 return;
                             }
-                            this.state.connect_pending = true;
+                            this.state.connect_pending = Some(click_id.clone());
                             this.state.set_toast("正在连接，请在手机上确认");
-                            let address = click_address.clone();
+                            let address = address.clone();
                             let device_id = click_id.clone();
                             cx.notify();
                             cx.spawn(async move |this, app| {
-                                let client = DaemonClient::new();
-                                let result = app
-                                    .background_executor()
-                                    .spawn(async move {
-                                        client.connect_device(&address, &device_id).await
-                                    })
+                                let result = DaemonClient::new()
+                                    .connect_device(&address, &device_id)
                                     .await;
                                 if let Err(error) = result {
                                     let _ = this.update(app, |view, cx| {
-                                        view.state.connect_pending = false;
-                                        view.state.set_toast(format!("连接失败：{error}"));
-                                        cx.notify();
+                                        if view.state.take_pending_connect(&device_id) {
+                                            view.state.set_toast(format!("连接失败：{error}"));
+                                            cx.notify();
+                                        }
                                     });
                                 }
                             })

@@ -2,9 +2,9 @@ use crate::cast::control::CastRegistry;
 use crate::expand_cast::control::ExpandCastRegistry;
 use crate::kms::control::KmsRegistry;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::{RwLock, broadcast};
@@ -63,6 +63,32 @@ pub struct ClipboardItem {
     pub source: String, // "local" or "remote"
     pub content: String,
     pub timestamp: u64,
+    // Remote entries carry the peer that sent them; several devices can be
+    // connected at once, so the source can no longer be inferred from a
+    // single active device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+impl ClipboardItem {
+    fn is_duplicate_of(&self, previous: &Self) -> bool {
+        if self.content != previous.content {
+            return false;
+        }
+        match (self.source.as_str(), previous.source.as_str()) {
+            ("remote", "remote") => {
+                match (self.device_id.as_deref(), previous.device_id.as_deref()) {
+                    (Some(id), Some(previous_id)) => id.eq_ignore_ascii_case(previous_id),
+                    (None, None) => true,
+                    _ => false,
+                }
+            }
+            ("remote", _) => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -73,6 +99,8 @@ pub struct AppState {
     pub notifications: Arc<RwLock<Vec<NotificationItem>>>,
     pub clipboard_history: Arc<RwLock<Vec<ClipboardItem>>>,
     pub last_remote_clipboard: Arc<RwLock<Option<String>>>,
+    // Drain callbacks in arrival order so a local echo follows its remote entry.
+    pending_clipboard: Arc<Mutex<Option<VecDeque<ClipboardItem>>>>,
     // Authenticated data channels per device id. The SCP handshake socket is
     // closed by the phone right after SyncSecure, so only these channels prove
     // the connection is still alive.
@@ -95,6 +123,7 @@ impl AppState {
             notifications: Arc::new(RwLock::new(Vec::new())),
             clipboard_history: Arc::new(RwLock::new(Vec::new())),
             last_remote_clipboard: Arc::new(RwLock::new(None)),
+            pending_clipboard: Arc::new(Mutex::new(None)),
             device_sessions: Arc::new(RwLock::new(HashMap::new())),
             disconnect_requests: Arc::new(RwLock::new(HashSet::new())),
             pending_removals: Arc::new(RwLock::new(HashMap::new())),
@@ -117,26 +146,26 @@ impl AppState {
 
     pub async fn upsert_device(&self, device: DeviceInfo) {
         let mut devs = self.devices.write().await;
-        let id = device.device_id.clone();
-        let was_empty = devs.is_empty();
-        devs.insert(id.clone(), device);
+        let id = device.device_id.to_ascii_uppercase();
+        let active_id = devs.is_empty().then(|| id.clone());
+        devs.insert(id, device);
         drop(devs);
 
-        if was_empty {
-            let mut active = self.active_device_id.write().await;
-            *active = Some(id);
+        if let Some(id) = active_id {
+            *self.active_device_id.write().await = Some(id);
         }
     }
 
-    pub async fn remove_device(&self, device_id: &str) {
-        let mut devs = self.devices.write().await;
-        devs.remove(device_id);
-        drop(devs);
-
+    pub async fn remove_device(&self, device_id: &str) -> bool {
+        let id = device_id.to_ascii_uppercase();
+        if self.devices.write().await.remove(&id).is_none() {
+            return false;
+        }
         let mut active = self.active_device_id.write().await;
-        if active.as_deref() == Some(device_id) {
+        if active.as_deref() == Some(id.as_str()) {
             *active = None;
         }
+        true
     }
 
     /// Registers an authenticated data channel for `device_id`. Cancels any
@@ -222,11 +251,8 @@ impl AppState {
     }
 
     async fn finish_disconnect(&self, device_id: &str) -> bool {
-        let device_id = device_id.to_ascii_uppercase();
-        self.pending_removals.write().await.remove(&device_id);
-        let existed = self.devices.read().await.contains_key(&device_id);
-        self.remove_device(&device_id).await;
-        if !existed {
+        self.pending_removals.write().await.remove(device_id);
+        if !self.remove_device(device_id).await {
             return false;
         }
         tracing::info!(
@@ -326,57 +352,70 @@ impl AppState {
                     });
                 }
             }
-            "clipboard_callback" => {
-                let content = val
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let source = val
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("local")
-                    .to_string();
-                let item_type = val
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("text")
-                    .to_string();
-                if !content.is_empty() {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let item = ClipboardItem {
-                        r#type: item_type,
-                        source: source.clone(),
-                        content: content.clone(),
-                        timestamp: now,
-                    };
-                    if source == "remote" {
-                        let remote_clip = self.last_remote_clipboard.clone();
-                        let c = content.clone();
-                        tokio::spawn(async move {
-                            *remote_clip.write().await = Some(c);
-                        });
-                    }
-                    let history_lock = self.clipboard_history.clone();
-                    tokio::spawn(async move {
-                        let mut history = history_lock.write().await;
-                        if let Some(first) = history.first()
-                            && first.content == item.content
-                        {
-                            return;
-                        }
-                        history.insert(0, item);
-                        if history.len() > 100 {
-                            history.truncate(100);
-                        }
-                    });
-                }
-            }
+            "clipboard_callback" => self.queue_clipboard_event(&val),
             _ => {}
         }
+    }
+
+    fn queue_clipboard_event(&self, val: &serde_json::Value) {
+        let Some(content) = val["content"].as_str().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let item = ClipboardItem {
+            r#type: val["type"].as_str().unwrap_or("text").to_owned(),
+            source: val["source"].as_str().unwrap_or("local").to_owned(),
+            content: content.to_owned(),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            device_id: val["device_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            device_name: val["device_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        };
+
+        let mut pending = self.pending_clipboard.lock().unwrap();
+        if let Some(queue) = pending.as_mut() {
+            queue.push_back(item);
+            return;
+        }
+        *pending = Some(VecDeque::new());
+        drop(pending);
+
+        let pending = self.pending_clipboard.clone();
+        let history = self.clipboard_history.clone();
+        let remote_clipboard = self.last_remote_clipboard.clone();
+        tokio::spawn(async move {
+            let mut next = Some(item);
+            while let Some(item) = next {
+                if item.source == "remote" {
+                    let mut remote_clipboard = remote_clipboard.write().await;
+                    if remote_clipboard.as_deref() != Some(item.content.as_str()) {
+                        *remote_clipboard = Some(item.content.clone());
+                    }
+                }
+                let mut history = history.write().await;
+                if !history
+                    .first()
+                    .is_some_and(|first| item.is_duplicate_of(first))
+                {
+                    history.insert(0, item);
+                    history.truncate(100);
+                }
+                drop(history);
+
+                let mut pending = pending.lock().unwrap();
+                next = pending.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    *pending = None;
+                }
+            }
+        });
     }
 }
 
@@ -396,7 +435,7 @@ mod tests {
         let mut events = state.event_sender.subscribe();
         state
             .upsert_device(DeviceInfo {
-                device_id: "3B161P013CM00000".into(),
+                device_id: "3b161p013cm00000".into(),
                 device_name: "一加 15T".into(),
                 device_model: "PLZ110".into(),
                 device_type: "phone".into(),
@@ -540,17 +579,89 @@ mod tests {
             "type": "text",
             "source": "remote",
             "content": "Copied from phone",
+            "device_id": "c77c702ec021",
+            "device_name": "一加 15T",
         });
         state.broadcast_event(&clip_evt.to_string());
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        wait_for_clipboard_history(&state, "Copied from phone").await;
 
         let history = state.clipboard_history.read().await;
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "Copied from phone");
         assert_eq!(history[0].source, "remote");
+        assert_eq!(history[0].device_id.as_deref(), Some("c77c702ec021"));
+        assert_eq!(history[0].device_name.as_deref(), Some("一加 15T"));
         drop(history);
 
         let remote = state.last_remote_clipboard.read().await;
         assert_eq!(remote.as_deref(), Some("Copied from phone"));
+    }
+
+    async fn wait_for_clipboard_history(state: &AppState, content: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if state
+                    .clipboard_history
+                    .read()
+                    .await
+                    .first()
+                    .is_some_and(|item| item.content == content)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("clipboard history did not receive the final entry");
+    }
+
+    #[tokio::test]
+    async fn clipboard_history_deduplicates_only_consecutive_remote_senders() {
+        let state = AppState::new();
+        for device_id in [Some("A1"), Some("a1"), Some("B2"), Some("A1"), None, None] {
+            state.broadcast_event(
+                &serde_json::json!({
+                    "event": "clipboard_callback",
+                    "source": "remote",
+                    "content": "shared text",
+                    "device_id": device_id,
+                    "device_name": "Same phone name",
+                })
+                .to_string(),
+            );
+        }
+        state.broadcast_event(r#"{"event":"clipboard_callback","content":"finished"}"#);
+        wait_for_clipboard_history(&state, "finished").await;
+
+        let history = state.clipboard_history.read().await;
+        let ids: Vec<_> = history[1..]
+            .iter()
+            .map(|item| item.device_id.as_deref())
+            .collect();
+        assert_eq!(ids, [None, Some("A1"), Some("B2"), Some("A1")]);
+    }
+
+    #[tokio::test]
+    async fn clipboard_history_keeps_remote_copy_after_local_and_suppresses_local_echo() {
+        let state = AppState::new();
+        let local = r#"{"event":"clipboard_callback","content":"shared text"}"#;
+        state.broadcast_event(local);
+        state.broadcast_event(
+            r#"{"event":"clipboard_callback","source":"remote","content":"shared text","device_id":"A1"}"#,
+        );
+        state.broadcast_event(local);
+        state.broadcast_event(r#"{"event":"clipboard_callback","content":"finished"}"#);
+        wait_for_clipboard_history(&state, "finished").await;
+
+        let history = state.clipboard_history.read().await;
+        let copies: Vec<_> = history[1..]
+            .iter()
+            .map(|item| (item.source.as_str(), item.content.as_str()))
+            .collect();
+        assert_eq!(
+            copies,
+            [("remote", "shared text"), ("local", "shared text")]
+        );
     }
 }

@@ -891,15 +891,6 @@ impl RootView {
         if self.state.known_devices.len() == before {
             return;
         }
-        if self
-            .state
-            .connected_device
-            .as_ref()
-            .is_some_and(|device| device.device_id.eq_ignore_ascii_case(&device_id))
-        {
-            self.state.connected_device = None;
-            self.state.remote_details = None;
-        }
         self.state.known_devices_dirty = true;
         self.flush_known_devices(cx);
         self.state.set_toast("已删除该设备");
@@ -993,17 +984,15 @@ impl RootView {
                     }
                 }
 
-                if self.state.connected_device.is_some() {
-                    if self.state.connect_pending {
-                        self.state.connect_pending = false;
-                        self.state.set_toast("已连接");
-                        changed = true;
-                    }
-                    // A stale approval dialog cannot stay open once a device is
-                    // already connected; the daemon rejects its decision.
-                    if self.state.connection_request.take().is_some() {
-                        changed = true;
-                    }
+                if self
+                    .state
+                    .connect_pending
+                    .as_deref()
+                    .is_some_and(|pending| !device_missing(&self.state.known_devices, pending))
+                {
+                    self.state.connect_pending = None;
+                    self.state.set_toast("已连接");
+                    changed = true;
                 }
                 changed
             }
@@ -1077,7 +1066,6 @@ impl RootView {
 
                 if let Some(data) = req_data {
                     let req = ConnectionRequest {
-                        device_id: data["device_id"].as_str().unwrap_or_default().to_string(),
                         device_name: data["device_name"]
                             .as_str()
                             .map(str::trim)
@@ -1110,13 +1098,12 @@ impl RootView {
                 match event_type {
                     "clipboard_callback" => {
                         if let Some(content) = val.get("content").and_then(|c| c.as_str()) {
-                            let source_type = val
-                                .get("source")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("remote");
-                            return self
-                                .state
-                                .add_clipboard_record(content, source_type == "local");
+                            return self.state.add_clipboard_record(
+                                content,
+                                val["source"].as_str() == Some("local"),
+                                val["device_id"].as_str(),
+                                val["device_name"].as_str(),
+                            );
                         }
                     }
                     "notification_deleted" => {
@@ -1125,65 +1112,50 @@ impl RootView {
                             return true;
                         }
                     }
-                    "connect_failed" => {
-                        self.state.connect_pending = false;
-                        let reason = val["data"]["reason"].as_str().unwrap_or("连接失败");
-                        self.state.set_toast(format!("连接失败：{reason}"));
-                        return true;
-                    }
-                    "connect_connected" => {
-                        self.state.connection_request = None;
-                        if self.state.connect_pending {
-                            self.state.connect_pending = false;
+                    "connect_failed" | "connect_connected" => {
+                        let data = &val["data"];
+                        if !data["device_id"]
+                            .as_str()
+                            .is_some_and(|id| self.state.take_pending_connect(id))
+                        {
+                            return false;
+                        }
+                        if event_type == "connect_failed" {
+                            let reason = data["reason"].as_str().unwrap_or("未知原因");
+                            self.state.set_toast(format!("连接失败：{reason}"));
+                        } else {
                             self.state.set_toast("已连接");
                         }
                         return true;
                     }
-                    "connect_request_expired" => {
-                        let address = val["data"]["device_address"].as_str();
-                        let id = val["data"]["connection_id"].as_str();
-                        if let (Some(address), Some(id)) = (address, id)
-                            && self.state.expire_approval(address, id)
-                        {
+                    "connect_request_expired" | "connect_request_resolved" => {
+                        let data = &val["data"];
+                        let (Some(address), Some(id)) = (
+                            data["device_address"].as_str(),
+                            data["connection_id"].as_str(),
+                        ) else {
+                            return false;
+                        };
+                        let closed = self.state.close_approval(address, id);
+                        if closed && event_type == "connect_request_expired" {
                             self.state.set_toast("请求已失效");
-                            return true;
                         }
-                        return false;
+                        return closed;
                     }
                     "disconnect_callback" => {
-                        let disconnected_id = val["data"]["device_id"]
-                            .as_str()
-                            .map(str::to_string)
-                            .or_else(|| {
-                                self.state
-                                    .connected_device
-                                    .as_ref()
-                                    .map(|device| device.device_id.clone())
-                            });
-                        if disconnected_id
-                            .as_deref()
-                            .is_none_or(|id| id == self.state.cast.device_id)
-                        {
+                        let Some(id) = val["data"]["device_id"].as_str() else {
+                            return false;
+                        };
+                        if id.eq_ignore_ascii_case(&self.state.cast.device_id) {
                             self.stop_cast(cx);
                         }
-                        if disconnected_id
-                            .as_deref()
-                            .is_none_or(|id| id == self.kms.device_id)
-                        {
+                        if id.eq_ignore_ascii_case(&self.kms.device_id) {
                             self.stop_kms(cx);
                         }
-                        if disconnected_id
-                            .as_deref()
-                            .is_none_or(|id| id == self.expand_cast.device_id)
-                        {
+                        if id.eq_ignore_ascii_case(&self.expand_cast.device_id) {
                             self.stop_expand_cast(cx);
                         }
-                        self.state
-                            .mark_device_disconnected(disconnected_id.as_deref());
-                        self.state.connected_device = None;
-                        self.state.remote_details = None;
-                        self.state.connection_request = None;
-                        self.state.connect_pending = false;
+                        self.state.mark_device_disconnected(id);
                         self.state.set_toast("设备已断开");
                         return true;
                     }
@@ -1206,7 +1178,15 @@ impl RootView {
                     false
                 }
             }
-            AppEvent::EventStreamDisconnected => self.state.connection_request.take().is_some(),
+            AppEvent::EventStreamDisconnected => {
+                let closed = self.state.connection_request.take().is_some();
+                if self.state.connect_pending.take().is_some() {
+                    self.state
+                        .set_toast("无法确认连接结果：守护进程事件流已断开");
+                    return true;
+                }
+                closed
+            }
             AppEvent::CastChanged { generation, event } => {
                 if generation != self.state.cast.generation || !self.state.cast.active() {
                     return false;

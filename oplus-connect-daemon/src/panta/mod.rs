@@ -1122,6 +1122,42 @@ pub fn clipboard_text_from(body: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+async fn remote_clipboard_event(
+    text: &str,
+    device_id: Option<&str>,
+    state: Option<&crate::state::AppState>,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct ClipboardEvent<'a> {
+        event: &'static str,
+        r#type: &'static str,
+        source: &'static str,
+        content: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_name: Option<&'a str>,
+    }
+
+    let devices = match (state, device_id) {
+        (Some(state), Some(_)) => Some(state.devices.read().await),
+        _ => None,
+    };
+    let device_name = devices
+        .as_ref()
+        .zip(device_id)
+        .and_then(|(devices, id)| devices.get(id).map(|device| device.device_name.as_str()));
+    serde_json::to_string(&ClipboardEvent {
+        event: "clipboard_callback",
+        r#type: "text",
+        source: "remote",
+        content: text,
+        device_id,
+        device_name,
+    })
+    .expect("clipboard event contains only strings")
+}
+
 /// The phone's first data-bus frame is a HELLO whose `mPayLoadType` is 1.
 /// The PC must answer that HELLO before publishing topic sync and KV data.
 pub fn is_data_bus_hello(body: &[u8]) -> bool {
@@ -2880,7 +2916,8 @@ async fn run_session<F, Fut>(
                         {
                             authenticated_device_id = Some(device_id);
                             authenticated_category = epi_type;
-                            let device_id = hex(&device_id);
+                            let mut device_id = hex(&device_id);
+                            device_id.make_ascii_uppercase();
                             let token = state.attach_data_session(&device_id).await;
                             if let Ok(local_addr) = sock.local_addr() {
                                 if let Some(registration) =
@@ -3215,16 +3252,20 @@ async fn run_session<F, Fut>(
                                                 text.len(),
                                                 preview
                                             );
+                                            // Attribute the entry to the authenticated peer that sent it.
                                             if let Some(broadcaster) =
                                                 params.event_broadcaster.as_ref()
                                             {
-                                                let clip_evt = serde_json::json!({
-                                                    "event": "clipboard_callback",
-                                                    "type": "text",
-                                                    "source": "remote",
-                                                    "content": text,
-                                                });
-                                                broadcaster(&clip_evt.to_string());
+                                                let device_id = attached_device
+                                                    .as_ref()
+                                                    .map(|(id, _)| id.as_str());
+                                                let event = remote_clipboard_event(
+                                                    &text,
+                                                    device_id,
+                                                    params.lifecycle,
+                                                )
+                                                .await;
+                                                broadcaster(&event);
                                             }
                                             // Do not send a read requested before this remote write.
                                             pending_clipboard = None;

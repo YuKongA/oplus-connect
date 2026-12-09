@@ -144,7 +144,7 @@ impl AppState {
                         ClipboardFilter::Favorites => record.is_favorite,
                         ClipboardFilter::Local => matches!(record.source, ClipboardSource::Local),
                         ClipboardFilter::Remote => {
-                            matches!(record.source, ClipboardSource::Remote(_))
+                            matches!(record.source, ClipboardSource::Remote { .. })
                         }
                     };
                     if include && (q.is_empty() || record.content.to_lowercase().contains(q)) {
@@ -191,29 +191,70 @@ mod tests {
     #[test]
     fn blank_and_immediate_duplicate_clipboards_do_not_change_history() {
         let mut app = AppState::new();
-        assert!(!app.add_clipboard_record(" \n\t", true));
-        assert!(app.add_clipboard_record(" 中🦀 ", false));
+        assert!(!app.add_clipboard_record(" \n\t", true, None, None));
+        assert!(app.add_clipboard_record(" 中🦀 ", false, Some("A"), Some("一加 15T")));
         let original_id = app.clipboard_history[0].id.clone();
-        assert!(!app.add_clipboard_record(" 中🦀 ", true));
+        assert!(!app.add_clipboard_record(" 中🦀 ", true, None, None));
         let row = &app.clipboard_history[0];
         assert_eq!(row.id, original_id);
         assert_eq!(row.content, " 中🦀 ");
         assert_eq!(row.char_count, 4);
-        assert_eq!(row.source, ClipboardSource::Remote("移动设备".into()));
+        assert!(
+            matches!(&row.source, ClipboardSource::Remote { name, .. } if name.as_str() == "一加 15T")
+        );
         assert_eq!(app.clipboard_history.len(), 1);
+    }
+
+    #[test]
+    fn identical_clipboards_keep_distinct_senders_and_suppress_repeats() {
+        let mut app = AppState::new();
+        app.known_devices.push(crate::state::DeviceInfo {
+            device_id: "B".into(),
+            device_name: "一加平板 2 Pro".into(),
+            ..Default::default()
+        });
+        assert!(app.add_clipboard_record("same text", true, None, None));
+        assert!(app.add_clipboard_record("same text", false, Some("a"), Some("一加 13")));
+        assert!(!app.add_clipboard_record("same text", false, Some("A"), None));
+        assert!(app.add_clipboard_record("same text", false, Some("b"), None));
+        assert!(!app.add_clipboard_record("same text", true, None, None));
+        let sources: Vec<_> = app
+            .clipboard_history
+            .iter()
+            .map(|row| &row.source)
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                &ClipboardSource::Remote {
+                    device_id: Some("b".into()),
+                    name: "一加平板 2 Pro".into()
+                },
+                &ClipboardSource::Remote {
+                    device_id: Some("a".into()),
+                    name: "一加 13".into()
+                },
+                &ClipboardSource::Local,
+            ]
+        );
+        assert!(app.add_clipboard_record("unknown", false, None, None));
+        assert!(matches!(
+            &app.clipboard_history[0].source,
+            ClipboardSource::Remote { device_id: None, name } if name.as_str() == "移动设备"
+        ));
     }
 
     #[test]
     fn clipboard_projection_handles_filter_changes_and_hidden_prepends() {
         let mut app = AppState::new();
-        app.add_clipboard_record("Local", true);
+        app.add_clipboard_record("Local", true, None, None);
         let local = app.clipboard_history[0].id.clone();
-        app.add_clipboard_record("Remote", false);
+        app.add_clipboard_record("Remote", false, Some("B"), Some("平板"));
         app.clipboard_filter = ClipboardFilter::Local;
         let list = app.clipboard_list_state(px(16.));
         assert_eq!(list.item_count(), 1);
         assert_eq!(app.clipboard_row(0).id, local);
-        app.add_clipboard_record("Second remote", false);
+        app.add_clipboard_record("Second remote", false, Some("B"), Some("平板"));
         app.clipboard_list_state(px(16.));
         assert_eq!(app.clipboard_row(0).id, local);
         app.clipboard_filter = ClipboardFilter::Remote;
@@ -237,7 +278,7 @@ mod tests {
     fn capped_prepend_preserves_the_scrolled_record_and_pins_the_top() {
         let mut app = AppState::new();
         for n in 0..200 {
-            app.add_clipboard_record(&n.to_string(), true);
+            app.add_clipboard_record(&n.to_string(), true, None, None);
         }
         let list = app.clipboard_list_state(px(16.));
         let offset = ListOffset {
@@ -246,7 +287,7 @@ mod tests {
         };
         list.scroll_to(offset);
         let anchor = app.clipboard_row(19).id.clone();
-        app.add_clipboard_record("200", true);
+        app.add_clipboard_record("200", true, None, None);
         app.clipboard_list_state(px(16.));
         assert_eq!(list.item_count(), 200);
         assert_eq!(
@@ -258,7 +299,7 @@ mod tests {
         );
         assert_eq!(app.clipboard_row(20).id, anchor);
         list.scroll_to(ListOffset::default());
-        app.add_clipboard_record("201", true);
+        app.add_clipboard_record("201", true, None, None);
         app.clipboard_list_state(px(16.));
         assert_eq!(list.logical_scroll_top(), ListOffset::default());
         assert_eq!(app.clipboard_row(0).content, "201");

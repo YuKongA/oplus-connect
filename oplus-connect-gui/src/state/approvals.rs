@@ -50,9 +50,9 @@ impl AppState {
             .is_some()
     }
 
-    pub(crate) fn expire_approval(&mut self, address: &str, id: &str) -> bool {
+    pub(crate) fn close_approval(&mut self, address: &str, id: &str) -> bool {
         self.connection_request
-            .take_if(|pending| pending.request.matches(address, id))
+            .take_if(|pending| !pending.responding && pending.request.matches(address, id))
             .is_some()
     }
 }
@@ -63,7 +63,6 @@ mod tests {
 
     fn request(address: &str, id: &str) -> ConnectionRequest {
         ConnectionRequest {
-            device_id: "phone".into(),
             device_name: "Phone".into(),
             device_type: "phone".into(),
             connect_type: "wlan".into(),
@@ -81,12 +80,12 @@ mod tests {
         assert!(state.begin_approval_response(&a));
         assert!(!state.receive_approval(request("a", "1")));
         assert!(!state.begin_approval_response(&a));
-        assert!(state.receive_approval(request("b", "1")));
+        assert!(state.receive_approval(request("a", "2")));
         assert!(!state.begin_approval_response(&a));
         assert!(!state.finish_approval(&a));
-        assert!(!state.expire_approval("a", "1"));
-        assert!(!state.expire_approval("b", "2"));
-        assert!(state.expire_approval("b", "1"));
+        assert!(!state.close_approval("a", "1"));
+        assert!(!state.close_approval("b", "2"));
+        assert!(state.close_approval("a", "2"));
         assert!(state.connection_request.is_none());
     }
 
@@ -100,6 +99,7 @@ mod tests {
         assert!(!state.finish_approval(&previous));
         let current = state.connection_request.as_ref().unwrap().request.clone();
         assert!(state.begin_approval_response(&current));
+        assert!(!state.close_approval("a", "1"));
         assert!(state.finish_approval(&current));
     }
 }
