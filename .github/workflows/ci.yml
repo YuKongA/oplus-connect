@@ -228,11 +228,11 @@ jobs:
           key: ${{ steps.cargo-build.outputs.cache-primary-key }}
 
       - name: Checksum package
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: sha256sum -- *.pkg.tar.zst > SHA256SUMS
 
       - name: Upload package
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/upload-artifact@v7
         with:
           name: oplus-connect-arch-x86_64-${{ github.sha }}
@@ -240,6 +240,7 @@ jobs:
             *.pkg.tar.zst
             SHA256SUMS
           if-no-files-found: error
+          overwrite: true
 
   nix:
     name: Check & build (Nix flake)
@@ -265,14 +266,14 @@ jobs:
         run: nix build .# --print-build-logs
 
       - name: Export Nix package closure
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
           mkdir -p nix-artifact
           nix-store --export $(nix-store -qR result) | zstd -T0 > nix-artifact/oplus-connect-nix-x86_64.nar.zst
           (cd nix-artifact && sha256sum oplus-connect-nix-x86_64.nar.zst > SHA256SUMS)
 
       - name: Upload Nix package
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/upload-artifact@v7
         with:
           name: oplus-connect-nix-x86_64-${{ github.sha }}
@@ -280,3 +281,64 @@ jobs:
             nix-artifact/oplus-connect-nix-x86_64.nar.zst
             nix-artifact/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
+
+  pre-release:
+    name: Publish pre-release
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [test, build, nix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: pre-release
+      cancel-in-progress: false
+    steps:
+      - name: Download Arch package
+        uses: actions/download-artifact@v8
+        with:
+          name: oplus-connect-arch-x86_64-${{ github.sha }}
+          path: arch-artifact
+
+      - name: Download Nix package
+        uses: actions/download-artifact@v8
+        with:
+          name: oplus-connect-nix-x86_64-${{ github.sha }}
+          path: nix-artifact
+
+      - name: Publish build assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir release-assets
+          mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst release-assets/
+          cat arch-artifact/SHA256SUMS nix-artifact/SHA256SUMS > release-assets/SHA256SUMS
+          cd release-assets
+          sha256sum --check SHA256SUMS
+
+          # An older build or rerun must not overwrite a newer release.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo 'The default branch has advanced. Skipping pre-release.'
+            exit 0
+          fi
+
+          tag=pre-release
+          assets=(*.pkg.tar.zst *.nar.zst SHA256SUMS)
+          if old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            gh release upload "$tag" "${assets[@]}" --clobber
+            while IFS= read -r asset; do
+              if [[ -n "$asset" && ! -f "$asset" ]]; then
+                gh release delete-asset "$tag" --yes -- "$asset"
+              fi
+            done <<< "$old_assets"
+            gh release edit "$tag" --prerelease --latest=false --draft=false --target "$GITHUB_SHA"
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
+              --title "$tag" --notes 'Automated build of the default branch.' --prerelease --latest=false
+          fi
+
+          gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
+            -f sha="$GITHUB_SHA" -F force=true --silent
