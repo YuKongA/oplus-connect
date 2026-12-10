@@ -1,0 +1,355 @@
+_version: 2
+diagnostics:
+  cause_separator:
+    en: ": "
+    zh-CN: "："
+  combined_separator:
+    en: "; "
+    zh-CN: "；"
+  cast:
+    stopped:
+      en: "Screen casting stopped"
+      zh-CN: "投屏已停止"
+    probe_thread_failed:
+      en: "Media check thread failed"
+      zh-CN: "媒体检查线程失败"
+    start_rejected:
+      en: "Screen casting start was rejected"
+      zh-CN: "投屏启动被拒绝"
+    listener_start_failed:
+      en: "Could not start the screen casting listener"
+      zh-CN: "启动投屏监听失败"
+    stop_request_failed:
+      en: "Local media has stopped, but the daemon stop request failed"
+      zh-CN: "本地媒体已关闭，守护进程停止请求失败"
+    input_queue_unavailable:
+      en: "The remote input queue is full or closed"
+      zh-CN: "键鼠反控队列已满或通道已关闭"
+    input_channel_closed:
+      en: "The remote input channel closed"
+      zh-CN: "键鼠反控通道已关闭"
+    connection_timeout:
+      en: "Timed out waiting for the phone to connect or send video. Confirm casting permission on the phone and try again."
+      zh-CN: "等待手机连接或画面超时，请在手机确认投屏授权后重试"
+    listener_closed:
+      en: "The phone casting listener closed"
+      zh-CN: "手机投屏监听已关闭"
+    connection_closed:
+      en: "The screen casting connection closed"
+      zh-CN: "投屏连接已关闭"
+    input_connection_closed:
+      en: "The remote input connection closed"
+      zh-CN: "键鼠反控连接已关闭"
+    input_send_failed:
+      en: "Could not send remote input"
+      zh-CN: "发送键鼠反控失败"
+    sdp_missing:
+      en: "SDP message is missing its sdp field"
+      zh-CN: "SDP 消息缺少 sdp"
+    ice_mline_missing:
+      en: "ICE message is missing its m-line field"
+      zh-CN: "ICE 消息缺少 m-line"
+    ice_mline_invalid:
+      en: "ICE m-line is invalid"
+      zh-CN: "ICE m-line 无效"
+    ice_candidate_missing:
+      en: "ICE message is missing its candidate field"
+      zh-CN: "ICE 消息缺少 candidate"
+  kms:
+    stopped:
+      en: "Keyboard and mouse sharing stopped"
+      zh-CN: "键鼠共享已停止"
+    request_timeout:
+      en: "The daemon request timed out"
+      zh-CN: "守护进程请求超时"
+    send_input_timeout:
+      en: "The device input request timed out"
+      zh-CN: "发送设备输入请求超时"
+    send_input_failed:
+      en: "Could not send input to the device"
+      zh-CN: "发送设备输入失败"
+    capture_not_ready:
+      en: "System input capture could not start"
+      zh-CN: "系统输入捕获未能就绪"
+    capture_input_before_ready:
+      en: "System input capture sent input before it was ready"
+      zh-CN: "系统输入捕获在就绪前发送了输入"
+    capture_closed:
+      en: "System input capture closed"
+      zh-CN: "系统输入捕获已关闭"
+    start_failed:
+      en: "Could not start keyboard and mouse sharing"
+      zh-CN: "启动键鼠共享失败"
+    input_before_device_ready:
+      en: "System input was captured before the device was ready"
+      zh-CN: "设备就绪前系统意外捕获了输入"
+    connection_timeout:
+      en: "Timed out waiting for the keyboard and mouse connection. Confirm the connection on the device."
+      zh-CN: "等待键鼠连接超时，请在设备确认连接"
+    input_before_tablet_ready:
+      en: "System input was captured before the tablet was ready"
+      zh-CN: "平板就绪前系统意外捕获了输入"
+    capture_exited:
+      en: "System input capture exited"
+      zh-CN: "系统输入捕获已退出"
+    return_channel_closed:
+      en: "The system input return channel closed"
+      zh-CN: "系统输入返回通道已退出"
+    display_layout_changed:
+      en: "The display layout changed. Restart sharing."
+      zh-CN: "显示器布局已改变，请重新启动共享"
+    capture_already_active:
+      en: "System input capture activated twice"
+      zh-CN: "系统输入捕获重复激活"
+    release_failed:
+      en: "Could not release keys"
+      zh-CN: "释放按键失败"
+    release_timeout:
+      en: "Timed out releasing keys"
+      zh-CN: "释放按键超时"
+    stop_timeout:
+      en: "Timed out stopping keyboard and mouse sharing"
+      zh-CN: "停止键鼠共享超时"
+    stop_failed:
+      en: "Could not stop keyboard and mouse sharing"
+      zh-CN: "停止键鼠共享失败"
+    capture_task_failed:
+      en: "The system input capture task failed"
+      zh-CN: "系统输入捕获任务异常退出"
+  expand:
+    start_failed:
+      en: "Could not start the tablet screen sharing service"
+      zh-CN: "启动平板屏幕共享服务失败"
+    wait_for_tablet_failed:
+      en: "Could not wait for the tablet to connect for screen sharing"
+      zh-CN: "等待平板连接屏幕共享失败"
+    wait_for_tablet_timeout:
+      en: "Timed out waiting for the tablet to connect for screen sharing"
+      zh-CN: "等待平板连接屏幕共享超时"
+    tablet_size_invalid:
+      en: "The tablet screen dimensions are invalid"
+      zh-CN: "平板屏幕尺寸无效"
+    permission_failed:
+      en: "Could not get permission to capture the screen source"
+      zh-CN: "无法获得屏幕源授权"
+    stream_start_failed:
+      en: "Could not start the screen sharing pipeline"
+      zh-CN: "启动屏幕共享推流管道失败"
+    stream_stopped:
+      en: "The screen sharing stream stopped"
+      zh-CN: "屏幕共享推流已停止"
+    stream_failed:
+      en: "The screen sharing stream failed"
+      zh-CN: "屏幕共享推流失败"
+    stream_thread_failed:
+      en: "The screen sharing thread exited unexpectedly"
+      zh-CN: "屏幕共享推流线程异常退出"
+    touch_inject_failed:
+      en: "Could not inject remote touch input"
+      zh-CN: "注入远程触控失败"
+    touch_channel_closed:
+      en: "The tablet touch channel closed"
+      zh-CN: "平板触控通道已关闭"
+    touch_release_failed:
+      en: "Could not release remote touch input"
+      zh-CN: "释放远程触控失败"
+    virtual_mapping_missing:
+      en: "The system did not provide a virtual display mapping ID"
+      zh-CN: "系统未提供虚拟屏映射标识"
+    virtual_size_unavailable:
+      en: "Could not track the virtual display size"
+      zh-CN: "无法跟踪虚拟屏逻辑尺寸"
+    virtual_display_required:
+      en: "The system did not confirm an extended display for the tablet"
+      zh-CN: "系统未确认选择扩展屏，无法满足平板屏幕扩展请求"
+    monitor_required:
+      en: "The system did not confirm a display to mirror to the tablet"
+      zh-CN: "系统未确认选择显示器，无法满足平板屏幕镜像请求"
+    mode_unsupported:
+      en: "This screen sharing mode is unsupported"
+      zh-CN: "不支持的屏幕共享模式"
+    screencast_portal_failed:
+      en: "Could not connect to the screen sharing portal"
+      zh-CN: "无法连接屏幕共享授权服务"
+    remote_portal_failed:
+      en: "Could not connect to the remote desktop portal"
+      zh-CN: "连接远程桌面授权服务失败"
+    remote_session_failed:
+      en: "Could not create a remote desktop session"
+      zh-CN: "创建远程桌面会话失败"
+    portal_prompt_timeout:
+      en: "The screen sharing permission prompt timed out"
+      zh-CN: "等待屏幕共享授权超时"
+    select_input_failed:
+      en: "Could not request remote input devices"
+      zh-CN: "申请远程输入设备失败"
+    input_permission_denied:
+      en: "The request for remote input devices was denied"
+      zh-CN: "远程输入设备申请被拒绝"
+    select_source_failed:
+      en: "Could not select a screen source"
+      zh-CN: "选择屏幕源失败"
+    source_permission_denied:
+      en: "The requested screen source was denied"
+      zh-CN: "屏幕源选择被拒绝"
+    remote_start_failed:
+      en: "Could not start remote desktop authorization"
+      zh-CN: "启动远程桌面授权失败"
+    remote_permission_failed:
+      en: "Remote desktop authorization was denied or failed"
+      zh-CN: "远程桌面授权被拒绝或失败"
+    pointer_permission_denied:
+      en: "Permission to use a pointing device was denied"
+      zh-CN: "未获准使用指针输入设备"
+    portal_stream_missing:
+      en: "The screen sharing portal did not provide a video stream"
+      zh-CN: "系统未提供屏幕共享视频流"
+    pipewire_remote_failed:
+      en: "Could not open the PipeWire connection"
+      zh-CN: "无法打开 PipeWire 连接"
+    capture_permission_missing:
+      en: "Screen capture requires system screen sharing permission"
+      zh-CN: "未获得系统屏幕共享授权，无法采集屏幕画面"
+  client:
+    runtime_dir_unavailable:
+      en: "No private daemon IPC directory is available. Set XDG_RUNTIME_DIR or OPLUS_CONNECT_RUNTIME_DIR to a directory owned by this user with mode 0700."
+      zh-CN: "守护进程的私有通信目录不可用。请将 XDG_RUNTIME_DIR 或 OPLUS_CONNECT_RUNTIME_DIR 设为当前用户拥有且权限为 0700 的目录。"
+    socket_connect_failed:
+      en: "Could not connect to the daemon socket"
+      zh-CN: "无法连接守护进程套接字"
+    status_data_missing:
+      en: "The daemon status response is missing data"
+      zh-CN: "守护进程状态响应缺少数据"
+    devices_data_missing:
+      en: "The device list response is missing data"
+      zh-CN: "设备列表响应缺少数据"
+    cast_receive_invalid:
+      en: "The daemon returned an invalid screen casting receive response"
+      zh-CN: "守护进程返回了无效的投屏接收响应"
+    cast_receive_failed:
+      en: "Could not receive screen casting messages"
+      zh-CN: "无法接收投屏消息"
+    expand_receive_invalid:
+      en: "The daemon returned an invalid screen sharing receive response"
+      zh-CN: "守护进程返回了无效的屏幕共享接收响应"
+    expand_receive_rejected:
+      en: "The daemon rejected the screen sharing receive request"
+      zh-CN: "守护进程拒绝了屏幕共享接收请求"
+    kms_status_data_missing:
+      en: "The keyboard and mouse sharing status response is missing data"
+      zh-CN: "键鼠共享状态响应缺少数据"
+    kms_status_invalid:
+      en: "The keyboard and mouse sharing status is invalid"
+      zh-CN: "键鼠共享状态无效"
+    kms_receive_data_missing:
+      en: "The keyboard and mouse sharing receive response is missing data"
+      zh-CN: "键鼠共享接收响应缺少数据"
+    kms_return_invalid:
+      en: "The keyboard and mouse sharing return coordinates are invalid"
+      zh-CN: "键鼠共享返回坐标无效"
+    response_too_large:
+      en: "The daemon response is too large"
+      zh-CN: "守护进程响应过大"
+    response_invalid:
+      en: "The daemon returned an invalid response"
+      zh-CN: "守护进程返回了无效的响应"
+    result_code_missing:
+      en: "The daemon response is missing a result code"
+      zh-CN: "守护进程响应缺少结果代码"
+    request_rejected:
+      en: "The daemon rejected the request"
+      zh-CN: "守护进程拒绝了请求"
+    request_timeout:
+      en: "The daemon request timed out"
+      zh-CN: "守护进程请求超时"
+    cast_status_invalid:
+      en: "The screen casting status response is invalid"
+      zh-CN: "投屏状态响应无效"
+    cast_request_failed:
+      en: "The screen casting request failed"
+      zh-CN: "投屏请求失败"
+    expand_status_invalid:
+      en: "The screen sharing status response is invalid"
+      zh-CN: "屏幕共享状态响应无效"
+    expand_request_rejected:
+      en: "The daemon rejected the screen sharing request"
+      zh-CN: "守护进程拒绝了屏幕共享请求"
+    expand_status_data_missing:
+      en: "The screen sharing status response is missing data"
+      zh-CN: "屏幕共享状态响应缺少数据"
+    expand_status_payload_invalid:
+      en: "The screen sharing status data is malformed"
+      zh-CN: "屏幕共享状态数据格式有误"
+    ack_invalid:
+      en: "The daemon returned an invalid confirmation"
+      zh-CN: "守护进程返回了无效的确认消息"
+    connection_rejected:
+      en: "The connection request was rejected"
+      zh-CN: "连接请求被拒绝"
+  reverse:
+    busy:
+      en: "Another connection request is in progress"
+      zh-CN: "已有连接请求正在进行"
+    already_connected:
+      en: "The device is already connected"
+      zh-CN: "该设备已连接"
+    dial_timeout:
+      en: "Timed out connecting to the device"
+      zh-CN: "连接设备超时"
+    dial_failed:
+      en: "Could not connect to the device"
+      zh-CN: "无法连接设备"
+    approval_timeout:
+      en: "Timed out waiting for device confirmation"
+      zh-CN: "等待设备确认超时"
+    ukey2_response_invalid:
+      en: "The device returned an invalid UKEY2 response"
+      zh-CN: "设备返回了无法解析的 UKEY2 响应"
+    connection_rejected:
+      en: "The device rejected the connection"
+      zh-CN: "设备拒绝了连接"
+    ukey2_negotiation_failed:
+      en: "UKEY2 negotiation failed"
+      zh-CN: "UKEY2 协商失败"
+    ukey2_secret_missing:
+      en: "UKEY2 did not produce a shared secret"
+      zh-CN: "UKEY2 未产生共享密钥"
+    ksc_unavailable:
+      en: "Could not read the KSC"
+      zh-CN: "无法读取 KSC"
+    secure_sync_unencrypted:
+      en: "The device did not return an encrypted SyncSecure message"
+      zh-CN: "设备未返回加密的 SyncSecure"
+    secure_sync_invalid:
+      en: "The SyncSecure response could not be decoded"
+      zh-CN: "SyncSecure 响应无法解析"
+    secure_sync_rejected:
+      en: "The device rejected secure synchronization"
+      zh-CN: "设备拒绝了安全同步"
+    sync_response_invalid:
+      en: "The device Sync response could not be decoded"
+      zh-CN: "设备 Sync 响应无法解析"
+    sync_not_returned:
+      en: "The device did not return a Sync message"
+      zh-CN: "设备未返回 Sync"
+    sync_data_invalid:
+      en: "The device Sync fields could not be decoded"
+      zh-CN: "设备 Sync 字段无法解析"
+    scp_response_invalid:
+      en: "The SCP response could not be decoded"
+      zh-CN: "SCP 响应无法解析"
+    scp_message_unexpected:
+      en: "Unexpected SCP message type"
+      zh-CN: "意外的 SCP 消息类型"
+    send_failed:
+      en: "Could not send data to the device"
+      zh-CN: "向设备发送数据失败"
+    response_timeout:
+      en: "Timed out waiting for the device response"
+      zh-CN: "等待设备响应超时"
+    read_failed:
+      en: "Could not read data from the device"
+      zh-CN: "读取设备数据失败"
+    frame_too_long:
+      en: "The device returned an oversized SCP frame"
+      zh-CN: "设备返回了超长 SCP 帧"

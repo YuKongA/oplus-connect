@@ -1,0 +1,144 @@
+_version: 2
+settings:
+  title:
+    en: "Settings"
+    zh-CN: "设置"
+  options:
+    en: "Options"
+    zh-CN: "选项"
+  dark_mode:
+    en: "Dark mode"
+    zh-CN: "深色模式"
+  dark_mode_description:
+    en: "Use the dark theme"
+    zh-CN: "使用深色主题"
+  light_mode:
+    en: "Light mode"
+    zh-CN: "浅色模式"
+  cast:
+    title:
+      en: "Phone mirroring"
+      zh-CN: "手机投屏"
+    input:
+      en: "Keyboard and mouse"
+      zh-CN: "键盘与鼠标"
+    input_description:
+      en: "Control your phone in the mirroring window"
+      zh-CN: "在投屏窗口中操作手机"
+    input_accessible:
+      en: "Phone control"
+      zh-CN: "键鼠反控"
+    audio:
+      en: "Audio"
+      zh-CN: "音频"
+    audio_description:
+      en: "Play phone audio on this computer"
+      zh-CN: "电脑播放手机声音"
+    audio_accessible:
+      en: "Mirroring audio"
+      zh-CN: "投屏音频"
+    codec:
+      en: "Video codec"
+      zh-CN: "编码方式"
+    codec_description:
+      en: "Prefer H.265 when available"
+      zh-CN: "请优先使用 H.265"
+  tablet:
+    title:
+      en: "Tablet screen sharing"
+      zh-CN: "平板屏幕共享"
+    fps:
+      en: "Frame rate (FPS)"
+      zh-CN: "帧率（FPS）"
+    fps_description:
+      en: "Enter a whole number from 1 to 144. Press Enter or leave the field to save."
+      zh-CN: "输入 1–144 的整数，按回车或移开焦点保存"
+    bitrate:
+      en: "Initial bitrate (kbps)"
+      zh-CN: "初始码率（kbps）"
+    bitrate_description:
+      en: "Enter a whole number from 500 to 50000. Press Enter or leave the field to save."
+      zh-CN: "输入 500–50000 的整数，按回车或移开焦点保存"
+    adaptive:
+      en: "Adaptive bitrate"
+      zh-CN: "动态码率"
+    adaptive_description:
+      en: "Adjust the bitrate as sharing conditions change"
+      zh-CN: "开启后码率会随共享状况变化"
+  direction:
+    group:
+      en: "Keyboard and mouse sharing"
+      zh-CN: "键鼠共享"
+    title:
+      en: "Cursor exit direction"
+      zh-CN: "光标移出方向"
+    description:
+      en: "Move the cursor past this edge to control the other device"
+      zh-CN: "从所选方向移出屏幕进入设备"
+    left:
+      en: "Left"
+      zh-CN: "向左"
+    right:
+      en: "Right"
+      zh-CN: "向右"
+  about:
+    title:
+      en: "About"
+      zh-CN: "关于"
+    description:
+      en: "Connect to ColorOS devices for clipboard sharing, notifications, screen mirroring, and keyboard and mouse sharing."
+      zh-CN: "ColorOS 设备互联客户端，支持剪贴板、通知、投屏与键鼠共享。"
+    affiliation:
+      en: "This app implements the official protocols and is unaffiliated with OPPO, OnePlus or realme."
+      zh-CN: "基于官方协议实现，与 OPPO、OnePlus、realme 无隶属关系。"
+  feedback:
+    input_on:
+      en: "Keyboard and mouse control enabled"
+      zh-CN: "已启用键鼠反控"
+    input_off:
+      en: "Keyboard and mouse control disabled"
+      zh-CN: "已停用键鼠反控"
+    audio_on:
+      en: "Phone audio will play the next time you mirror your phone"
+      zh-CN: "下次投屏将播放手机声音"
+    audio_off:
+      en: "Phone audio will be muted the next time you mirror your phone"
+      zh-CN: "下次投屏将关闭手机声音"
+    direction_saved:
+      en: "The direction change applies the next time you start keyboard and mouse sharing"
+      zh-CN: "共享方向已保存，下次启动键鼠共享生效"
+    direction_save_failed:
+      en: "Could not save the sharing direction: %{detail}"
+      zh-CN: "保存共享方向失败：%{detail}"
+    language_save_failed:
+      en: "Could not save the language preference: %{detail}"
+      zh-CN: "保存语言设置失败：%{detail}"
+    tablet_save_failed:
+      en: "Could not save or apply the settings: %{detail}"
+      zh-CN: "保存失败，设置未应用：%{detail}"
+    cast_save_failed:
+      en: "Mirroring settings apply for this run only because saving failed: %{detail}"
+      zh-CN: "投屏设置仅在本次运行生效，保存失败：%{detail}"
+  language:
+    title:
+      en: "Language"
+      zh-CN: "语言"
+    description:
+      en: "Choose the language used in the app"
+      zh-CN: "选择应用界面语言"
+    system:
+      en: "System"
+      zh-CN: "跟随系统"
+    english:
+      en: "English"
+      zh-CN: "English"
+    simplified_chinese:
+      en: "简体中文"
+      zh-CN: "简体中文"
+  validation:
+    fps:
+      en: "Frame rate must be a whole number from 1 to 144. Changes were not saved."
+      zh-CN: "帧率必须为 1–144 的整数，未保存"
+    bitrate:
+      en: "Bitrate must be a whole number from 500 to 50000. Changes were not saved."
+      zh-CN: "码率必须为 500–50000 的整数，未保存"

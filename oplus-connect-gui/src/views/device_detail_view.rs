@@ -1,5 +1,7 @@
 use crate::client::DaemonClient;
+use crate::diagnostic;
 use crate::expand_cast_session::{ExpandCastPhase, ExpandCastViewState};
+use crate::i18n::{Locale, tr};
 use crate::kms_session::{KmsPhase, KmsViewState};
 use crate::models::*;
 use crate::state::AppState;
@@ -20,6 +22,7 @@ impl DeviceDetailView {
         _window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let device_count = state.known_devices.len();
         let connected_count = state
             .known_devices
@@ -44,18 +47,23 @@ impl DeviceDetailView {
                             .text_xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(Theme::text_primary())
-                            .child("设备"),
+                            .child(locale.text("devices.title")),
                     )
                     .child(div().text_xs().text_color(Theme::text_muted()).child(
                         if device_count == 0 {
-                            "当前无已连接设备".to_string()
+                            locale.text("devices.none_connected").to_owned()
                         } else {
-                            format!("已连接 {connected_count} 台 · 已保存 {device_count} 台")
+                            tr!(
+                                locale,
+                                "devices.summary",
+                                connected = connected_count,
+                                saved = device_count,
+                            )
                         },
                     )),
             )
             .child(if state.known_devices.is_empty() {
-                Self::render_no_device_view().into_any_element()
+                Self::render_no_device_view(locale).into_any_element()
             } else {
                 let offline_count = device_count - connected_count;
                 let mut groups =
@@ -93,24 +101,30 @@ impl DeviceDetailView {
         connected: bool,
         count: usize,
     ) -> impl IntoElement {
-        let title = if connected {
-            "已连接"
+        let locale = Locale::current(cx);
+        let title = locale.text(if connected {
+            "device.connected"
         } else {
-            "离线设备"
-        };
+            "devices.offline"
+        });
         let mut list = div().flex().flex_col().gap(px(8.0)).child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(Theme::text_secondary())
-                .child(format!("{title} · {count}")),
+                .child(tr!(
+                    locale,
+                    "devices.group_count",
+                    title = title,
+                    count = count
+                )),
         );
         if count == 0 {
             return list.child(
                 div()
                     .text_sm()
                     .text_color(Theme::text_muted())
-                    .child("暂无设备在线，可从下方连接已保存的设备。"),
+                    .child(locale.text("devices.offline_hint")),
             );
         }
         for device in state
@@ -136,10 +150,11 @@ impl DeviceDetailView {
         expand_cast: &ExpandCastViewState,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let is_connected = device.is_connected;
         let kind = device.kind();
         let address = device.reconnect_address();
-        let ip_display = address.unwrap_or("未提供");
+        let ip_display = address.unwrap_or(locale.text("devices.address_unavailable"));
         let waiting = state
             .connect_pending
             .as_deref()
@@ -150,13 +165,13 @@ impl DeviceDetailView {
             "Wi-Fi"
         };
         let meta = format!("{link} · {ip_display}");
-        let status_label = if is_connected {
-            "已连接"
+        let status_label = locale.text(if is_connected {
+            "device.connected"
         } else if waiting {
-            "连接中"
+            "devices.connecting"
         } else {
-            "未连接"
-        };
+            "devices.disconnected"
+        });
         let status_color = if is_connected {
             Theme::primary()
         } else {
@@ -205,10 +220,12 @@ impl DeviceDetailView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_lg()
                                             .line_height(rems(1.25))
                                             .font_weight(FontWeight::BOLD)
@@ -242,15 +259,15 @@ impl DeviceDetailView {
             let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
             if kind == DeviceKind::Phone {
                 let casting = state.cast.device_id == device.device_id && state.cast.active();
-                let cast_label = if casting {
+                let cast_label = locale.text(if casting {
                     match state.cast.phase {
-                        CastPhase::Stopping => "停止中…",
-                        CastPhase::Displaying => "停止投屏",
-                        _ => "投屏启动中",
+                        CastPhase::Stopping => "devices.stopping",
+                        CastPhase::Displaying => "devices.cast_stop",
+                        _ => "devices.cast_starting",
                     }
                 } else {
-                    "开始投屏"
-                };
+                    "devices.cast_start"
+                });
                 let cast_id = device_id.clone();
                 actions = actions.child(
                     Button::new("btn-cast")
@@ -281,15 +298,15 @@ impl DeviceDetailView {
             if kind == DeviceKind::Tablet {
                 let ext_active = expand_cast.device_id == device.device_id && expand_cast.active();
                 if ext_active {
-                    let ext_label = match expand_cast.phase {
-                        ExpandCastPhase::Stopping => "停止中…",
+                    let ext_label = locale.text(match expand_cast.phase {
+                        ExpandCastPhase::Stopping => "devices.stopping",
                         ExpandCastPhase::Streaming => match expand_cast.mode {
-                            Some(1) => "停止屏幕扩展",
-                            Some(2) => "停止屏幕镜像",
-                            _ => "停止屏幕共享",
+                            Some(1) => "devices.extend_stop",
+                            Some(2) => "devices.mirror_stop",
+                            _ => "devices.share_stop",
                         },
-                        _ => "共享启动中",
-                    };
+                        _ => "devices.share_starting",
+                    });
                     actions = actions.child(
                         Button::new("btn-expand-cast-stop")
                             .primary()
@@ -308,7 +325,7 @@ impl DeviceDetailView {
                             Button::new("btn-expand-cast-virtual")
                                 .primary()
                                 .disabled(disabled)
-                                .label("屏幕扩展")
+                                .label(locale.text("devices.extend"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_expand_cast(ext_id.clone(), 1, cx);
                                 })),
@@ -317,7 +334,7 @@ impl DeviceDetailView {
                             Button::new("btn-expand-cast-mirror")
                                 .primary()
                                 .disabled(disabled)
-                                .label("屏幕镜像")
+                                .label(locale.text("devices.mirror"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_expand_cast(mirror_id.clone(), 2, cx);
                                 })),
@@ -327,7 +344,7 @@ impl DeviceDetailView {
             actions = actions.child(
                 Button::new("btn-disconnect")
                     .secondary()
-                    .label("断开")
+                    .label(locale.text("devices.disconnect"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.state.cast.device_id == device_id {
                             this.stop_cast(cx);
@@ -347,9 +364,9 @@ impl DeviceDetailView {
                                 .await;
                             let _ = this.update(app, |view, cx| {
                                 view.state.set_toast(if result.is_ok() {
-                                    "正在断开…"
+                                    "devices.disconnecting"
                                 } else {
-                                    "断开失败"
+                                    "devices.disconnect_failed"
                                 });
                                 cx.notify();
                             });
@@ -374,16 +391,17 @@ impl DeviceDetailView {
         expand_cast: &ExpandCastViewState,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let sharing = kms.device_id == device.device_id && kms.active();
-        let label = if sharing {
+        let label = locale.text(if sharing {
             match kms.phase {
-                KmsPhase::Stopping => "停止中…",
-                KmsPhase::Armed | KmsPhase::Sharing => "停止键鼠共享",
-                _ => "共享启动中",
+                KmsPhase::Stopping => "devices.stopping",
+                KmsPhase::Armed | KmsPhase::Sharing => "devices.input_share_stop",
+                _ => "devices.share_starting",
             }
         } else {
-            "键鼠共享"
-        };
+            "devices.input_share"
+        });
         let kms_id = device.device_id.clone();
         Button::new("btn-kms")
             .primary()
@@ -410,12 +428,17 @@ impl DeviceDetailView {
         waiting: bool,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
-        let target = device.kind().label();
+        let locale = Locale::current(cx);
+        let (target, confirm) = match device.kind() {
+            DeviceKind::Phone => ("devices.connect.phone", "devices.connect.confirm_phone"),
+            DeviceKind::Tablet => ("devices.connect.tablet", "devices.connect.confirm_tablet"),
+            DeviceKind::Unknown => ("devices.connect.device", "devices.connect.confirm_device"),
+        };
 
         let forget_id = device.device_id.clone();
         let forget = Button::new("btn-forget")
             .secondary()
-            .label("删除")
+            .label(locale.text("devices.forget"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.forget_device(forget_id.clone(), cx);
             }));
@@ -425,12 +448,11 @@ impl DeviceDetailView {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Theme::text_muted())
-                        .child(format!("缺少上次连接地址，请在{target}的控制中心选择本机")),
-                )
+                .child(div().text_xs().text_color(Theme::text_muted()).child(tr!(
+                    locale,
+                    "devices.connect.missing_address",
+                    target = locale.text(target),
+                )))
                 .child(forget);
         };
 
@@ -438,6 +460,7 @@ impl DeviceDetailView {
         let address = address.to_owned();
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(
@@ -445,17 +468,20 @@ impl DeviceDetailView {
                     .primary()
                     .disabled(state.connect_pending.is_some())
                     .label(if waiting {
-                        format!("等待{target}确认…")
+                        tr!(
+                            locale,
+                            "devices.connect.waiting",
+                            target = locale.text(target)
+                        )
                     } else {
-                        "连接".into()
+                        locale.text("devices.connect.action").into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.state.connect_pending.is_some() {
                             return;
                         }
                         this.state.connect_pending = Some(click_id.clone());
-                        this.state
-                            .set_toast(format!("正在连接，请在{target}上确认"));
+                        this.state.set_toast(confirm);
                         let address = address.clone();
                         let device_id = click_id.clone();
                         cx.notify();
@@ -466,7 +492,9 @@ impl DeviceDetailView {
                             if let Err(error) = result {
                                 let _ = this.update(app, |view, cx| {
                                     if view.state.take_pending_connect(&device_id) {
-                                        view.state.set_toast(format!("连接失败：{error}"));
+                                        view.state.set_toast(diagnostic::message(
+                                            diagnostic::context("device.connection_failed", error),
+                                        ));
                                         cx.notify();
                                     }
                                 });
@@ -478,7 +506,7 @@ impl DeviceDetailView {
             .child(forget)
     }
 
-    fn render_no_device_view() -> impl IntoElement {
+    fn render_no_device_view(locale: Locale) -> impl IntoElement {
         div()
             .flex_1()
             .min_h(px(320.0))
@@ -497,13 +525,13 @@ impl DeviceDetailView {
                     .text_base()
                     .font_weight(FontWeight::BOLD)
                     .text_color(Theme::text_secondary())
-                    .child("未连接设备"),
+                    .child(locale.text("devices.empty")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("连接同一 Wi-Fi 后，在手机或平板的控制中心选择本机"),
+                    .child(locale.text("devices.empty_hint")),
             )
     }
 }

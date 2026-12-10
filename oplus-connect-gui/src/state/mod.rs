@@ -2,6 +2,7 @@ mod approvals;
 pub use approvals::PendingApproval;
 mod devices;
 mod history_list;
+use crate::i18n::{Locale, Message};
 pub(crate) use devices::LocalDeviceInfo;
 use gpui_kit::SharedString;
 use history_list::HistoryList;
@@ -39,7 +40,7 @@ pub enum ClipboardSource {
     Local,
     Remote {
         device_id: Option<SharedString>,
-        name: SharedString,
+        name: Option<SharedString>,
     },
 }
 
@@ -93,12 +94,12 @@ impl From<&str> for DeviceKind {
 }
 
 impl DeviceKind {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Phone => "手机",
-            Self::Tablet => "平板",
-            Self::Unknown => "设备",
-        }
+    pub(crate) fn label(self, locale: Locale) -> &'static str {
+        locale.text(match self {
+            Self::Phone => "device.phone",
+            Self::Tablet => "device.tablet",
+            Self::Unknown => "device.generic",
+        })
     }
 }
 
@@ -206,12 +207,12 @@ pub enum CastPhase {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CastViewState {
     pub device_id: String,
     pub generation: u64,
     pub phase: CastPhase,
-    pub detail: String,
+    pub detail: Message,
 }
 
 impl Default for CastViewState {
@@ -220,7 +221,7 @@ impl Default for CastViewState {
             device_id: String::new(),
             generation: 0,
             phase: CastPhase::Idle,
-            detail: "尚未投屏".into(),
+            detail: "session.cast.idle".into(),
         }
     }
 }
@@ -235,11 +236,11 @@ impl CastViewState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CastEvent {
     Phase(CastPhase),
     Displaying { width: u32, height: u32 },
-    Error(String),
+    Error(Message),
     Closed,
 }
 
@@ -281,7 +282,7 @@ pub struct AppState {
     pub connection_request: Option<PendingApproval>,
     pub active_tab: NavTab,
     // Consumed once by RootView for the Kit notification stack.
-    pub toast_message: Option<String>,
+    pub toast_message: Option<Message>,
 
     pub daemon_running: bool,
     // Set until /status answers or startup fails/times out.
@@ -299,7 +300,7 @@ pub struct AppState {
     pub cast_input: bool,
     pub cast_h265: bool,
     pub expand_cast_settings: crate::persisted::ExpandCastSettings,
-    pub expand_cast_settings_feedback: Option<String>,
+    pub expand_cast_settings_feedback: Option<Message>,
 }
 
 impl Default for AppState {
@@ -336,7 +337,7 @@ impl AppState {
         }
     }
 
-    pub fn set_toast(&mut self, message: impl Into<String>) {
+    pub fn set_toast(&mut self, message: impl Into<Message>) {
         self.toast_message = Some(message.into());
     }
 
@@ -394,7 +395,7 @@ impl AppState {
                 });
             ClipboardSource::Remote {
                 device_id: device_id.map(Into::into),
-                name: name.unwrap_or("移动设备").into(),
+                name: name.map(Into::into),
             }
         };
 
@@ -430,7 +431,7 @@ impl AppState {
     pub fn clear_clipboard_records(&mut self) {
         self.clipboard_history.retain(|r| r.is_favorite);
         self.clipboard_list.invalidate();
-        self.set_toast("已清空，收藏保留");
+        self.set_toast("history.clipboard_cleared");
     }
 
     pub fn add_notification_record(&mut self, mut record: NotificationRecord) {
@@ -466,7 +467,7 @@ impl AppState {
     pub fn clear_notifications(&mut self) {
         self.notification_history.clear();
         self.notification_list.invalidate();
-        self.set_toast("已清空");
+        self.set_toast("history.notifications_cleared");
     }
 }
 

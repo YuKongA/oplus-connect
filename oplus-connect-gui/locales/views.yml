@@ -1,0 +1,294 @@
+_version: 2
+
+view:
+  count:
+    en: '%{count} total'
+    zh-CN: '共 %{count} 条'
+  copy:
+    en: Copy
+    zh-CN: 复制
+  delete:
+    en: Delete
+    zh-CN: 删除
+  cancel:
+    en: Cancel
+    zh-CN: 取消
+
+sidebar:
+  navigation:
+    en: Navigation
+    zh-CN: 导航
+  settings:
+    en: Settings
+    zh-CN: 设置
+  daemon:
+    en: Daemon
+    zh-CN: 守护进程
+  daemon_running:
+    en: Running
+    zh-CN: 运行中
+  daemon_starting:
+    en: Starting
+    zh-CN: 启动中
+  daemon_stopped:
+    en: Stopped
+    zh-CN: 未运行
+
+cast:
+  title:
+    en: Phone mirroring
+    zh-CN: 投屏
+  nav:
+    recent_apps:
+      en: Recent apps
+      zh-CN: 最近应用
+    home:
+      en: Home
+      zh-CN: 主页
+    back:
+      en: Back
+      zh-CN: 返回
+
+clipboard:
+  title:
+    en: Clipboard
+    zh-CN: 剪贴板
+  clear_history:
+    en: Clear clipboard history
+    zh-CN: 清空剪贴板历史记录
+  clear_title:
+    en: Clear clipboard history?
+    zh-CN: 清空剪贴板历史？
+  clear_description:
+    en: Only favorites will stay in your history. Your system clipboard will keep its current contents. This action is permanent.
+    zh-CN: 将删除所有未收藏的历史记录，收藏记录会保留。此操作无法撤销，不会清除系统剪贴板中的当前内容。
+  clear_confirm:
+    en: Clear history
+    zh-CN: 确认清空
+  filter:
+    all:
+      en: All
+      zh-CN: 全部
+    favorites:
+      en: Favorites
+      zh-CN: 收藏
+    desktop:
+      en: Desktop
+      zh-CN: 电脑端
+    mobile:
+      en: Mobile
+      zh-CN: 移动端
+  this_computer:
+    en: This computer
+    zh-CN: 本机电脑
+  metadata_one:
+    en: '%{time} · %{count} character'
+    zh-CN: '%{time} · %{count} 字符'
+  metadata_many:
+    en: '%{time} · %{count} characters'
+    zh-CN: '%{time} · %{count} 字符'
+  copy_content:
+    en: Copy clipboard text
+    zh-CN: 复制剪贴板内容
+  favorite:
+    en: Add to favorites
+    zh-CN: 收藏
+  favorite_record:
+    en: Add clipboard entry to favorites
+    zh-CN: 收藏剪贴板记录
+  unfavorite:
+    en: Remove from favorites
+    zh-CN: 取消收藏
+  delete_record:
+    en: Delete clipboard entry
+    zh-CN: 删除剪贴板记录
+  empty:
+    en: No clipboard history
+    zh-CN: 暂无记录
+  empty_hint:
+    en: Copy text on any connected device to sync it here.
+    zh-CN: 在任一设备复制文本即可同步
+
+notification:
+  title:
+    en: Notifications
+    zh-CN: 通知
+  clear_all:
+    en: Clear all notifications
+    zh-CN: 清空所有通知
+  default_app:
+    en: Device app
+    zh-CN: 设备应用
+  copy_content:
+    en: Copy notification text
+    zh-CN: 复制通知内容
+  delete:
+    en: Delete notification
+    zh-CN: 删除通知
+  default_title:
+    en: New notification
+    zh-CN: 新通知
+  empty:
+    en: No notifications
+    zh-CN: 暂无通知
+  empty_hint:
+    en: Synced notifications appear here.
+    zh-CN: 已同步的设备通知会显示在这里
+
+approval:
+  default_name:
+    en: OPLUS device
+    zh-CN: OPLUS 设备
+  title:
+    en: Device connection request
+    zh-CN: 设备请求连接
+  close:
+    en: Close
+    zh-CN: 关闭
+  name:
+    en: Name
+    zh-CN: 名称
+  device_type:
+    en: Device type
+    zh-CN: 类型
+  connection:
+    en: Connection
+    zh-CN: 连接
+  address:
+    en: Address
+    zh-CN: 地址
+  connection_id:
+    en: Connection ID
+    zh-CN: 识别码
+  sync_notice:
+    en: Allowing this connection will sync your clipboard and notifications.
+    zh-CN: 确认后将同步剪贴板和通知。
+  reject:
+    en: Reject
+    zh-CN: 拒绝
+  allow:
+    en: Allow
+    zh-CN: 允许
+  responding:
+    en: Processing…
+    zh-CN: 处理中…
+  allowed:
+    en: Connection allowed
+    zh-CN: 已允许连接
+  rejected:
+    en: Connection rejected
+    zh-CN: 已拒绝连接
+  failed:
+    en: 'Could not respond to the request. %{detail}'
+    zh-CN: '处理失败：%{detail}'
+
+devices:
+  title:
+    en: Devices
+    zh-CN: 设备
+  none_connected:
+    en: No devices connected
+    zh-CN: 当前无已连接设备
+  summary:
+    en: '%{connected} connected · %{saved} saved'
+    zh-CN: '已连接 %{connected} 台 · 已保存 %{saved} 台'
+  offline:
+    en: Offline devices
+    zh-CN: 离线设备
+  group_count:
+    en: '%{title} · %{count}'
+    zh-CN: '%{title} · %{count}'
+  offline_hint:
+    en: No devices online. You can connect to a saved device below.
+    zh-CN: 暂无设备在线，可从下方连接已保存的设备。
+  address_unavailable:
+    en: No address
+    zh-CN: 未提供
+  connecting:
+    en: Connecting
+    zh-CN: 连接中
+  disconnected:
+    en: Disconnected
+    zh-CN: 未连接
+  stopping:
+    en: Stopping…
+    zh-CN: 停止中…
+  cast_start:
+    en: Mirror phone
+    zh-CN: 开始投屏
+  cast_starting:
+    en: Starting mirroring…
+    zh-CN: 投屏启动中
+  cast_stop:
+    en: Stop mirroring
+    zh-CN: 停止投屏
+  share_starting:
+    en: Starting…
+    zh-CN: 共享启动中
+  share_stop:
+    en: Stop screen sharing
+    zh-CN: 停止屏幕共享
+  extend:
+    en: Extend screen
+    zh-CN: 屏幕扩展
+  extend_stop:
+    en: Stop extending
+    zh-CN: 停止屏幕扩展
+  mirror:
+    en: Mirror screen
+    zh-CN: 屏幕镜像
+  mirror_stop:
+    en: Stop mirroring
+    zh-CN: 停止屏幕镜像
+  disconnect:
+    en: Disconnect
+    zh-CN: 断开
+  disconnecting:
+    en: Disconnecting…
+    zh-CN: 正在断开…
+  disconnect_failed:
+    en: Could not disconnect
+    zh-CN: 断开失败
+  input_share:
+    en: Share keyboard and mouse
+    zh-CN: 键鼠共享
+  input_share_stop:
+    en: Stop keyboard and mouse sharing
+    zh-CN: 停止键鼠共享
+  forget:
+    en: Forget
+    zh-CN: 删除
+  connect:
+    action:
+      en: Connect
+      zh-CN: 连接
+    phone:
+      en: phone
+      zh-CN: 手机
+    tablet:
+      en: tablet
+      zh-CN: 平板
+    device:
+      en: device
+      zh-CN: 设备
+    missing_address:
+      en: 'No saved address. Select this computer in Control Center on your %{target}.'
+      zh-CN: '缺少上次连接地址，请在%{target}的控制中心选择本机'
+    waiting:
+      en: 'Waiting for your %{target}…'
+      zh-CN: '等待%{target}确认…'
+    confirm_phone:
+      en: Confirm on your phone to connect.
+      zh-CN: 正在连接，请在手机上确认
+    confirm_tablet:
+      en: Confirm on your tablet to connect.
+      zh-CN: 正在连接，请在平板上确认
+    confirm_device:
+      en: Confirm on your device to connect.
+      zh-CN: 正在连接，请在设备上确认
+  empty:
+    en: No connected devices
+    zh-CN: 未连接设备
+  empty_hint:
+    en: Join the same Wi-Fi network, then select this computer in your phone or tablet’s Control Center.
+    zh-CN: 连接同一 Wi-Fi 后，在手机或平板的控制中心选择本机

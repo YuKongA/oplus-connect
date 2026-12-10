@@ -1,18 +1,28 @@
+use crate::diagnostic::{self, LocalizedContext};
+use crate::i18n::Locale;
 use crate::state::{
     CastIncoming, CastStatus, DaemonStatus, DeviceInfo, ExpandCastStatus, RemoteDevicePayload,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug)]
-pub struct CastRequestRejected(pub String);
+pub struct CastRequestRejected(pub Option<String>);
+
+impl CastRequestRejected {
+    pub(crate) fn text(&self, locale: Locale) -> &str {
+        self.0
+            .as_deref()
+            .unwrap_or_else(|| locale.text("diagnostics.client.request_rejected"))
+    }
+}
 
 impl std::fmt::Display for CastRequestRejected {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.text(Locale::English))
     }
 }
 
@@ -61,12 +71,7 @@ impl DaemonClient {
     }
 
     fn socket(&self) -> Result<PathBuf> {
-        Self::rpc_socket_path().ok_or_else(|| {
-            anyhow!(
-                "No private daemon IPC directory is available: set XDG_RUNTIME_DIR or \
-                 OPLUS_CONNECT_RUNTIME_DIR to a directory owned by this user with mode 0700"
-            )
-        })
+        Self::rpc_socket_path().localized("diagnostics.client.runtime_dir_unavailable")
     }
 
     /// Asks the daemon to dial a previously paired device on the LAN.
@@ -96,7 +101,8 @@ impl DaemonClient {
 
         crate::TOKIO_RT.spawn_blocking(move || {
             let mut stream = UnixStream::connect(&socket_path)
-                .with_context(|| format!("Cannot connect to UDS socket at {:?}", socket_path))?;
+                .with_context(|| format!("{socket_path:?}"))
+                .localized("diagnostics.client.socket_connect_failed")?;
 
             stream.set_read_timeout(Some(Duration::from_secs(4)))?;
             stream.set_write_timeout(Some(Duration::from_secs(4)))?;
@@ -131,7 +137,7 @@ impl DaemonClient {
         let resp: serde_json::Value = serde_json::from_str(&body)?;
         let data = resp
             .get("data")
-            .ok_or_else(|| anyhow!("No data in /status"))?;
+            .localized("diagnostics.client.status_data_missing")?;
         let status: DaemonStatus = serde_json::from_value(data.clone())?;
         Ok(status)
     }
@@ -141,7 +147,7 @@ impl DaemonClient {
         let resp: serde_json::Value = serde_json::from_str(&body)?;
         let data = resp
             .get("data")
-            .ok_or_else(|| anyhow!("No data in /devices"))?;
+            .localized("diagnostics.client.devices_data_missing")?;
         let devices: Vec<DeviceInfo> = serde_json::from_value(
             data.get("devices")
                 .cloned()
@@ -301,14 +307,14 @@ impl DaemonClient {
             )
             .await?;
         let response: serde_json::Value =
-            serde_json::from_str(&body).with_context(|| "invalid /cast/receive response")?;
+            serde_json::from_str(&body).localized("diagnostics.client.cast_receive_invalid")?;
         if response.get("code").and_then(|v| v.as_i64()) != Some(0) {
-            return Err(anyhow!(
-                "{}",
+            return Err(diagnostic::remote_error(
                 response
                     .get("msg")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("cast receive failed")
+                    .map(str::to_owned),
+                "diagnostics.client.cast_receive_failed",
             ));
         }
         let payloads = response
@@ -428,13 +434,16 @@ impl DaemonClient {
             )
             .await?;
         let response: serde_json::Value =
-            serde_json::from_str(&body).with_context(|| "invalid expand_cast receive response")?;
+            serde_json::from_str(&body).localized("diagnostics.client.expand_receive_invalid")?;
         if response.get("code").and_then(|v| v.as_i64()) != Some(0) {
             let message = response
                 .get("message")
                 .and_then(|v| v.as_str())
-                .unwrap_or("daemon rejected expand_cast receive");
-            return Err(anyhow!("{message}"));
+                .map(str::to_owned);
+            return Err(diagnostic::remote_error(
+                message,
+                "diagnostics.client.expand_receive_rejected",
+            ));
         }
         let messages = response
             .get("data")
@@ -469,10 +478,10 @@ impl DaemonClient {
         serde_json::from_value(
             response
                 .get("data")
-                .context("KMS status lacks data")?
+                .localized("diagnostics.client.kms_status_data_missing")?
                 .clone(),
         )
-        .context("invalid KMS status")
+        .localized("diagnostics.client.kms_status_invalid")
     }
 
     pub async fn kms_receive(
@@ -505,14 +514,14 @@ impl DaemonClient {
         let data: Data = serde_json::from_value(
             response
                 .get("data")
-                .context("KMS receive lacks data")?
+                .localized("diagnostics.client.kms_receive_data_missing")?
                 .clone(),
         )?;
         match data.cross_back {
             Some(position) if position.pct_x.is_finite() && position.pct_y.is_finite() => {
                 Ok(Some((position.pct_x, position.pct_y)))
             }
-            Some(_) => Err(anyhow!("invalid KMS return coordinates")),
+            Some(_) => Err(diagnostic::error("diagnostics.client.kms_return_invalid")),
             None => Ok(None),
         }
     }
@@ -571,37 +580,39 @@ impl DaemonClient {
     ) -> Result<String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::time::timeout(Duration::from_secs(17), async {
-            let mut stream = tokio::net::UnixStream::connect(self.socket()?).await?;
+            let mut stream = tokio::net::UnixStream::connect(self.socket()?)
+                .await
+                .localized("diagnostics.client.socket_connect_failed")?;
             let body = body.unwrap_or("");
             let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             stream.write_all(request.as_bytes()).await?;
             let mut response = Vec::new();
             stream.take(8 * 1024 * 1024 + 1).read_to_end(&mut response).await?;
-            if response.len() > 8 * 1024 * 1024 { return Err(anyhow!("cast IPC response is too large")); }
-            let response = String::from_utf8(response)?;
-            let (_, body) = response.split_once("\r\n\r\n").ok_or_else(|| anyhow!("invalid cast IPC response"))?;
+            if response.len() > 8 * 1024 * 1024 { return Err(diagnostic::error("diagnostics.client.response_too_large")); }
+            let response = String::from_utf8(response).localized("diagnostics.client.response_invalid")?;
+            let (_, body) = response.split_once("\r\n\r\n").localized("diagnostics.client.response_invalid")?;
             // Cast endpoints must return a structured success, never treat a
             // truncated or non-JSON response as a successful send or stop.
-            let value: serde_json::Value = serde_json::from_str(body)?;
-            let code = value["code"].as_i64().context("cast IPC response lacks a result code")?;
+            let value: serde_json::Value = serde_json::from_str(body).localized("diagnostics.client.response_invalid")?;
+            let code = value["code"].as_i64().localized("diagnostics.client.result_code_missing")?;
             if code != 0 {
-                return Err(CastRequestRejected(value["msg"].as_str().unwrap_or("cast request rejected").to_owned()).into());
+                return Err(CastRequestRejected(value["msg"].as_str().map(str::to_owned)).into());
             }
             Ok(body.to_owned())
-        }).await.context("cast IPC request timed out")?
+        }).await.localized("diagnostics.client.request_timeout")?
     }
 }
 
 fn parse_cast_status(body: &str) -> Result<CastStatus> {
     let response: serde_json::Value =
-        serde_json::from_str(body).with_context(|| "invalid cast status response")?;
+        serde_json::from_str(body).localized("diagnostics.client.cast_status_invalid")?;
     if response.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        return Err(anyhow!(
-            "{}",
+        return Err(diagnostic::remote_error(
             response
                 .get("msg")
                 .and_then(|v| v.as_str())
-                .unwrap_or("cast request failed")
+                .map(str::to_owned),
+            "diagnostics.client.cast_request_failed",
         ));
     }
     Ok(serde_json::from_value(
@@ -610,27 +621,30 @@ fn parse_cast_status(body: &str) -> Result<CastStatus> {
 }
 fn parse_expand_cast_status(body: &str) -> Result<ExpandCastStatus> {
     let response: serde_json::Value =
-        serde_json::from_str(body).with_context(|| "invalid expand_cast status response")?;
+        serde_json::from_str(body).localized("diagnostics.client.expand_status_invalid")?;
     if response.get("code").and_then(|v| v.as_i64()) != Some(0) {
         let message = response
             .get("message")
             .or_else(|| response.get("msg"))
             .and_then(|v| v.as_str())
-            .unwrap_or("daemon rejected expand_cast request");
-        return Err(anyhow!("{message}"));
+            .map(str::to_owned);
+        return Err(diagnostic::remote_error(
+            message,
+            "diagnostics.client.expand_request_rejected",
+        ));
     }
     let data = response
         .get("data")
         .cloned()
-        .ok_or_else(|| anyhow!("missing expand_cast status data"))?;
-    serde_json::from_value(data).with_context(|| "malformed expand_cast status payload")
+        .localized("diagnostics.client.expand_status_data_missing")?;
+    serde_json::from_value(data).localized("diagnostics.client.expand_status_payload_invalid")
 }
 
 /// IPC routes answer with `{"code":0,"msg":"success"}`; older ones used
 /// `status`. A successful request must not surface as a connection failure.
 fn ensure_ok(body: &str) -> Result<()> {
     let value: serde_json::Value =
-        serde_json::from_str(body).context("守护进程返回了无效的确认消息")?;
+        serde_json::from_str(body).localized("diagnostics.client.ack_invalid")?;
     let code = value
         .get("code")
         .or_else(|| value.get("status"))
@@ -638,12 +652,12 @@ fn ensure_ok(body: &str) -> Result<()> {
     if code == Some(0) {
         return Ok(());
     }
-    Err(anyhow!(
-        "{}",
+    Err(diagnostic::remote_error(
         value
             .get("msg")
             .and_then(|msg| msg.as_str())
-            .unwrap_or("连接请求被拒绝")
+            .map(str::to_owned),
+        "diagnostics.client.connection_rejected",
     ))
 }
 

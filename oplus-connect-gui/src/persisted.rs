@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
+use crate::i18n::LanguagePreference;
 use crate::state::DeviceInfo;
 
 fn path() -> PathBuf {
@@ -242,6 +243,32 @@ pub fn save_kms_direction(exit_direction: crate::kms_settings::ExitDirection) ->
     save_bytes(&kms_settings_path(), &bytes)
 }
 
+fn language_settings_path() -> PathBuf {
+    oplus_connect_daemon::net_utils::config_dir()
+        .join("oppo-connect")
+        .join("language-settings.json")
+}
+
+fn load_language_preference_at(path: &Path) -> LanguagePreference {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_language_preference() -> LanguagePreference {
+    load_language_preference_at(&language_settings_path())
+}
+
+fn save_language_preference_at(path: &Path, preference: LanguagePreference) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&preference).map_err(io::Error::other)?;
+    save_bytes(path, &bytes)
+}
+
+pub fn save_language_preference(preference: LanguagePreference) -> io::Result<()> {
+    save_language_preference_at(&language_settings_path(), preference)
+}
+
 fn normalize(devices: &mut Vec<DeviceInfo>) {
     let local = crate::state::LocalDeviceInfo::discover();
     devices.retain_mut(|device| local.sanitize_device(device));
@@ -317,6 +344,7 @@ fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::DeviceKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_path() -> PathBuf {
@@ -326,6 +354,30 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn language_preference_replaces_saved_value_and_defaults_to_system() {
+        let path = temp_path();
+        assert_eq!(
+            load_language_preference_at(&path),
+            LanguagePreference::System
+        );
+        for (preference, serialized) in [
+            (LanguagePreference::English, "\"en\""),
+            (LanguagePreference::SimplifiedChinese, "\"zh-CN\""),
+            (LanguagePreference::System, "\"system\""),
+        ] {
+            save_language_preference_at(&path, preference).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), serialized);
+            assert_eq!(load_language_preference_at(&path), preference);
+        }
+        fs::write(&path, b"\"unknown\"").unwrap();
+        assert_eq!(
+            load_language_preference_at(&path),
+            LanguagePreference::System
+        );
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -476,8 +528,8 @@ mod tests {
         save_vec_at(&path, &devices).unwrap();
         let loaded = load_vec_at(&path).unwrap().expect("saved devices");
         assert_eq!(loaded, devices);
-        assert_eq!(loaded[0].kind().label(), "手机");
-        assert_eq!(loaded[1].kind().label(), "平板");
+        assert!(matches!(loaded[0].kind(), DeviceKind::Phone));
+        assert!(matches!(loaded[1].kind(), DeviceKind::Tablet));
         let _ = fs::remove_file(path);
     }
 
@@ -489,7 +541,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_at(&path).unwrap().expect("legacy device");
         assert_eq!(loaded.device_id, "3B161P013CM00000");
-        assert_eq!(loaded.kind().label(), "设备");
+        assert!(matches!(loaded.kind(), DeviceKind::Unknown));
         assert_eq!(loaded.reconnect_address(), Some("192.168.2.181"));
         let _ = fs::remove_file(path);
     }

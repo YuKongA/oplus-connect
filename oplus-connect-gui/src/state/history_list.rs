@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(row.content, " 中🦀 ");
         assert_eq!(row.char_count, 4);
         assert!(
-            matches!(&row.source, ClipboardSource::Remote { name, .. } if name.as_str() == "一加 15T")
+            matches!(&row.source, ClipboardSource::Remote { name: Some(name), .. } if name.as_str() == "一加 15T")
         );
         assert_eq!(app.clipboard_history.len(), 1);
     }
@@ -228,11 +228,11 @@ mod tests {
             [
                 &ClipboardSource::Remote {
                     device_id: Some("b".into()),
-                    name: "一加平板 2 Pro".into()
+                    name: Some("一加平板 2 Pro".into()),
                 },
                 &ClipboardSource::Remote {
                     device_id: Some("a".into()),
-                    name: "一加 13".into()
+                    name: Some("一加 13".into()),
                 },
                 &ClipboardSource::Local,
             ]
@@ -240,7 +240,10 @@ mod tests {
         assert!(app.add_clipboard_record("unknown", false, None, None));
         assert!(matches!(
             &app.clipboard_history[0].source,
-            ClipboardSource::Remote { device_id: None, name } if name.as_str() == "移动设备"
+            ClipboardSource::Remote {
+                device_id: None,
+                name: None
+            }
         ));
     }
 

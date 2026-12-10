@@ -1,10 +1,12 @@
 //! Independent keyboard/mouse sharing lifecycle; no video session is involved.
 use crate::{
     client::{CastRequestRejected, DaemonClient},
+    diagnostic::{self, LocalizedContext},
+    i18n::Message,
     kms_capture::{self, CaptureEvent},
     kms_input::InputMapper,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use std::{
     future::Future,
     time::{Duration, Instant},
@@ -35,7 +37,7 @@ pub struct KmsViewState {
     pub device_id: String,
     pub generation: u64,
     pub phase: KmsPhase,
-    pub detail: String,
+    pub detail: Message,
 }
 
 impl KmsViewState {
@@ -47,7 +49,7 @@ impl KmsViewState {
 pub enum KmsEvent {
     Phase(KmsPhase),
     Closed,
-    Error(String),
+    Error(Message),
 }
 
 pub struct KmsSessionHandle {
@@ -112,7 +114,10 @@ pub fn start(device_id: String, events: mpsc::Sender<KmsEvent>) -> KmsSessionHan
         };
         let event = match result {
             Ok(()) => KmsEvent::Closed,
-            Err(error) => KmsEvent::Error(format!("键鼠共享已停止：{error:#}")),
+            Err(error) => KmsEvent::Error(diagnostic::message(diagnostic::context(
+                "diagnostics.kms.stopped",
+                error,
+            ))),
         };
         let _ = done_tx.send(true);
         let _ = events.send(event).await;
@@ -135,8 +140,10 @@ fn connection_result<T>(result: Result<T>) -> Result<Option<T>> {
         Ok(value) => Ok(Some(value)),
         Err(error)
             if error
-                .downcast_ref::<CastRequestRejected>()
-                .is_some_and(|rejection| rejection.0 == "KMS connection ID is stale") =>
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<CastRequestRejected>())
+                .and_then(|rejection| rejection.0.as_deref())
+                == Some("KMS connection ID is stale") =>
         {
             Ok(None)
         }
@@ -146,7 +153,7 @@ fn connection_result<T>(result: Result<T>) -> Result<Option<T>> {
 async fn request<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(REQUEST_TIMEOUT, future)
         .await
-        .context("守护进程请求超时")?
+        .localized("diagnostics.kms.request_timeout")?
 }
 
 async fn run_session(
@@ -185,8 +192,8 @@ async fn run_session(
             client.kms_input(device_id, connection_id, event),
         )
         .await
-        .context("发送设备输入请求超时")?
-        .context("发送设备输入失败")
+        .localized("diagnostics.kms.send_input_timeout")?
+        .localized("diagnostics.kms.send_input_failed")
     }
 
     async fn flush_motion(
@@ -216,25 +223,25 @@ async fn run_session(
         let ready = tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => return Ok(()),
-            event = capture_rx.recv() => event.context("系统输入捕获未能就绪")?,
+            event = capture_rx.recv() => event.localized("diagnostics.kms.capture_not_ready")?,
         };
         let CaptureEvent::Ready { width, height } = ready else {
-            return Err(anyhow!("系统输入捕获在就绪前发送了输入"));
+            return Err(diagnostic::error("diagnostics.kms.capture_input_before_ready"));
         };
         if *cancel.borrow() { return Ok(()); }
-        if capture.is_finished() { return Err(anyhow!("系统输入捕获已关闭")); }
+        if capture.is_finished() { return Err(diagnostic::error("diagnostics.kms.capture_closed")); }
         tracing::debug!(device_id, phase = ?KmsPhase::Waiting, "kms phase");
         let _ = events.try_send(KmsEvent::Phase(KmsPhase::Waiting));
         started = true;
         // A start request can already have reached the daemon. Finish it before
         // issuing stop, including when cancellation occurs during the request.
-        request(client.kms_start(device_id, width, height, direction.wire_value())).await.context("启动键鼠共享失败")?;
+        request(client.kms_start(device_id, width, height, direction.wire_value())).await.localized("diagnostics.kms.start_failed")?;
         let connected = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut poll = tokio::time::interval(Duration::from_millis(250));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *cancel.borrow() { return Ok(None); }
-                if capture.is_finished() { return Err(anyhow!("系统输入捕获已关闭")); }
+                if capture.is_finished() { return Err(diagnostic::error("diagnostics.kms.capture_closed")); }
                 tokio::select! {
                     biased;
                     _ = cancelled(&mut cancel) => return Ok(None),
@@ -242,8 +249,8 @@ async fn run_session(
                         // Never replay a stale activation or held input after
                         // connection. The disabled portal must not capture yet.
                         Some(CaptureEvent::Deactivated) => {},
-                        Some(_) => return Err(anyhow!("设备就绪前系统意外捕获了输入")),
-                        None => return Err(anyhow!("系统输入捕获已关闭")),
+                        Some(_) => return Err(diagnostic::error("diagnostics.kms.input_before_device_ready")),
+                        None => return Err(diagnostic::error("diagnostics.kms.capture_closed")),
                     },
                     _ = poll.tick() => {
                         let status = request(client.kms_status(device_id)).await?;
@@ -252,7 +259,7 @@ async fn run_session(
                     }
                 }
             }
-        }).await.context("等待键鼠连接超时，请在设备确认连接")??;
+        }).await.localized("diagnostics.kms.connection_timeout")??;
         let Some(id) = connected else { return Ok(()); };
         connection_id = Some(id);
         if *cancel.borrow() { return Ok(()); }
@@ -260,11 +267,11 @@ async fn run_session(
         // Discard only deactivation; never arm with queued pre-connection input.
         while let Ok(event) = capture_rx.try_recv() {
             if !matches!(event, CaptureEvent::Deactivated) {
-                return Err(anyhow!("平板就绪前系统意外捕获了输入"));
+                return Err(diagnostic::error("diagnostics.kms.input_before_tablet_ready"));
             }
         }
         let mut mapper = InputMapper::default();
-        enable.send(true).context("系统输入捕获已退出")?;
+        enable.send(true).localized("diagnostics.kms.capture_exited")?;
         tracing::debug!(device_id, phase = ?KmsPhase::Armed, "kms phase");
         let _ = events.try_send(KmsEvent::Phase(KmsPhase::Armed));
         let mut sharing = false;
@@ -286,7 +293,7 @@ async fn run_session(
         motion_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if *cancel.borrow() { return Ok(()); }
-            if capture.is_finished() { return Err(anyhow!("系统输入捕获已关闭")); }
+            if capture.is_finished() { return Err(diagnostic::error("diagnostics.kms.capture_closed")); }
             tokio::select! {
                 _ = cancelled(&mut cancel) => return Ok(()),
                 // A return is a control-plane edge: service it ahead of the
@@ -302,7 +309,7 @@ async fn run_session(
                     pending_dx = 0;
                     pending_dy = 0;
                     return_tx.send(Some(kms_capture::ReturnRequest { activation: current, pct_x, pct_y }))
-                        .context("系统输入返回通道已退出")?;
+                        .localized("diagnostics.kms.return_channel_closed")?;
                     return_sent = Some(current);
                 },
                 _ = motion_flush.tick(), if sharing && (pending_dx != 0 || pending_dy != 0) => {
@@ -339,16 +346,16 @@ async fn run_session(
                     }
                 },
                 event = capture_rx.recv() => {
-                    let event = event.context("系统输入捕获已关闭")?;
+                    let event = event.localized("diagnostics.kms.capture_closed")?;
                     last_capture_at = Instant::now();
                     match &event {
-                        CaptureEvent::Ready { .. } => return Err(anyhow!("显示器布局已改变，请重新启动共享")),
+                        CaptureEvent::Ready { .. } => return Err(diagnostic::error("diagnostics.kms.display_layout_changed")),
                         CaptureEvent::Activated { activation: current, .. } => {
-                            if sharing { return Err(anyhow!("系统输入捕获重复激活")); }
+                            if sharing { return Err(diagnostic::error("diagnostics.kms.capture_already_active")); }
                             mapper.reset();
                             // Clear any return request from the retired activation
                             // before allowing input for this one.
-                            return_tx.send(None).context("系统输入返回通道已退出")?;
+                            return_tx.send(None).localized("diagnostics.kms.return_channel_closed")?;
                             activation = Some(*current);
                             return_sent = None;
                             pending_dx = 0;
@@ -363,9 +370,9 @@ async fn run_session(
                             return_sent = None;
                             pending_dx = 0;
                             pending_dy = 0;
-                            return_tx.send(None).context("系统输入返回通道已退出")?;
+                            return_tx.send(None).localized("diagnostics.kms.return_channel_closed")?;
                             tracing::debug!(device_id, activation = ?retired, "kms activation returned");
-                            if connection_result(request(client.kms_release(device_id, id)).await.context("释放按键失败"))?.is_none() {
+                            if connection_result(request(client.kms_release(device_id, id)).await.localized("diagnostics.kms.release_failed"))?.is_none() {
                                 return Ok(());
                             }
                             mapper.reset();
@@ -413,8 +420,9 @@ async fn run_session(
             )
             .await
             {
-                Ok(result) => connection_result(result.context("释放按键失败")).map(|_| ()),
-                Err(_) => Err(anyhow!("释放按键超时")),
+                Ok(result) => connection_result(result.localized("diagnostics.kms.release_failed"))
+                    .map(|_| ()),
+                Err(_) => Err(diagnostic::error("diagnostics.kms.release_timeout")),
             }
         } else {
             Ok(())
@@ -422,8 +430,8 @@ async fn run_session(
         let stop = if started {
             tokio::time::timeout(Duration::from_millis(1500), client.kms_stop(device_id))
                 .await
-                .map_err(|_| anyhow!("停止键鼠共享超时"))
-                .and_then(|r| r.context("停止键鼠共享失败"))
+                .map_err(|_| diagnostic::error("diagnostics.kms.stop_timeout"))
+                .and_then(|r| r.localized("diagnostics.kms.stop_failed"))
         } else {
             Ok(())
         };
@@ -431,14 +439,14 @@ async fn run_session(
     };
     let (portal, cleanup) = tokio::join!(capture, cleanup);
     let portal = portal
-        .context("系统输入捕获任务异常退出")
+        .localized("diagnostics.kms.capture_task_failed")
         .and_then(|result| result);
     combine(combine(result, portal), cleanup)
 }
 
 fn combine(first: Result<()>, second: Result<()>) -> Result<()> {
     match (first, second) {
-        (Err(first), Err(second)) => Err(anyhow!("{first:#}；{second:#}")),
+        (Err(first), Err(second)) => Err(diagnostic::combined(first, second)),
         (Err(error), _) | (_, Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
     }
@@ -455,11 +463,15 @@ mod tests {
             "device is not connected",
             "KMS input queue is full or closed",
         ] {
-            let error =
-                anyhow::Error::new(CastRequestRejected(message.to_owned())).context("input");
+            let error = diagnostic::context(
+                "diagnostics.kms.send_input_failed",
+                CastRequestRejected(Some(message.to_owned())),
+            );
             assert!(connection_result::<()>(Err(error)).is_err());
         }
-        assert!(connection_result::<()>(Err(anyhow!("KMS connection ID is stale"))).is_err());
-        assert!(connection_result::<()>(Err(anyhow!("request timed out"))).is_err());
+        assert!(
+            connection_result::<()>(Err(anyhow::anyhow!("KMS connection ID is stale"))).is_err()
+        );
+        assert!(connection_result::<()>(Err(anyhow::anyhow!("request timed out"))).is_err());
     }
 }

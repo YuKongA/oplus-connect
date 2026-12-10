@@ -6,10 +6,10 @@ use crate::cast_media::{
     FrameSender, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig, SignalingMessage,
     probe_config, spawn_receiver,
 };
-use crate::client::CastRequestRejected;
-use crate::client::DaemonClient;
+use crate::client::{CastRequestRejected, DaemonClient};
+use crate::diagnostic::{self, LocalizedContext};
 use crate::state::{CastEvent, CastIncoming, CastPhase};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use oplus_connect_daemon::cast::control::CastLockStatus;
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
@@ -108,7 +108,10 @@ pub fn start(
             Ok(()) => CastEvent::Closed,
             Err(error) => {
                 tracing::warn!("cast session for {device_id} failed: {error:#}");
-                CastEvent::Error(format!("投屏已停止：{error:#}"))
+                CastEvent::Error(diagnostic::message(diagnostic::context(
+                    "diagnostics.cast.stopped",
+                    error,
+                )))
             }
         };
         let _ = done_tx.send(true);
@@ -140,7 +143,7 @@ async fn run_session(
     let probe_settings = config.clone();
     tokio::task::spawn_blocking(move || probe_config(&probe_settings))
         .await
-        .context("媒体检查线程失败")??;
+        .localized("diagnostics.cast.probe_thread_failed")??;
     if *cancel.borrow() {
         return Ok(());
     }
@@ -168,14 +171,23 @@ async fn run_session(
         }
         Ok(_) => Ok(()),
         Err(error) if error.downcast_ref::<CastRequestRejected>().is_some() => {
-            return Err(error.context("投屏启动被拒绝"));
+            return Err(diagnostic::context(
+                "diagnostics.cast.start_rejected",
+                error,
+            ));
         }
-        Err(error) => Err(error.context("启动投屏监听失败")),
+        Err(error) => Err(diagnostic::context(
+            "diagnostics.cast.listener_start_failed",
+            error,
+        )),
     };
     let stop_result = client.cast_stop(device_id).await;
     match (result, stop_result) {
         (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error.context("本地媒体已关闭，守护进程停止请求失败")),
+        (Ok(()), Err(error)) => Err(diagnostic::context(
+            "diagnostics.cast.stop_request_failed",
+            error,
+        )),
         (Ok(()), Ok(())) => Ok(()),
     }
 }
@@ -194,7 +206,7 @@ impl Peer {
     fn queue_input(&mut self, input: MediaInput) -> Result<()> {
         self.inputs
             .try_send(input)
-            .map_err(|_| anyhow!("键鼠反控队列已满或通道已关闭"))?;
+            .localized("diagnostics.cast.input_queue_unavailable")?;
         self.input_used = true;
         Ok(())
     }
@@ -202,7 +214,7 @@ impl Peer {
     fn update_input_status(&mut self, status: PeerInputStatus) -> Result<()> {
         self.input_status = status;
         if self.input_used && !status.ready {
-            return Err(anyhow!("键鼠反控通道已关闭"));
+            return Err(diagnostic::error("diagnostics.cast.input_channel_closed"));
         }
         Ok(())
     }
@@ -272,7 +284,7 @@ async fn pump_session(
     let mut has_frame = false;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_event = None;
+    let mut last_progress = None;
     let mut lock = CastLockStatus::default();
     let mut handled_wake = None;
     let result = loop {
@@ -280,7 +292,7 @@ async fn pump_session(
             _ = cancelled(cancel) => break Ok(()),
             _ = tokio::time::sleep_until(startup_deadline), if !has_frame => {
                 if frames.video_peer().is_some() { has_frame = true; continue; }
-                break Err(anyhow!("等待手机连接或画面超时，请在手机确认投屏授权后重试"));
+                break Err(diagnostic::error("diagnostics.cast.connection_timeout"));
             },
             input = inputs.recv() => {
                 let Some(input) = input else { break Ok(()); };
@@ -331,11 +343,13 @@ async fn pump_session(
                 };
                 let status = match status { Ok(status) => status, Err(error) => break Err(error) };
                 lock = status.lock;
-                let Some(status) = status.status else { break Err(anyhow!("手机投屏监听已关闭")); };
-                if status.state == "closed" { break Err(anyhow!("{}", status.last_error.as_deref().unwrap_or("投屏连接已关闭"))); }
+                let Some(status) = status.status else { break Err(diagnostic::error("diagnostics.cast.listener_closed")); };
+                if status.state == "closed" {
+                    break Err(diagnostic::remote_error(status.last_error, "diagnostics.cast.connection_closed"));
+                }
                 let stale: Vec<_> = peers.keys().copied().filter(|id| !status.connection_ids.contains(id)).collect();
                 if stale.iter().any(|id| peers[id].input_used) {
-                    break Err(anyhow!("键鼠反控连接已关闭"));
+                    break Err(diagnostic::error("diagnostics.cast.input_connection_closed"));
                 }
                 for id in stale {
                     if let Some(peer) = peers.remove(&id) { stop_peer(peer).await; }
@@ -375,18 +389,17 @@ async fn pump_session(
             break Err(error);
         }
         has_frame |= video_peer.is_some();
-        let event = if let Some((width, height)) = video_peer
+        let dimensions = video_peer
             .and_then(|id| peers.get(&id))
-            .and_then(|peer| peer.dimensions)
-        {
-            CastEvent::Displaying { width, height }
-        } else if peers.is_empty() {
-            CastEvent::Phase(CastPhase::Waiting)
-        } else {
-            CastEvent::Phase(CastPhase::Negotiating)
-        };
-        if last_event.as_ref() != Some(&event) {
-            last_event = Some(event.clone());
+            .and_then(|peer| peer.dimensions);
+        let progress = (dimensions, peers.is_empty());
+        if last_progress != Some(progress) {
+            last_progress = Some(progress);
+            let event = match progress {
+                (Some((width, height)), _) => CastEvent::Displaying { width, height },
+                (None, true) => CastEvent::Phase(CastPhase::Waiting),
+                (None, false) => CastEvent::Phase(CastPhase::Negotiating),
+            };
             tokio::select! {
                 _ = cancelled(cancel) => break Ok(()),
                 sent = events.send(event) => if sent.is_err() { break Ok(()); },
@@ -506,7 +519,9 @@ async fn pump_peer(
         for _ in 0..INPUT_CAPACITY {
             let Ok(input) = inputs.try_recv() else { break };
             // Once routed, input must not be silently lost (especially releases).
-            receiver.send_input(input).context("发送键鼠反控失败")?;
+            receiver
+                .send_input(input)
+                .localized("diagnostics.cast.input_send_failed")?;
         }
         let received = client.cast_receive_batch(device_id, id, 16).await?;
         let empty = received.is_empty();
@@ -578,22 +593,22 @@ fn signaling_from_json(payload: &Value) -> Result<Option<SignalingMessage>> {
             type_: type_.to_owned(),
             sdp: payload["sdp"]
                 .as_str()
-                .context("SDP 消息缺少 sdp")?
+                .localized("diagnostics.cast.sdp_missing")?
                 .to_owned(),
         })),
         Some("candidate") => {
             let label = payload
                 .get("label")
                 .or_else(|| payload.get("sdpMLineIndex"))
-                .context("ICE 消息缺少 m-line")?;
+                .localized("diagnostics.cast.ice_mline_missing")?;
             let index = label
                 .as_u64()
                 .or_else(|| label.as_str().and_then(|s| s.parse().ok()))
-                .context("ICE m-line 无效")?;
+                .localized("diagnostics.cast.ice_mline_invalid")?;
             Ok(Some(SignalingMessage::Ice {
                 candidate: payload["candidate"]
                     .as_str()
-                    .context("ICE 消息缺少 candidate")?
+                    .localized("diagnostics.cast.ice_candidate_missing")?
                     .to_owned(),
                 sdp_mline_index: u32::try_from(index)?,
                 mid: payload.get("id").and_then(Value::as_str).map(str::to_owned),

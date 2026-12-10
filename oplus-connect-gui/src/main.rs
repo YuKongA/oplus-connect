@@ -17,7 +17,8 @@ fn main() {
             oplus_connect_gui::theme::Theme::init(cx);
 
             let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel();
-            oplus_connect_gui::tray::start(tray_tx);
+            let (locale, locale_updates) = oplus_connect_gui::i18n::init(cx);
+            oplus_connect_gui::tray::start(tray_tx, locale, locale_updates);
 
             let startup = oplus_connect_gui::open_main_window(cx, None);
             cx.spawn(async move |app| {

@@ -10,18 +10,10 @@ pub enum ExitDirection {
 }
 
 impl ExitDirection {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label_key(self) -> &'static str {
         match self {
-            Self::Left => "向左",
-            Self::Right => "向右",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "向左" => Some(Self::Left),
-            "向右" => Some(Self::Right),
-            _ => None,
+            Self::Left => "settings.direction.left",
+            Self::Right => "settings.direction.right",
         }
     }
 

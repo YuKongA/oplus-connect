@@ -25,7 +25,7 @@ if [[ -n ${OPLUS_CONNECT_SOURCE_URL:-} ]]; then
   _source_name=oplus-connect-local
 fi
 source=("${_source_name}::git+${OPLUS_CONNECT_SOURCE_URL:-${url}.git}" 'oplus-connect.desktop')
-sha256sums=('SKIP' 'd710c773ba7476e0df6a726d3e7b30447e81afb9eaba8b518f15ba662bf3b021')
+sha256sums=('SKIP' '6d69f5ba64146cd642df010ae421b6ac519197509d6b5bc8644f638a7213ae4c')
 
 pkgver() {
   cd "$srcdir/$_source_name"

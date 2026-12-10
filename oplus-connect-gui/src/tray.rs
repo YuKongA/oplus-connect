@@ -1,3 +1,5 @@
+use crate::i18n::Locale;
+use std::sync::mpsc::Receiver;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub enum TrayCommand {
@@ -8,6 +10,7 @@ pub enum TrayCommand {
 
 struct Tray {
     commands: UnboundedSender<TrayCommand>,
+    locale: Locale,
 }
 
 impl ksni::Tray for Tray {
@@ -20,7 +23,7 @@ impl ksni::Tray for Tray {
     }
 
     fn title(&self) -> String {
-        "OPLUS 互联".into()
+        self.locale.text("app.title").into()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -31,7 +34,7 @@ impl ksni::Tray for Tray {
 
         vec![
             StandardItem {
-                label: "显示窗口".into(),
+                label: self.locale.text("tray.show").into(),
                 activate: Box::new(|tray: &mut Tray| {
                     let _ = tray.commands.send(TrayCommand::ShowMainWindow);
                 }),
@@ -40,7 +43,7 @@ impl ksni::Tray for Tray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "退出应用".into(),
+                label: self.locale.text("tray.quit").into(),
                 activate: Box::new(|tray: &mut Tray| {
                     let _ = tray.commands.send(TrayCommand::Quit);
                 }),
@@ -52,17 +55,20 @@ impl ksni::Tray for Tray {
 }
 
 /// Starts the tray service and forwards menu actions to GPUI.
-pub fn start(commands: UnboundedSender<TrayCommand>) {
+pub fn start(commands: UnboundedSender<TrayCommand>, locale: Locale, updates: Receiver<Locale>) {
     std::thread::Builder::new()
         .name("oplus-connect-tray".into())
         .spawn(move || {
             use ksni::blocking::TrayMethods;
 
-            let tray = Tray { commands };
+            let tray = Tray { commands, locale };
             match tray.spawn() {
-                Ok(_handle) => {
-                    // Keep the service handle and thread alive for the process lifetime.
-                    std::thread::park();
+                Ok(handle) => {
+                    for locale in updates {
+                        if handle.update(|tray| tray.locale = locale).is_none() {
+                            break;
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!("system tray unavailable: {error}");

@@ -6,12 +6,16 @@ pub mod notification_view;
 pub mod settings_view;
 pub mod window_frame;
 
+use crate::i18n::LanguagePreference;
+use crate::kms_settings::ExitDirection;
 use crate::models::NavTab;
 use crate::state::{AppState, DeviceKind};
 use crate::theme::Theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::select::SelectState;
 use gpui_kit::*;
 
 fn device_icon(kind: DeviceKind, size: Pixels, fallback_color: Hsla) -> AnyElement {
@@ -32,16 +36,32 @@ fn device_artwork(path: &'static str, size: Pixels) -> impl IntoElement {
     img(path).size(size).object_fit(ObjectFit::Contain)
 }
 
-/// Dropdown the settings page renders for protocol selections.
-pub type SelectState = gpui_kit::component::select::SelectState<
-    gpui_kit::component::searchable_list::SearchableVec<&'static str>,
->;
+#[derive(Clone)]
+pub(crate) struct SettingChoice<T> {
+    pub(crate) value: T,
+    pub(crate) label: &'static str,
+}
+
+impl<T: Clone + PartialEq> SearchableListItem for SettingChoice<T> {
+    type Value = T;
+
+    fn title(&self) -> SharedString {
+        self.label.into()
+    }
+
+    fn value(&self) -> &T {
+        &self.value
+    }
+}
+
+pub(crate) type SettingsSelect<T> = SelectState<SearchableVec<T>>;
 
 /// Widgets the root view owns so the settings page can drive them.
 #[derive(Clone, Copy)]
 pub struct SettingsControls<'a> {
-    pub codec: &'a Entity<SelectState>,
-    pub kms_direction: &'a Entity<SelectState>,
+    pub(crate) codec: &'a Entity<SettingsSelect<&'static str>>,
+    pub(crate) kms_direction: &'a Entity<SettingsSelect<SettingChoice<ExitDirection>>>,
+    pub(crate) language: &'a Entity<SettingsSelect<SettingChoice<LanguagePreference>>>,
     pub expand_cast_fps: &'a Entity<gpui_kit::component::input::InputState>,
     pub expand_cast_bitrate: &'a Entity<gpui_kit::component::input::InputState>,
     pub adaptive: bool,

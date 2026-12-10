@@ -6,8 +6,10 @@ pub mod cast_media;
 pub mod cast_session;
 pub mod cast_settings;
 pub mod client;
+mod diagnostic;
 pub mod expand_cast_media;
 pub mod expand_cast_session;
+pub mod i18n;
 pub mod icons;
 pub mod kms_capture;
 pub mod kms_input;
@@ -22,12 +24,15 @@ pub mod theme;
 pub mod tray;
 pub mod views;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 /// Version shown in the title bar and settings.
 pub const APP_VERSION: &str = "v1.0.0";
 
 use client::DaemonClient;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
+use i18n::{Locale, Message};
 use models::*;
 use state::{AppState, CastEvent, CastPhase, CastViewState, DeviceKind};
 use std::sync::LazyLock;
@@ -76,7 +81,7 @@ pub fn open_main_window(
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("oplus-connect".into()),
         titlebar: Some(TitlebarOptions {
-            title: Some("OPLUS 互联".into()),
+            title: Some(Locale::current(cx).text("app.title").into()),
             ..gpui_kit::component::TitleBar::title_bar_options()
         }),
         focus: true,
@@ -90,6 +95,7 @@ pub fn open_main_window(
 
 pub struct RootView {
     pub state: AppState,
+    title_locale: Locale,
     approval_modal: views::confirm_modal::ConfirmModal,
     pub kms: kms_session::KmsViewState,
     kms_session: Option<kms_session::KmsSessionHandle>,
@@ -195,6 +201,7 @@ impl RootView {
         state.daemon_starting = true;
         let mut view = Self {
             state,
+            title_locale: Locale::current(cx),
             approval_modal: Default::default(),
             kms: kms_session::KmsViewState::default(),
             kms_session: None,
@@ -304,7 +311,7 @@ impl RootView {
             device_id: device_id.clone(),
             generation,
             phase: kms_session::KmsPhase::Preparing,
-            detail: "等待系统授权全局键鼠捕获…".into(),
+            detail: "session.kms.permission".into(),
         };
         let (tx, mut rx) = mpsc::channel(16);
         self.kms_session = Some(kms_session::start(device_id, tx));
@@ -325,21 +332,17 @@ impl RootView {
                             KmsEvent::Phase(phase) => {
                                 view.kms.phase = phase;
                                 view.kms.detail = match phase {
-                                    KmsPhase::Waiting => "等待键鼠通道连接…",
-                                    KmsPhase::Armed => {
-                                        "已就绪：从设置的电脑边缘移入设备；从设备相对边缘移回"
-                                    }
-                                    KmsPhase::Sharing => {
-                                        "正在控制设备 · 键鼠均作用于设备，从相对边缘移回电脑"
-                                    }
-                                    _ => "正在准备键鼠共享…",
+                                    KmsPhase::Waiting => "session.kms.waiting",
+                                    KmsPhase::Armed => "session.kms.armed",
+                                    KmsPhase::Sharing => "session.kms.sharing",
+                                    _ => "session.kms.preparing",
                                 }
                                 .into();
                             }
                             KmsEvent::Closed => {
                                 view.kms_session = None;
                                 view.kms.phase = KmsPhase::Idle;
-                                view.kms.detail = "键鼠共享已停止".into();
+                                view.kms.detail = "session.kms.stopped".into();
                             }
                             KmsEvent::Error(error) => {
                                 view.kms_session = None;
@@ -364,7 +367,7 @@ impl RootView {
         if let Some(session) = &self.kms_session {
             session.stop();
             self.kms.phase = kms_session::KmsPhase::Stopping;
-            self.kms.detail = "正在释放按键并关闭键鼠共享…".into();
+            self.kms.detail = "session.kms.stopping".into();
             cx.notify();
         }
     }
@@ -397,9 +400,9 @@ impl RootView {
             generation,
             phase: expand_cast_session::ExpandCastPhase::Preparing,
             detail: match mode {
-                Some(1) => "正在准备屏幕扩展，请在系统弹窗中授权…",
-                Some(2) => "正在准备屏幕镜像，请在系统弹窗中授权…",
-                _ => "正在准备屏幕共享…",
+                Some(1) => "session.screen.preparing_extend",
+                Some(2) => "session.screen.preparing_mirror",
+                _ => "session.screen.preparing",
             }
             .into(),
             width: 2016,
@@ -430,23 +433,23 @@ impl RootView {
                                 view.expand_cast.phase = phase;
                                 view.expand_cast.detail = match (phase, view.expand_cast.mode) {
                                     (ExpandCastPhase::WaitingForTablet, Some(1)) => {
-                                        "屏幕扩展：等待平板连接，并在系统弹窗中授权…"
+                                        "session.screen.waiting_extend"
                                     }
                                     (ExpandCastPhase::WaitingForTablet, Some(2)) => {
-                                        "屏幕镜像：等待平板连接，并在系统弹窗中授权…"
+                                        "session.screen.waiting_mirror"
                                     }
                                     (ExpandCastPhase::WaitingForTablet, _) => {
-                                        "等待平板连接，请在系统弹窗选择要共享的显示器…"
+                                        "session.screen.waiting"
                                     }
                                     (ExpandCastPhase::Streaming, Some(1)) => {
-                                        "扩展屏源已授权，正在启动推流（实际显示效果取决于系统）"
+                                        "session.screen.streaming_extend"
                                     }
                                     (ExpandCastPhase::Streaming, Some(2)) => {
-                                        "显示器源已授权，正在启动镜像推流"
+                                        "session.screen.streaming_mirror"
                                     }
-                                    (ExpandCastPhase::Streaming, _) => "屏幕共享推流已启动",
-                                    (ExpandCastPhase::Stopping, _) => "正在停止共享屏幕…",
-                                    _ => "正在准备屏幕共享…",
+                                    (ExpandCastPhase::Streaming, _) => "session.screen.streaming",
+                                    (ExpandCastPhase::Stopping, _) => "session.screen.stopping",
+                                    _ => "session.screen.preparing",
                                 }
                                 .into();
                             }
@@ -457,7 +460,7 @@ impl RootView {
                             ExpandCastEvent::Closed => {
                                 view.expand_cast_session = None;
                                 view.expand_cast.phase = ExpandCastPhase::Idle;
-                                view.expand_cast.detail = "屏幕共享已停止".into();
+                                view.expand_cast.detail = "session.screen.stopped".into();
                             }
                             ExpandCastEvent::Error(error) => {
                                 view.expand_cast_session = None;
@@ -482,7 +485,7 @@ impl RootView {
         if let Some(session) = &self.expand_cast_session {
             session.stop();
             self.expand_cast.phase = expand_cast_session::ExpandCastPhase::Stopping;
-            self.expand_cast.detail = "正在停止共享屏幕…".into();
+            self.expand_cast.detail = "session.screen.stopping".into();
             cx.notify();
         }
     }
@@ -504,7 +507,7 @@ impl RootView {
             device_id: device_id.clone(),
             generation,
             phase: CastPhase::Probing,
-            detail: "检查视频解码与显示环境…".into(),
+            detail: "session.cast.probing".into(),
         };
         let (tx, mut rx) = mpsc::channel(16);
         let (frame_tx, mut frame_rx) = cast_media::frame_channel();
@@ -639,7 +642,7 @@ impl RootView {
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("oplus-connect-cast".into()),
             titlebar: Some(TitlebarOptions {
-                title: Some("OPLUS 互联 · 投屏".into()),
+                title: Some(Locale::current(cx).text("app.cast_title").into()),
                 ..gpui_kit::component::TitleBar::title_bar_options()
             }),
             focus: true,
@@ -686,7 +689,7 @@ impl RootView {
         if let Some(session) = &self.cast_session {
             session.stop();
             self.state.cast.phase = CastPhase::Stopping;
-            self.state.cast.detail = "正在关闭投屏连接…".into();
+            self.state.cast.detail = "session.cast.stopping".into();
         }
     }
 
@@ -897,7 +900,7 @@ impl RootView {
         }
         self.state.known_devices_dirty = true;
         self.flush_known_devices(cx);
-        self.state.set_toast("已删除该设备");
+        self.state.set_toast("device.forgotten");
         cx.notify();
     }
 
@@ -939,7 +942,7 @@ impl RootView {
                             self.state.daemon_startup_failures.saturating_add(1);
                         if self.state.daemon_startup_failures >= STARTUP_MAX_ATTEMPTS {
                             self.state.daemon_starting = false;
-                            self.state.set_toast("守护进程启动超时，请检查日志");
+                            self.state.set_toast("daemon.startup_timeout");
                             changed = true;
                         }
                     }
@@ -995,7 +998,7 @@ impl RootView {
                     .is_some_and(|pending| !device_missing(&self.state.known_devices, pending))
                 {
                     self.state.connect_pending = None;
-                    self.state.set_toast("已连接");
+                    self.state.set_toast("device.connected");
                     changed = true;
                 }
                 changed
@@ -1007,11 +1010,10 @@ impl RootView {
                     return known_changed;
                 }
                 if self.state.cast.active() || self.kms.active() || self.expand_cast.active() {
-                    self.state
-                        .set_toast("手机请求投屏，但已有会话正在进行或停止中，请先结束该会话");
+                    self.state.set_toast("session.cast.incoming_busy");
                     return true;
                 }
-                self.state.set_toast("手机请求投屏，正在启动…");
+                self.state.set_toast("session.cast.incoming");
                 self.start_cast(device_id, cx);
                 true
             }
@@ -1029,19 +1031,17 @@ impl RootView {
                     return known_changed;
                 }
                 if self.kms.active() || self.expand_cast.active() || self.state.cast.active() {
-                    self.state
-                        .set_toast("平板请求共享，但已有会话正在进行或停止中，请先结束该会话");
+                    self.state.set_toast("session.screen.incoming_busy");
                     return true;
                 }
                 if mode == 0 {
-                    self.state
-                        .set_toast("平板请求键鼠共享，请在系统弹窗中授权捕获键鼠");
+                    self.state.set_toast("session.kms.incoming");
                     self.start_kms(device_id, cx);
                 } else {
                     self.state.set_toast(if mode == 1 {
-                        "平板请求屏幕扩展，请在系统弹窗中授权"
+                        "session.screen.incoming_extend"
                     } else {
-                        "平板请求屏幕镜像，请在系统弹窗中授权"
+                        "session.screen.incoming_mirror"
                     });
                     self.start_expand_cast_with_mode(device_id, Some(mode), cx);
                 }
@@ -1074,7 +1074,7 @@ impl RootView {
                             .as_str()
                             .map(str::trim)
                             .filter(|name| !name.is_empty())
-                            .unwrap_or("OPLUS 设备")
+                            .unwrap_or_default()
                             .to_string(),
                         device_type: data["device_type"].as_str().unwrap_or_default().to_string(),
                         connect_type: data["connect_type"].as_str().unwrap_or("wlan").to_string(),
@@ -1125,10 +1125,17 @@ impl RootView {
                             return false;
                         }
                         if event_type == "connect_failed" {
-                            let reason = data["reason"].as_str().unwrap_or("未知原因");
-                            self.state.set_toast(format!("连接失败：{reason}"));
+                            let message = if let Some(error) = diagnostic::reverse_reason(data) {
+                                diagnostic::message(diagnostic::context(
+                                    "device.connection_failed",
+                                    error,
+                                ))
+                            } else {
+                                "device.connection_failed_unknown".into()
+                            };
+                            self.state.set_toast(message);
                         } else {
-                            self.state.set_toast("已连接");
+                            self.state.set_toast("device.connected");
                         }
                         return true;
                     }
@@ -1142,7 +1149,7 @@ impl RootView {
                         };
                         let closed = self.state.close_approval(address, id);
                         if closed && event_type == "connect_request_expired" {
-                            self.state.set_toast("请求已失效");
+                            self.state.set_toast("device.request_expired");
                         }
                         return closed;
                     }
@@ -1160,7 +1167,7 @@ impl RootView {
                             self.stop_expand_cast(cx);
                         }
                         self.state.mark_device_disconnected(id);
-                        self.state.set_toast("设备已断开");
+                        self.state.set_toast("device.disconnected");
                         return true;
                     }
                     _ => {}
@@ -1175,18 +1182,18 @@ impl RootView {
                 if let Err(error) = result {
                     self.state.daemon_starting = false;
                     self.state.daemon_running = false;
-                    self.state.set_toast(format!("守护进程启动失败：{error}"));
+                    self.state
+                        .set_toast(Message::with_detail("daemon.startup_failed", error));
                     true
                 } else {
-                    // Stay in "启动中" until /status answers.
+                    // Keep showing the startup status until /status answers.
                     false
                 }
             }
             AppEvent::EventStreamDisconnected => {
                 let closed = self.state.connection_request.take().is_some();
                 if self.state.connect_pending.take().is_some() {
-                    self.state
-                        .set_toast("无法确认连接结果：守护进程事件流已断开");
+                    self.state.set_toast("device.connection_unconfirmed");
                     return true;
                 }
                 closed
@@ -1204,17 +1211,17 @@ impl RootView {
                     CastEvent::Phase(phase) => {
                         self.state.cast.phase = phase;
                         self.state.cast.detail = match phase {
-                            CastPhase::Probing => "检查视频解码与显示环境…",
-                            CastPhase::Starting => "正在启动投屏信令服务…",
-                            CastPhase::Waiting => "等待手机连接并认证；尚无画面",
-                            CastPhase::Negotiating => "正在协商 WebRTC；等待实际视频帧",
-                            _ => "投屏状态变化",
+                            CastPhase::Probing => "session.cast.probing",
+                            CastPhase::Starting => "session.cast.starting",
+                            CastPhase::Waiting => "session.cast.waiting",
+                            CastPhase::Negotiating => "session.cast.negotiating",
+                            _ => "session.cast.changed",
                         }
                         .into();
                     }
                     CastEvent::Displaying { width, height } => {
                         self.state.cast.phase = CastPhase::Displaying;
-                        self.state.cast.detail = format!("正在显示 · {width} × {height}");
+                        self.state.cast.detail = Message::Resolution { width, height };
                     }
                     CastEvent::Error(error) => {
                         self.cast_session = None;
@@ -1228,7 +1235,7 @@ impl RootView {
                         self.cast_input = None;
                         self.close_cast_window(cx);
                         self.state.cast.phase = CastPhase::Idle;
-                        self.state.cast.detail = "投屏已停止".into();
+                        self.state.cast.detail = "session.cast.stopped".into();
                     }
                 }
                 true
@@ -1247,8 +1254,13 @@ impl Drop for RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = Locale::current(cx);
+        if self.title_locale != locale {
+            self.title_locale = locale;
+            window.set_window_title(locale.text("app.title"));
+        }
         if let Some(message) = self.state.toast_message.take() {
-            window.push_notification(message, cx);
+            window.push_notification(message.render(locale), cx);
         }
         self.prepare_settings_controls(window, cx);
         let approval =

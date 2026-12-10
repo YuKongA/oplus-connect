@@ -1,4 +1,5 @@
 use crate::RootView;
+use crate::i18n::Locale;
 use crate::state::AppState;
 use crate::theme::Theme;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
@@ -16,9 +17,11 @@ impl SettingsView {
         _window: &mut Window,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let crate::views::SettingsControls {
             codec,
             kms_direction,
+            language,
             expand_cast_fps,
             expand_cast_bitrate,
             adaptive,
@@ -38,25 +41,36 @@ impl SettingsView {
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
                     .text_color(Theme::text_primary())
-                    .child("设置"),
+                    .child(locale.text("settings.title")),
             )
             .child(
                 GroupBox::new()
                     .id("settings-options")
                     .outline()
-                    .title("选项")
+                    .title(locale.text("settings.options"))
+                    .child(Self::control_row(
+                        locale.text("settings.language.title"),
+                        locale.text("settings.language.description"),
+                        div().w(px(160.0)).child(
+                            Select::new(language)
+                                .accessibility_label(locale.text("settings.language.title"))
+                                .w_full()
+                                .menu_width(px(160.0))
+                                .menu_max_h(rems(9.0)),
+                        ),
+                    ))
                     .child(Self::switch_row(
-                        "深色模式",
-                        "使用深色主题",
+                        locale.text("settings.dark_mode"),
+                        locale.text("settings.dark_mode_description"),
                         Switch::new("toggle-dark-mode")
                             .checked(Theme::is_dark())
-                            .accessibility_label("深色模式")
+                            .accessibility_label(locale.text("settings.dark_mode"))
                             .on_change(cx.listener(|this, next, _, cx| {
                                 Theme::set_dark(*next, cx);
                                 this.state.set_toast(if *next {
-                                    "深色模式"
+                                    "settings.dark_mode"
                                 } else {
-                                    "浅色模式"
+                                    "settings.light_mode"
                                 });
                                 cx.notify();
                             })),
@@ -66,46 +80,47 @@ impl SettingsView {
                 GroupBox::new()
                     .id("settings-cast")
                     .outline()
-                    .title("手机投屏")
+                    .title(locale.text("settings.cast.title"))
                     .child(Self::switch_row(
-                        "键盘与鼠标",
-                        "在投屏窗口中操作手机",
+                        locale.text("settings.cast.input"),
+                        locale.text("settings.cast.input_description"),
                         Switch::new("toggle-cast-input")
                             .checked(state.cast_input)
-                            .accessibility_label("键鼠反控")
+                            .accessibility_label(locale.text("settings.cast.input_accessible"))
                             .on_change(cx.listener(|this, next, _, cx| {
                                 this.set_cast_input(*next, cx);
                                 this.state.set_toast(if *next {
-                                    "已启用键鼠反控"
+                                    "settings.feedback.input_on"
                                 } else {
-                                    "已停用键鼠反控"
+                                    "settings.feedback.input_off"
                                 });
                                 cx.notify();
                             })),
                     ))
                     .child(Self::switch_row(
-                        "音频",
-                        "电脑播放手机声音",
+                        locale.text("settings.cast.audio"),
+                        locale.text("settings.cast.audio_description"),
                         Switch::new("toggle-cast-audio")
                             .checked(state.cast_audio)
-                            .accessibility_label("投屏音频")
+                            .accessibility_label(locale.text("settings.cast.audio_accessible"))
                             .on_change(cx.listener(|this, next, _, cx| {
                                 this.set_cast_audio(*next);
                                 this.state.set_toast(if *next {
-                                    "下次投屏将播放手机声音"
+                                    "settings.feedback.audio_on"
                                 } else {
-                                    "下次投屏将关闭手机声音"
+                                    "settings.feedback.audio_off"
                                 });
                                 cx.notify();
                             })),
                     ))
                     .child(Self::control_row(
-                        "编码方式",
-                        "请优先使用 H.265",
+                        locale.text("settings.cast.codec"),
+                        locale.text("settings.cast.codec_description"),
                         // Fixed trigger width so this row lines up with the
                         // switch column; the popup matches it exactly.
                         div().w(px(160.0)).child(
                             Select::new(codec)
+                                .accessibility_label(locale.text("settings.cast.codec"))
                                 .w_full()
                                 .menu_width(px(160.0))
                                 .menu_max_h(rems(9.0)),
@@ -116,23 +131,23 @@ impl SettingsView {
                 GroupBox::new()
                     .id("settings-expand-cast")
                     .outline()
-                    .title("平板屏幕共享")
+                    .title(locale.text("settings.tablet.title"))
                     .child(Self::control_row(
-                        "帧率（FPS）",
-                        "输入 1–144 的整数，按回车或移开焦点保存",
+                        locale.text("settings.tablet.fps"),
+                        locale.text("settings.tablet.fps_description"),
                         div().w(px(160.0)).child(Input::new(expand_cast_fps)),
                     ))
                     .child(Self::control_row(
-                        "初始码率（kbps）",
-                        "输入 500–50000 的整数，按回车或移开焦点保存",
+                        locale.text("settings.tablet.bitrate"),
+                        locale.text("settings.tablet.bitrate_description"),
                         div().w(px(160.0)).child(Input::new(expand_cast_bitrate)),
                     ))
                     .child(Self::switch_row(
-                        "动态码率",
-                        "开启后码率会随共享状况变化",
+                        locale.text("settings.tablet.adaptive"),
+                        locale.text("settings.tablet.adaptive_description"),
                         Switch::new("toggle-expand-cast-adaptive")
                             .checked(adaptive)
-                            .accessibility_label("动态码率")
+                            .accessibility_label(locale.text("settings.tablet.adaptive"))
                             .on_change(cx.listener(|this, next, _, cx| {
                                 this.update_expand_cast_adaptive(*next, cx);
                             })),
@@ -142,26 +157,27 @@ impl SettingsView {
                             .w_full()
                             .text_xs()
                             .text_color(Theme::text_secondary())
-                            .child(message)
+                            .child(locale.text(message))
                     }))
                     .children(state.expand_cast_settings_feedback.as_ref().map(|message| {
                         div()
                             .w_full()
                             .text_xs()
                             .text_color(Theme::text_secondary())
-                            .child(message.clone())
+                            .child(message.render(locale))
                     })),
             )
             .child(
                 GroupBox::new()
                     .id("settings-kms")
                     .outline()
-                    .title("键鼠共享")
+                    .title(locale.text("settings.direction.group"))
                     .child(Self::control_row(
-                        "光标移出方向",
-                        "从所选方向移出屏幕进入设备",
+                        locale.text("settings.direction.title"),
+                        locale.text("settings.direction.description"),
                         div().w(px(160.0)).child(
                             Select::new(kms_direction)
+                                .accessibility_label(locale.text("settings.direction.title"))
                                 .w_full()
                                 .menu_width(px(160.0))
                                 .menu_max_h(rems(9.0)),
@@ -172,7 +188,7 @@ impl SettingsView {
                 GroupBox::new()
                     .id("settings-about")
                     .outline()
-                    .title("关于")
+                    .title(locale.text("settings.about.title"))
                     .child(
                         div()
                             .w_full()
@@ -189,7 +205,7 @@ impl SettingsView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Theme::text_primary())
-                                            .child("OPLUS 互联"),
+                                            .child(locale.text("app.title")),
                                     )
                                     .child(
                                         div()
@@ -198,14 +214,17 @@ impl SettingsView {
                                             .child(crate::APP_VERSION),
                                     ),
                             )
-                            .child(div().text_xs().text_color(Theme::text_secondary()).child(
-                                "ColorOS 设备互联客户端，支持剪贴板、通知、投屏与键鼠共享。",
-                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Theme::text_secondary())
+                                    .child(locale.text("settings.about.description")),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(Theme::text_muted())
-                                    .child("基于官方协议实现，与 OPPO、一加无隶属关系。"),
+                                    .child(locale.text("settings.about.affiliation")),
                             ),
                     ),
             )

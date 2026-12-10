@@ -1,3 +1,4 @@
+use crate::i18n::{Locale, tr};
 use crate::models::*;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -16,6 +17,7 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let rows = state.clipboard_list_state(window.rem_size());
         let total_count = state.clipboard_history.len();
         let has_clearable_records = state
@@ -46,14 +48,13 @@ impl ClipboardView {
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(Theme::text_primary())
-                                    .child("剪贴板"),
+                                    .child(locale.text("clipboard.title")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Theme::text_muted())
-                                    .child(format!("共 {} 条", total_count)),
-                            ),
+                            .child(div().text_xs().text_color(Theme::text_muted()).child(tr!(
+                                locale,
+                                "view.count",
+                                count = total_count
+                            ))),
                     )
                     .child(
                         Button::new("btn-clear-clipboards")
@@ -61,13 +62,13 @@ impl ClipboardView {
                             .compact()
                             .size(px(28.0))
                             .p(px(0.0))
-                            .tooltip("清空剪贴板历史记录")
+                            .tooltip(locale.text("clipboard.clear_history"))
                             .child(
                                 Icon::new(IconName::Trash)
                                     .size(px(16.0))
                                     .text_color(Theme::text_secondary()),
                             )
-                            .accessibility_label("清空剪贴板历史记录")
+                            .accessibility_label(locale.text("clipboard.clear_history"))
                             .disabled(!has_clearable_records)
                             .on_click(cx.listener(|_, _, window, cx| {
                                 Self::confirm_clear(window, cx);
@@ -85,13 +86,13 @@ impl ClipboardView {
                             cx.notify();
                         }
                     }))
-                    .child(Tab::new().label("全部"))
-                    .child(Tab::new().label("收藏"))
-                    .child(Tab::new().label("电脑端"))
-                    .child(Tab::new().label("移动端")),
+                    .child(Tab::new().label(locale.text("clipboard.filter.all")))
+                    .child(Tab::new().label(locale.text("clipboard.filter.favorites")))
+                    .child(Tab::new().label(locale.text("clipboard.filter.desktop")))
+                    .child(Tab::new().label(locale.text("clipboard.filter.mobile"))),
             )
             .child(if rows.item_count() == 0 {
-                Self::render_empty_state().into_any_element()
+                Self::render_empty_state(locale).into_any_element()
             } else {
                 list(
                     rows,
@@ -113,16 +114,17 @@ impl ClipboardView {
 
     fn confirm_clear(window: &mut Window, cx: &mut Context<crate::RootView>) {
         let owner = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let locale = Locale::current(cx);
             let owner = owner.clone();
             dialog
                 .centered()
-                .title("清空剪贴板历史？")
-                .description("将删除所有未收藏的历史记录，收藏记录会保留。此操作无法撤销，不会清除系统剪贴板中的当前内容。")
+                .title(locale.text("clipboard.clear_title"))
+                .description(locale.text("clipboard.clear_description"))
                 .confirm()
-                .ok_text("确认清空")
+                .ok_text(locale.text("clipboard.clear_confirm"))
                 .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
+                .cancel_text(locale.text("view.cancel"))
                 .on_ok(move |_, _, cx| {
                     let _ = owner.update(cx, |view, cx| {
                         view.state.clear_clipboard_records();
@@ -156,6 +158,7 @@ impl ClipboardView {
         state: &AppState,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let is_favorite = record.is_favorite;
         let id_for_fav = record.id.clone();
         let id_for_del = record.id.clone();
@@ -165,7 +168,7 @@ impl ClipboardView {
         let (source_icon, source_label) = match &record.source {
             ClipboardSource::Local => (
                 super::device_artwork("devices/pc.svg", px(20.0)).into_any_element(),
-                SharedString::new_static("本机电脑"),
+                SharedString::new_static(locale.text("clipboard.this_computer")),
             ),
             ClipboardSource::Remote { device_id, name } => {
                 let kind = device_id
@@ -179,9 +182,15 @@ impl ClipboardView {
                     .map_or(DeviceKind::Unknown, DeviceInfo::kind);
                 (
                     super::device_icon(kind, px(20.0), Theme::text_muted()),
-                    name.clone(),
+                    name.clone()
+                        .unwrap_or_else(|| SharedString::new_static(locale.text("device.mobile"))),
                 )
             }
+        };
+        let metadata_key = if record.char_count == 1 {
+            "clipboard.metadata_one"
+        } else {
+            "clipboard.metadata_many"
         };
 
         div()
@@ -222,13 +231,15 @@ impl ClipboardView {
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(Theme::text_muted())
-                                    .child(format!(
-                                        "{} · {} 字符",
-                                        record.timestamp.format("%H:%M:%S"),
-                                        record.char_count
+                                    .child(tr!(
+                                        locale,
+                                        metadata_key,
+                                        time = record.timestamp.format("%H:%M:%S"),
+                                        count = record.char_count,
                                     )),
                             ),
                     )
@@ -244,17 +255,17 @@ impl ClipboardView {
                                     .compact()
                                     .size(px(28.0))
                                     .p(px(0.0))
-                                    .tooltip(if is_recently_copied {
-                                        "已复制"
+                                    .tooltip(locale.text(if is_recently_copied {
+                                        "common.copied"
                                     } else {
-                                        "复制"
-                                    })
+                                        "view.copy"
+                                    }))
                                     .child(
                                         Icon::new(IconName::Copy)
                                             .size(px(16.0))
                                             .text_color(Theme::text_secondary()),
                                     )
-                                    .accessibility_label("复制剪贴板内容")
+                                    .accessibility_label(locale.text("clipboard.copy_content"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let Some(row) = this
                                             .state
@@ -268,7 +279,7 @@ impl ClipboardView {
                                             row.content.to_string(),
                                         ));
                                         this.state.last_copied_id = Some(id_for_copy.clone());
-                                        this.state.set_toast("已复制");
+                                        this.state.set_toast("common.copied");
                                         cx.notify();
                                     })),
                             )
@@ -279,11 +290,11 @@ impl ClipboardView {
                                     .toggled(is_favorite)
                                     .size(px(28.0))
                                     .p(px(0.0))
-                                    .tooltip(if is_favorite {
-                                        "取消收藏"
+                                    .tooltip(locale.text(if is_favorite {
+                                        "clipboard.unfavorite"
                                     } else {
-                                        "收藏"
-                                    })
+                                        "clipboard.favorite"
+                                    }))
                                     .child(
                                         Icon::new(if is_favorite {
                                             IconName::StarFill
@@ -299,11 +310,11 @@ impl ClipboardView {
                                             },
                                         ),
                                     )
-                                    .accessibility_label(if is_favorite {
-                                        "取消收藏"
+                                    .accessibility_label(locale.text(if is_favorite {
+                                        "clipboard.unfavorite"
                                     } else {
-                                        "收藏剪贴板记录"
-                                    })
+                                        "clipboard.favorite_record"
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.toggle_clipboard_favorite(&id_for_fav);
                                         cx.notify();
@@ -315,13 +326,13 @@ impl ClipboardView {
                                     .compact()
                                     .size(px(28.0))
                                     .p(px(0.0))
-                                    .tooltip("删除")
+                                    .tooltip(locale.text("view.delete"))
                                     .child(
                                         Icon::new(IconName::X)
                                             .size(px(16.0))
                                             .text_color(Theme::text_secondary()),
                                     )
-                                    .accessibility_label("删除剪贴板记录")
+                                    .accessibility_label(locale.text("clipboard.delete_record"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.delete_clipboard_record(&id_for_del);
                                         cx.notify();
@@ -337,7 +348,7 @@ impl ClipboardView {
             )
     }
 
-    fn render_empty_state() -> impl IntoElement {
+    fn render_empty_state(locale: Locale) -> impl IntoElement {
         div()
             .flex_1()
             .h(px(300.0))
@@ -356,13 +367,13 @@ impl ClipboardView {
                     .text_base()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(Theme::text_secondary())
-                    .child("暂无记录"),
+                    .child(locale.text("clipboard.empty")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("在任一设备复制文本即可同步"),
+                    .child(locale.text("clipboard.empty_hint")),
             )
     }
 }

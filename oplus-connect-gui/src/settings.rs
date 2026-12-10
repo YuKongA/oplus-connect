@@ -1,10 +1,10 @@
+use crate::i18n::{Language, LanguagePreference, Locale, Message};
 use crate::kms_settings::{self, ExitDirection};
 use crate::persisted::{self, ExpandCastSettings};
-use crate::views::{SelectState, SettingsControls};
+use crate::views::{SettingChoice, SettingsControls, SettingsSelect};
 use crate::{NavTab, RootView};
-use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::SelectEvent;
 use gpui_kit::*;
 use std::{io, sync::mpsc, thread};
@@ -14,6 +14,7 @@ use tokio::sync::mpsc as async_mpsc;
 enum Save {
     Tablet(ExpandCastSettings),
     Direction(ExitDirection),
+    Language(LanguagePreference),
     Cast {
         audio: bool,
         input: bool,
@@ -26,6 +27,7 @@ impl Save {
         match self {
             Self::Tablet(settings) => persisted::save_expand_cast_settings(settings),
             Self::Direction(direction) => persisted::save_kms_direction(direction),
+            Self::Language(preference) => persisted::save_language_preference(preference),
             Self::Cast { audio, input, h265 } => persisted::save_cast_settings(audio, input, h265),
         }
     }
@@ -62,6 +64,7 @@ pub(super) struct SettingsWriter {
     worker: Option<thread::JoinHandle<()>>,
     tablet: Pending<ExpandCastSettings>,
     direction: Pending<ExitDirection>,
+    language: Pending<LanguagePreference>,
     cast_outstanding: usize,
 }
 
@@ -72,7 +75,7 @@ impl SettingsWriter {
             while let Some((save, result)) = results.recv().await {
                 if this
                     .update(app, |view, cx| {
-                        view.settings_saved(save, result);
+                        view.settings_saved(save, result, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -106,6 +109,7 @@ impl SettingsWriter {
                 worker: Some(worker),
                 tablet: Pending::default(),
                 direction: Pending::default(),
+                language: Pending::default(),
                 cast_outstanding: 0,
             },
             results,
@@ -121,6 +125,7 @@ impl SettingsWriter {
         match save {
             Save::Tablet(value) => self.tablet.enqueue(value),
             Save::Direction(value) => self.direction.enqueue(value),
+            Save::Language(value) => self.language.enqueue(value),
             Save::Cast { .. } => self.cast_outstanding += 1,
         }
     }
@@ -138,7 +143,7 @@ impl SettingsWriter {
     fn finish_tablet(
         &mut self,
         saved: &mut ExpandCastSettings,
-        feedback: &mut Option<String>,
+        feedback: &mut Option<Message>,
         attempted: ExpandCastSettings,
         result: io::Result<()>,
     ) {
@@ -146,7 +151,9 @@ impl SettingsWriter {
             *saved = attempted;
         }
         if self.tablet.complete() {
-            *feedback = result.err().map(|e| format!("保存失败，设置未应用：{e}"));
+            *feedback = result.err().map(|e| {
+                Message::with_detail("settings.feedback.tablet_save_failed", e.to_string())
+            });
         }
     }
 
@@ -179,11 +186,11 @@ impl Number {
         let (range, message) = match self {
             Self::Fps => (
                 persisted::FPS_MIN..=persisted::FPS_MAX,
-                "帧率必须为 1–144 的整数，未保存",
+                "settings.validation.fps",
             ),
             Self::Bitrate => (
                 persisted::BITRATE_MIN..=persisted::BITRATE_MAX,
-                "码率必须为 500–50000 的整数，未保存",
+                "settings.validation.bitrate",
             ),
         };
         text.parse::<u32>()
@@ -234,14 +241,59 @@ impl NumberDraft {
     }
 }
 
+fn new_select<T: SearchableListItem + 'static>(
+    items: SearchableVec<T>,
+    selected: &T::Value,
+    window: &mut Window,
+    cx: &mut Context<RootView>,
+) -> Entity<SettingsSelect<T>> {
+    use gpui_kit::component::searchable_list::SearchableListDelegate;
+
+    let index = items.position(selected);
+    cx.new(|cx| SettingsSelect::new(items, index, window, cx))
+}
+
+fn direction_choices(locale: Locale) -> SearchableVec<SettingChoice<ExitDirection>> {
+    SearchableVec::new(
+        [ExitDirection::Left, ExitDirection::Right]
+            .into_iter()
+            .map(|value| SettingChoice {
+                value,
+                label: locale.text(value.label_key()),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn language_choices(locale: Locale) -> SearchableVec<SettingChoice<LanguagePreference>> {
+    SearchableVec::new(
+        [
+            (LanguagePreference::System, "settings.language.system"),
+            (LanguagePreference::English, "settings.language.english"),
+            (
+                LanguagePreference::SimplifiedChinese,
+                "settings.language.simplified_chinese",
+            ),
+        ]
+        .into_iter()
+        .map(|(value, key)| SettingChoice {
+            value,
+            label: locale.text(key),
+        })
+        .collect::<Vec<_>>(),
+    )
+}
+
 pub(super) struct SettingsWindow {
     pub(super) id: WindowId,
     visible: bool,
-    codec: Entity<SelectState>,
-    direction: Entity<SelectState>,
+    codec: Entity<SettingsSelect<&'static str>>,
+    direction: Entity<SettingsSelect<SettingChoice<ExitDirection>>>,
+    language: Entity<SettingsSelect<SettingChoice<LanguagePreference>>>,
+    locale: Locale,
     numbers: [Entity<InputState>; 2],
     drafts: [NumberDraft; 2],
-    _events: [Subscription; 4],
+    _events: [Subscription; 5],
 }
 
 impl SettingsWindow {
@@ -249,6 +301,7 @@ impl SettingsWindow {
         SettingsControls {
             codec: &self.codec,
             kms_direction: &self.direction,
+            language: &self.language,
             expand_cast_fps: &self.numbers[0],
             expand_cast_bitrate: &self.numbers[1],
             adaptive,
@@ -257,38 +310,50 @@ impl SettingsWindow {
     }
 
     fn new(view: &RootView, window: &mut Window, cx: &mut Context<RootView>) -> Self {
-        type Choice = SelectEvent<SearchableVec<&'static str>>;
         let id = window.window_handle().window_id();
-        let mut select = |labels, index| {
-            cx.new(|cx| {
-                SelectState::new(
-                    SearchableVec::new(labels),
-                    Some(IndexPath::new(index)),
-                    window,
-                    cx,
-                )
-            })
-        };
-        let codec = select(vec!["H.264", "H.265"], usize::from(view.state.cast_h265));
-        let direction = select(
-            vec!["向左", "向右"],
-            usize::from(view.desired_direction() == ExitDirection::Right),
+        let locale = Locale::current(cx);
+        let codec = new_select(
+            SearchableVec::new(vec!["H.264", "H.265"]),
+            &if view.state.cast_h265 {
+                "H.265"
+            } else {
+                "H.264"
+            },
+            window,
+            cx,
         );
-        let codec_events = cx.subscribe(&codec, |view, _, event: &Choice, cx| {
+        let direction = new_select(
+            direction_choices(locale),
+            &view.desired_direction(),
+            window,
+            cx,
+        );
+        let language = new_select(
+            language_choices(locale),
+            &view.desired_language(cx),
+            window,
+            cx,
+        );
+        let codec_events = cx.subscribe(&codec, |view, _, event: &SelectEvent<_>, cx| {
             let SelectEvent::Confirm(Some(codec)) = event else {
                 return;
             };
             view.set_cast_h265(*codec == "H.265");
             cx.notify();
         });
-        let direction_events = cx.subscribe(&direction, |view, _, event: &Choice, cx| {
-            let SelectEvent::Confirm(Some(label)) = event else {
-                return;
-            };
-            if let Some(value) = ExitDirection::from_label(label)
-                && value != view.desired_direction()
+        let direction_events = cx.subscribe(&direction, |view, _, event: &SelectEvent<_>, cx| {
+            if let SelectEvent::Confirm(Some(value)) = event
+                && *value != view.desired_direction()
             {
-                view.settings_writer.submit(Save::Direction(value));
+                view.settings_writer.submit(Save::Direction(*value));
+                cx.notify();
+            }
+        });
+        let language_events = cx.subscribe(&language, |view, _, event: &SelectEvent<_>, cx| {
+            if let SelectEvent::Confirm(Some(value)) = event
+                && *value != view.desired_language(cx)
+            {
+                view.settings_writer.submit(Save::Language(*value));
                 cx.notify();
             }
         });
@@ -321,9 +386,17 @@ impl SettingsWindow {
             visible: true,
             codec,
             direction,
+            language,
+            locale,
             numbers: [fps, bitrate],
             drafts: [fps_draft, bitrate_draft],
-            _events: [codec_events, direction_events, fps_events, bitrate_events],
+            _events: [
+                codec_events,
+                direction_events,
+                language_events,
+                fps_events,
+                bitrate_events,
+            ],
         }
     }
 }
@@ -344,7 +417,14 @@ impl RootView {
             .unwrap_or_else(kms_settings::direction)
     }
 
-    fn settings_saved(&mut self, save: Save, result: io::Result<()>) {
+    fn desired_language(&self, cx: &App) -> LanguagePreference {
+        self.settings_writer
+            .language
+            .latest
+            .unwrap_or_else(|| Language::preference(cx))
+    }
+
+    fn settings_saved(&mut self, save: Save, result: io::Result<()>, cx: &mut Context<Self>) {
         match save {
             Save::Tablet(value) => {
                 self.settings_writer.finish_tablet(
@@ -361,9 +441,23 @@ impl RootView {
                 }
                 if latest {
                     match result {
-                        Ok(()) => self.state.set_toast("共享方向已保存，下次启动键鼠共享生效"),
-                        Err(e) => self.state.set_toast(format!("保存共享方向失败：{e}")),
+                        Ok(()) => self.state.set_toast("settings.feedback.direction_saved"),
+                        Err(e) => self.state.set_toast(Message::with_detail(
+                            "settings.feedback.direction_save_failed",
+                            e.to_string(),
+                        )),
                     }
+                }
+            }
+            Save::Language(preference) => {
+                let latest = self.settings_writer.language.complete();
+                match result {
+                    Ok(()) => Language::apply(preference, cx),
+                    Err(e) if latest => self.state.set_toast(Message::with_detail(
+                        "settings.feedback.language_save_failed",
+                        e.to_string(),
+                    )),
+                    Err(_) => {}
                 }
             }
             Save::Cast { .. } => {
@@ -371,8 +465,10 @@ impl RootView {
                 if self.settings_writer.cast_outstanding == 0
                     && let Err(e) = result
                 {
-                    self.state
-                        .set_toast(format!("投屏设置仅在本次运行生效，保存失败：{e}"));
+                    self.state.set_toast(Message::with_detail(
+                        "settings.feedback.cast_save_failed",
+                        e.to_string(),
+                    ));
                 }
             }
         }
@@ -396,14 +492,30 @@ impl RootView {
         if self.settings_window.is_none() {
             self.settings_window = Some(SettingsWindow::new(self, window, cx));
         }
-        let direction = self.desired_direction().label();
+        let direction = self.desired_direction();
+        let language = self.desired_language(cx);
+        let locale = Locale::current(cx);
         let controls = self.settings_window.as_mut().unwrap();
         controls.visible = true;
+        if controls.locale != locale {
+            controls.locale = locale;
+            controls.direction.update(cx, |select, cx| {
+                select.set_items(direction_choices(locale), window, cx);
+            });
+            controls.language.update(cx, |select, cx| {
+                select.set_items(language_choices(locale), window, cx);
+            });
+        }
         // Restore the confirmed selection on failure without replacing a text
         // editor, stealing focus, or emitting another selection event.
         if controls.direction.read(cx).selected_value() != Some(&direction) {
             controls.direction.update(cx, |select, cx| {
                 select.set_selected_value(&direction, window, cx)
+            });
+        }
+        if controls.language.read(cx).selected_value() != Some(&language) {
+            controls.language.update(cx, |select, cx| {
+                select.set_selected_value(&language, window, cx)
             });
         }
     }
@@ -578,6 +690,11 @@ mod tests {
         }
         assert_eq!(applied, first);
         assert_eq!(writer.desired_tablet(applied), first);
-        assert!(feedback.unwrap().contains("disk full"));
+        assert!(
+            feedback
+                .unwrap()
+                .render(crate::i18n::Locale::English)
+                .contains("disk full")
+        );
     }
 }

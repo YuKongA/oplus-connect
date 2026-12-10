@@ -1,3 +1,4 @@
+use crate::i18n::Locale;
 use crate::models::*;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -13,8 +14,9 @@ impl WindowFrame {
     pub fn render_titlebar(
         _state: &AppState,
         _window: &mut Window,
-        _cx: &mut Context<crate::RootView>,
+        cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let title_content = div()
             .id("titlebar-content")
             .flex()
@@ -27,7 +29,7 @@ impl WindowFrame {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(Theme::text_primary())
-                    .child("OPLUS 互联"),
+                    .child(locale.text("app.title")),
             )
             .child(
                 div()
@@ -44,6 +46,7 @@ impl WindowFrame {
         _window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let online = state
             .known_devices
             .iter()
@@ -54,12 +57,12 @@ impl WindowFrame {
             .border_0()
             .collapsible(false)
             .child(
-                SidebarGroup::new("导航").child(
+                SidebarGroup::new(locale.text("sidebar.navigation")).child(
                     SidebarMenu::new()
                         .child(Self::nav_item(
                             NavTab::DeviceDetail,
                             IconName::Monitor,
-                            "设备",
+                            locale.text("devices.title"),
                             Some(online),
                             state.active_tab == NavTab::DeviceDetail,
                             cx,
@@ -67,7 +70,7 @@ impl WindowFrame {
                         .child(Self::nav_item(
                             NavTab::Clipboard,
                             IconName::Clipboard,
-                            "剪贴板",
+                            locale.text("clipboard.title"),
                             Some(state.clipboard_history.len()),
                             state.active_tab == NavTab::Clipboard,
                             cx,
@@ -75,7 +78,7 @@ impl WindowFrame {
                         .child(Self::nav_item(
                             NavTab::Notifications,
                             IconName::Bell,
-                            "通知",
+                            locale.text("notification.title"),
                             Some(state.notification_history.len()),
                             state.active_tab == NavTab::Notifications,
                             cx,
@@ -83,23 +86,23 @@ impl WindowFrame {
                         .child(Self::nav_item(
                             NavTab::Settings,
                             IconName::Settings,
-                            "设置",
+                            locale.text("sidebar.settings"),
                             None,
                             state.active_tab == NavTab::Settings,
                             cx,
                         )),
                 ),
             )
-            .footer(Self::render_daemon_status(state))
+            .footer(Self::render_daemon_status(state, locale))
     }
 
-    fn render_daemon_status(state: &AppState) -> impl IntoElement {
+    fn render_daemon_status(state: &AppState, locale: Locale) -> impl IntoElement {
         let (status_color, status_label) = if state.daemon_running {
-            (Theme::success(), "运行中")
+            (Theme::success(), "sidebar.daemon_running")
         } else if state.daemon_starting {
-            (Theme::warning(), "启动中")
+            (Theme::warning(), "sidebar.daemon_starting")
         } else {
-            (Theme::danger(), "未运行")
+            (Theme::danger(), "sidebar.daemon_stopped")
         };
 
         div()
@@ -119,7 +122,7 @@ impl WindowFrame {
                     .truncate()
                     .text_xs()
                     .text_color(Theme::text_secondary())
-                    .child("守护进程"),
+                    .child(locale.text("sidebar.daemon")),
             )
             .child(
                 // The dot alone carries the state; the label stays for a11y.
@@ -129,7 +132,7 @@ impl WindowFrame {
                     .rounded_full()
                     .bg(status_color)
                     .flex_shrink_0()
-                    .aria_label(status_label),
+                    .aria_label(locale.text(status_label)),
             )
     }
 

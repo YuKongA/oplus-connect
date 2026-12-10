@@ -1,5 +1,7 @@
 use crate::RootView;
 use crate::client::DaemonClient;
+use crate::diagnostic;
+use crate::i18n::Locale;
 use crate::models::ConnectionRequest;
 use crate::state::PendingApproval;
 use crate::theme::Theme;
@@ -53,7 +55,14 @@ impl ConfirmModal {
             self.shown = None;
         }
         let pending = visible?;
+        let locale = Locale::current(cx);
         let req = &pending.request;
+        let device_name = if req.device_name.is_empty() {
+            locale.text("approval.default_name")
+        } else {
+            req.device_name.as_str()
+        };
+        let title = locale.text("approval.title");
         let shown = self.shown.get_or_insert_with(|| {
             let restore = window.focused(cx).map(|focus| focus.downgrade());
             let focus = cx.focus_handle();
@@ -94,27 +103,29 @@ impl ConfirmModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_lg()
                                     .text_color(Theme::text_primary())
-                                    .child("设备请求连接"),
+                                    .child(title),
                             )
                             .child(
                                 Button::new("dismiss-connection")
                                     .ghost()
-                                    .label("关闭")
+                                    .label(locale.text("approval.close"))
                                     .disabled(pending.responding)
                                     .on_click(respond(Decision::Dismiss)),
                             ),
                     )
-                    .child(Self::row("名称", &req.device_name))
+                    .child(Self::row(locale.text("approval.name"), device_name))
                     .child(Self::row(
-                        "类型",
-                        crate::state::DeviceKind::from(req.device_type.as_str()).label(),
+                        locale.text("approval.device_type"),
+                        crate::state::DeviceKind::from(req.device_type.as_str()).label(locale),
                     ))
                     .child(Self::row(
-                        "连接",
+                        locale.text("approval.connection"),
                         if req.connect_type == "usb" {
                             "USB"
                         } else {
@@ -122,17 +133,20 @@ impl ConfirmModal {
                         },
                     ))
                     .child(Self::row(
-                        "地址",
+                        locale.text("approval.address"),
                         req.device_lan_address
                             .as_deref()
                             .unwrap_or(&req.device_address),
                     ))
-                    .child(Self::row("识别码", &req.connection_id))
+                    .child(Self::row(
+                        locale.text("approval.connection_id"),
+                        &req.connection_id,
+                    ))
                     .child(
                         div()
                             .text_sm()
                             .text_color(Theme::text_secondary())
-                            .child("确认后将同步剪贴板和通知。"),
+                            .child(locale.text("approval.sync_notice")),
                     )
                     .child(
                         div()
@@ -141,25 +155,25 @@ impl ConfirmModal {
                             .gap_2()
                             .child(
                                 Button::new("reject-connection")
-                                    .label("拒绝")
+                                    .label(locale.text("approval.reject"))
                                     .disabled(pending.responding)
                                     .on_click(respond(Decision::Reject)),
                             )
                             .child(
                                 Button::new("accept-connection")
                                     .primary()
-                                    .label(if pending.responding {
-                                        "处理中…"
+                                    .label(locale.text(if pending.responding {
+                                        "approval.responding"
                                     } else {
-                                        "允许"
-                                    })
+                                        "approval.allow"
+                                    }))
                                     .disabled(pending.responding)
                                     .on_click(respond(Decision::Accept)),
                             ),
                     ),
             );
         let dialog = Dialog::new(cx)
-            .accessibility_label("设备请求连接")
+            .accessibility_label(title)
             .focus_handle(shown.focus.clone())
             .close_on_backdrop_press(false)
             .close_on_escape(false)
@@ -211,11 +225,16 @@ impl ConfirmModal {
                 }
                 match result {
                     Ok(true) if matches!(decision, Decision::Accept) => {
-                        view.state.set_toast("已允许连接")
+                        view.state.set_toast("approval.allowed")
                     }
-                    Ok(true) => view.state.set_toast("已拒绝连接"),
-                    Ok(false) => view.state.set_toast("请求已失效"),
-                    Err(error) => view.state.set_toast(format!("处理失败：{error}")),
+                    Ok(true) => view.state.set_toast("approval.rejected"),
+                    Ok(false) => view.state.set_toast("device.request_expired"),
+                    Err(error) => view
+                        .state
+                        .set_toast(diagnostic::message(diagnostic::context(
+                            "approval.failed",
+                            error,
+                        ))),
                 }
                 cx.notify();
             });

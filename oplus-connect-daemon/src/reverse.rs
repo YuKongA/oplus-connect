@@ -26,6 +26,45 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FRAME_LEN: usize = 1 << 20;
 
+#[derive(Debug)]
+enum ReverseFailure {
+    Local {
+        code: &'static str,
+        message: &'static str,
+        detail: Option<String>,
+    },
+    Raw(String),
+}
+
+impl ReverseFailure {
+    const fn local(code: &'static str, message: &'static str) -> Self {
+        Self::Local {
+            code,
+            message,
+            detail: None,
+        }
+    }
+
+    fn with_detail(
+        code: &'static str,
+        message: &'static str,
+        detail: impl std::fmt::Display,
+    ) -> Self {
+        Self::Local {
+            code,
+            message,
+            detail: Some(detail.to_string()),
+        }
+    }
+}
+
+const APPROVAL_TIMED_OUT: ReverseFailure = ReverseFailure::local(
+    "approval_timeout",
+    "Timed out waiting for device confirmation",
+);
+const CONNECTION_REJECTED: ReverseFailure =
+    ReverseFailure::local("connection_rejected", "The device rejected the connection");
+
 static CONNECTING: AtomicBool = AtomicBool::new(false);
 
 struct ConnectGuard;
@@ -45,13 +84,30 @@ async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Res
     let (mut sock, device_name) = match connect_inner(addr, &device_id, &state).await {
         Ok(connected) => connected,
         Err(error) => {
-            warn!(%addr, %device_id, %error, "reverse connect failed");
-            broadcast(
-                &state,
-                "connect_failed",
-                serde_json::json!({ "reason": error, "device_id": device_id }),
-            );
-            return Err(error);
+            let (reason, mut data) = match error {
+                ReverseFailure::Local {
+                    code,
+                    message,
+                    detail: Some(detail),
+                } => (
+                    format!("{message}: {detail}"),
+                    serde_json::json!({ "reason_code": code, "reason_detail": detail }),
+                ),
+                ReverseFailure::Local {
+                    code,
+                    message,
+                    detail: None,
+                } => (
+                    message.to_owned(),
+                    serde_json::json!({ "reason_code": code }),
+                ),
+                ReverseFailure::Raw(reason) => (reason, serde_json::json!({})),
+            };
+            warn!(%addr, %device_id, %reason, "reverse connect failed");
+            data["reason"] = serde_json::json!(reason);
+            data["device_id"] = serde_json::json!(device_id);
+            broadcast(&state, "connect_failed", data);
+            return Err(reason);
         }
     };
     broadcast(
@@ -75,12 +131,15 @@ async fn connect_inner(
     addr: SocketAddr,
     device_id: &str,
     state: &AppState,
-) -> Result<(TcpStream, String), String> {
+) -> Result<(TcpStream, String), ReverseFailure> {
     if CONNECTING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("已有连接请求正在进行".into());
+        return Err(ReverseFailure::local(
+            "busy",
+            "Another connection request is in progress",
+        ));
     }
     let _guard = ConnectGuard;
 
@@ -90,13 +149,18 @@ async fn connect_inner(
         .await
         .contains_key(&device_id.to_ascii_uppercase())
     {
-        return Err("该设备已连接".into());
+        return Err(ReverseFailure::local(
+            "already_connected",
+            "The device is already connected",
+        ));
     }
     info!("reverse connect: dialling {}", addr);
     let mut sock = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect(addr))
         .await
-        .map_err(|_| "连接设备超时".to_string())?
-        .map_err(|error| format!("无法连接设备：{error}"))?;
+        .map_err(|_| ReverseFailure::local("dial_timeout", "Timed out connecting to the device"))?
+        .map_err(|error| {
+            ReverseFailure::with_detail("dial_failed", "Could not connect to the device", error)
+        })?;
 
     // Hello
     let hello = ScpHelloData {
@@ -139,8 +203,7 @@ async fn connect_inner(
 
     // UKEY2 as initiator. The peer shows its connection confirmation before
     // replying with ServerInit.
-    let (mut handshake, client_init) =
-        crate::scp::ukey2::ClientHandshake::start().map_err(|error| error.to_string())?;
+    let (mut handshake, client_init) = crate::scp::ukey2::ClientHandshake::start().map_err(err)?;
     send(
         &mut sock,
         ScpFrame::new(
@@ -152,14 +215,25 @@ async fn connect_inner(
     info!("reverse connect: waiting for device confirmation");
     let reply = tokio::time::timeout(APPROVAL_TIMEOUT, read_frame(&mut sock))
         .await
-        .map_err(|_| "等待设备确认超时".to_string())??;
-    let server_wrap = decode_wrap(&reply).ok_or("设备返回了无法解析的 UKEY2 响应")?;
+        .map_err(|_| APPROVAL_TIMED_OUT)??;
+    let server_wrap = decode_wrap(&reply).ok_or(ReverseFailure::local(
+        "ukey2_response_invalid",
+        "The device returned an invalid UKEY2 response",
+    ))?;
     if server_wrap.msg_type != MSG_UKEY2_INIT {
-        return Err(error_reason(&server_wrap).unwrap_or_else(|| "设备拒绝了连接".into()));
+        return Err(error_reason(&server_wrap)
+            .map(ReverseFailure::Raw)
+            .unwrap_or_else(|| CONNECTION_REJECTED));
     }
     let client_finished = handshake
         .handle_server_init(&server_wrap.data)
-        .map_err(|error| format!("UKEY2 协商失败：{error}"))?;
+        .map_err(|error| {
+            ReverseFailure::with_detail(
+                "ukey2_negotiation_failed",
+                "UKEY2 negotiation failed",
+                error,
+            )
+        })?;
     send(
         &mut sock,
         ScpFrame::new(
@@ -172,17 +246,20 @@ async fn connect_inner(
     expect_wrap(&ack, MSG_UKEY2_FINISHED)?;
 
     let channel = crate::scp::ukey2::SecureChannel::derive(
-        handshake.shared_secret().ok_or("UKEY2 未产生共享密钥")?,
+        handshake.shared_secret().ok_or(ReverseFailure::local(
+            "ukey2_secret_missing",
+            "UKEY2 did not produce a shared secret",
+        ))?,
         &client_init,
         &server_wrap.data,
         &[0x42; 16],
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(err)?;
 
     // SyncSecure carries the desktop identity and KSC.
-    let ksc = crate::probe::KSC
-        .as_ref()
-        .map_err(|error| format!("无法读取 KSC：{error}"))?;
+    let ksc = crate::probe::KSC.as_ref().map_err(|error| {
+        ReverseFailure::with_detail("ksc_unavailable", "Could not read the KSC", error)
+    })?;
     let secure = ScpSyncSecureData {
         device_id: crate::net_utils::pdid(),
         ksc_alias: ksc.alias.clone(),
@@ -194,12 +271,25 @@ async fn connect_inner(
     send(&mut sock, frame).await?;
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     if reply.get(1).map(|byte| byte & 0x08) != Some(0x08) {
-        return Err("设备未返回加密的 SyncSecure".into());
+        return Err(ReverseFailure::local(
+            "secure_sync_unencrypted",
+            "The device did not return an encrypted SyncSecure message",
+        ));
     }
     let decrypted = channel.decrypt(&reply[12..]).map_err(err)?;
-    let wrap = ScpWrapData::decode(&decrypted).ok_or("SyncSecure 响应无法解析")?;
+    let wrap = ScpWrapData::decode(&decrypted).ok_or(ReverseFailure::local(
+        "secure_sync_invalid",
+        "The SyncSecure response could not be decoded",
+    ))?;
     if wrap.msg_type != MSG_SYNC_SECURE {
-        return Err(error_reason(&wrap).unwrap_or_else(|| "设备拒绝了安全同步".into()));
+        return Err(error_reason(&wrap)
+            .map(ReverseFailure::Raw)
+            .unwrap_or_else(|| {
+                ReverseFailure::local(
+                    "secure_sync_rejected",
+                    "The device rejected secure synchronization",
+                )
+            }));
     }
     // The peer echoes our SyncSecure; the target device id comes from the
     // last paired device stored by the GUI, because Sync does not carry it.
@@ -226,7 +316,7 @@ async fn connect_inner(
         read_until_business_accept(&mut sock, &channel),
     )
     .await
-    .unwrap_or_else(|_| Err("等待设备确认超时".into()));
+    .unwrap_or_else(|_| Err(APPROVAL_TIMED_OUT));
     if let Err(error) = accepted {
         state.remove_device(device_id).await;
         return Err(error);
@@ -257,12 +347,27 @@ async fn connect_inner(
     Ok((sock, peer.device_name))
 }
 
-fn parse_peer_sync(frame: &[u8]) -> Result<ScpSyncData, String> {
-    let wrap = decode_wrap(frame).ok_or("设备 Sync 响应无法解析")?;
+fn parse_peer_sync(frame: &[u8]) -> Result<ScpSyncData, ReverseFailure> {
+    let wrap = decode_wrap(frame).ok_or(ReverseFailure::local(
+        "sync_response_invalid",
+        "The device Sync response could not be decoded",
+    ))?;
     if wrap.msg_type != MSG_SYNC {
-        return Err(error_reason(&wrap).unwrap_or_else(|| "设备未返回 Sync".into()));
+        return Err(error_reason(&wrap)
+            .map(ReverseFailure::Raw)
+            .unwrap_or_else(|| {
+                ReverseFailure::local(
+                    "sync_not_returned",
+                    "The device did not return a Sync message",
+                )
+            }));
     }
-    ScpSyncData::decode(&wrap.data).ok_or_else(|| "设备 Sync 字段无法解析".into())
+    ScpSyncData::decode(&wrap.data).ok_or_else(|| {
+        ReverseFailure::local(
+            "sync_data_invalid",
+            "The device Sync fields could not be decoded",
+        )
+    })
 }
 
 fn encode_hello(hello: &ScpHelloData) -> Vec<u8> {
@@ -280,12 +385,23 @@ fn decode_wrap(frame: &[u8]) -> Option<ScpWrapData> {
     frame.get(12..).and_then(ScpWrapData::decode)
 }
 
-fn expect_wrap(frame: &[u8], expected: i32) -> Result<(), String> {
-    let wrap = decode_wrap(frame).ok_or("SCP 响应无法解析")?;
+fn expect_wrap(frame: &[u8], expected: i32) -> Result<(), ReverseFailure> {
+    let wrap = decode_wrap(frame).ok_or(ReverseFailure::local(
+        "scp_response_invalid",
+        "The SCP response could not be decoded",
+    ))?;
     if wrap.msg_type == expected {
         Ok(())
     } else {
-        Err(error_reason(&wrap).unwrap_or_else(|| format!("意外的 SCP 消息：{}", wrap.msg_type)))
+        Err(error_reason(&wrap)
+            .map(ReverseFailure::Raw)
+            .unwrap_or_else(|| {
+                ReverseFailure::with_detail(
+                    "scp_message_unexpected",
+                    "Unexpected SCP message type",
+                    wrap.msg_type,
+                )
+            }))
     }
 }
 
@@ -324,7 +440,7 @@ fn error_reason(wrap: &ScpWrapData) -> Option<String> {
 async fn read_until_business_accept(
     sock: &mut TcpStream,
     channel: &crate::scp::ukey2::SecureChannel,
-) -> Result<(), String> {
+) -> Result<(), ReverseFailure> {
     loop {
         let frame = read_frame(sock).await?;
         if frame.get(1).map(|byte| byte & 0x08) != Some(0x08) {
@@ -338,37 +454,45 @@ async fn read_until_business_accept(
                 return Ok(());
             }
             if plain == b"reject" {
-                return Err("设备拒绝了连接".into());
+                return Err(CONNECTION_REJECTED);
             }
         }
     }
 }
 
-async fn send(sock: &mut TcpStream, frame: ScpFrame) -> Result<(), String> {
-    sock.write_all(&frame.encode())
-        .await
-        .map_err(|error| format!("向设备发送数据失败：{error}"))
+async fn send(sock: &mut TcpStream, frame: ScpFrame) -> Result<(), ReverseFailure> {
+    sock.write_all(&frame.encode()).await.map_err(|error| {
+        ReverseFailure::with_detail("send_failed", "Could not send data to the device", error)
+    })
 }
 
-async fn read(sock: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, String> {
+async fn read(sock: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, ReverseFailure> {
     tokio::time::timeout(timeout, read_frame(sock))
         .await
-        .map_err(|_| "等待设备响应超时".to_string())?
+        .map_err(|_| {
+            ReverseFailure::local(
+                "response_timeout",
+                "Timed out waiting for the device response",
+            )
+        })?
 }
 
-async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
+async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, ReverseFailure> {
     let mut head = [0u8; 12];
-    sock.read_exact(&mut head)
-        .await
-        .map_err(|error| format!("读取设备数据失败：{error}"))?;
+    sock.read_exact(&mut head).await.map_err(|error| {
+        ReverseFailure::with_detail("read_failed", "Could not read data from the device", error)
+    })?;
     let len = u16::from_be_bytes([head[2], head[3]]) as usize;
     if len > MAX_FRAME_LEN {
-        return Err("设备返回了超长 SCP 帧".into());
+        return Err(ReverseFailure::local(
+            "frame_too_long",
+            "The device returned an oversized SCP frame",
+        ));
     }
     let mut payload = vec![0u8; len];
-    sock.read_exact(&mut payload)
-        .await
-        .map_err(|error| format!("读取设备数据失败：{error}"))?;
+    sock.read_exact(&mut payload).await.map_err(|error| {
+        ReverseFailure::with_detail("read_failed", "Could not read data from the device", error)
+    })?;
     let mut frame = head.to_vec();
     frame.extend_from_slice(&payload);
     Ok(frame)
@@ -387,8 +511,8 @@ fn sequence() -> i32 {
     nanos as i32
 }
 
-fn err(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn err(error: impl std::fmt::Display) -> ReverseFailure {
+    ReverseFailure::Raw(error.to_string())
 }
 
 #[cfg(test)]
@@ -563,10 +687,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap_err();
-        assert_eq!(busy, "已有连接请求正在进行");
+        assert_eq!(busy, "Another connection request is in progress");
         assert_eq!(
             next_event(&mut events),
-            json!({ "event": "connect_failed", "data": { "device_id": OTHER_TARGET, "reason": busy } }),
+            json!({ "event": "connect_failed", "data": { "device_id": OTHER_TARGET, "reason": busy, "reason_code": "busy" } }),
         );
         assert!(!client.is_finished());
         {
@@ -597,10 +721,10 @@ mod tests {
             result = connect_at(addr, redial.into(), state) => result.unwrap_err(),
             _ = listener.accept() => panic!("already connected request dialled the peer"),
         };
-        assert_eq!(already_connected, "该设备已连接");
+        assert_eq!(already_connected, "The device is already connected");
         assert_eq!(
             next_event(&mut events),
-            json!({ "event": "connect_failed", "data": { "device_id": redial, "reason": already_connected } }),
+            json!({ "event": "connect_failed", "data": { "device_id": redial, "reason": already_connected, "reason_code": "already_connected" } }),
         );
     }
 

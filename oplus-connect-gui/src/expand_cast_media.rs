@@ -1,4 +1,5 @@
 //! GStreamer WebRTC desktop streaming sender for tablet secondary display.
+use crate::diagnostic;
 use crate::persisted::{BITRATE_MAX, BITRATE_MIN, ExpandCastSettings};
 use anyhow::{Context, Result, anyhow};
 use gstreamer as gst;
@@ -239,7 +240,7 @@ pub struct MediaSender {
     pub outgoing: mpsc::Receiver<SignalingMessage>,
     pub touch: mpsc::Receiver<TouchEvent>,
     pub geometry: watch::Receiver<Option<MediaGeometry>>,
-    pub finished: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    pub finished: tokio::sync::oneshot::Receiver<Result<()>>,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -315,7 +316,7 @@ pub fn spawn_sender(config: SenderConfig) -> Result<MediaSender> {
                 }
                 Err(last_error.unwrap_or_else(|| anyhow!("ExpandCast sender stopped")))
             })();
-            let _ = finished_tx.send(result.map_err(|error| format!("{error:#}")));
+            let _ = finished_tx.send(result);
         })
         .context("spawning ExpandCast sender thread")?;
 
@@ -351,7 +352,9 @@ fn run_pipeline(
 
     // The portal node id is passed through `path`, not `target-object`.
     let (Some(fd), Some(node)) = (config.pipewire_fd.as_ref(), config.pipewire_node) else {
-        anyhow::bail!("未获得系统屏幕共享授权，无法采集屏幕画面");
+        return Err(diagnostic::error(
+            "diagnostics.expand.capture_permission_missing",
+        ));
     };
     // Copy frames before encoding so PipeWire buffers return to the compositor promptly.
     let pin = if pin_capture {

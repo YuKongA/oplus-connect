@@ -1,8 +1,10 @@
 //! Lifecycle management for tablet secondary display session.
 use crate::client::DaemonClient;
+use crate::diagnostic::{self, LocalizedContext};
 use crate::expand_cast_media::{self, SenderConfig, SignalingMessage, TouchAction, TouchEvent};
+use crate::i18n::Message;
 use crate::persisted::ExpandCastSettings;
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     sync::{
@@ -30,7 +32,7 @@ pub struct ExpandCastViewState {
     pub mode: Option<u8>,
     pub generation: u64,
     pub phase: ExpandCastPhase,
-    pub detail: String,
+    pub detail: Message,
     pub width: u32,
     pub height: u32,
 }
@@ -45,7 +47,7 @@ pub enum ExpandCastEvent {
     Phase(ExpandCastPhase),
     Resolution(u32, u32),
     Closed,
-    Error(String),
+    Error(Message),
 }
 
 pub struct ExpandCastSessionHandle {
@@ -144,7 +146,7 @@ pub fn start(
         };
         if let Err(err) = res {
             tracing::error!("ExpandCast session failed: {err:#}");
-            let _ = events_clone.try_send(ExpandCastEvent::Error(format!("{err:#}")));
+            let _ = events_clone.try_send(ExpandCastEvent::Error(diagnostic::message(err)));
         } else {
             let _ = events_clone.try_send(ExpandCastEvent::Closed);
         }
@@ -172,7 +174,7 @@ async fn run_session(
     let _start_status = client
         .expand_cast_start(device_id, mode)
         .await
-        .context("启动平板屏幕共享服务失败")?;
+        .localized("diagnostics.expand.start_failed")?;
 
     let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::WaitingForTablet));
 
@@ -213,11 +215,13 @@ async fn run_session(
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             let _ = client.expand_cast_stop(device_id).await;
-            return Err(error).context("等待平板连接屏幕共享失败");
+            return Err(error).localized("diagnostics.expand.wait_for_tablet_failed");
         }
         Err(_) => {
             let _ = client.expand_cast_stop(device_id).await;
-            return Err(anyhow!("等待平板连接屏幕共享超时"));
+            return Err(diagnostic::error(
+                "diagnostics.expand.wait_for_tablet_timeout",
+            ));
         }
     }
 
@@ -230,7 +234,7 @@ async fn run_session(
     };
     if tablet_width == 0 || tablet_height == 0 {
         let _ = client.expand_cast_stop(device_id).await;
-        return Err(anyhow!("平板屏幕尺寸无效"));
+        return Err(diagnostic::error("diagnostics.expand.tablet_size_invalid"));
     }
 
     let _ = events.try_send(ExpandCastEvent::Resolution(tablet_width, tablet_height));
@@ -250,7 +254,7 @@ async fn run_session(
         }
         Err(err) => {
             let _ = client.expand_cast_stop(device_id).await;
-            return Err(err).context("无法获得屏幕源授权");
+            return Err(err).localized("diagnostics.expand.permission_failed");
         }
     };
     // The guard keeps the compositor-side session (and thus the PipeWire node)
@@ -309,7 +313,7 @@ async fn run_session(
             if let Some(session) = &mut screencast {
                 session.session.close().await;
             }
-            return Err(error).context("启动屏幕共享推流管道失败");
+            return Err(error).localized("diagnostics.expand.stream_start_failed");
         }
     };
     let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::Streaming));
@@ -349,9 +353,9 @@ async fn run_session(
             finished = &mut media.finished => {
                 sender_finished = true;
                 result = match finished {
-                    Ok(Ok(())) => Err(anyhow!("屏幕共享推流已停止")),
-                    Ok(Err(error)) => Err(anyhow!("屏幕共享推流失败: {error}")),
-                    Err(_) => Err(anyhow!("屏幕共享推流线程异常退出")),
+                    Ok(Ok(())) => Err(diagnostic::error("diagnostics.expand.stream_stopped")),
+                    Ok(Err(error)) => Err(diagnostic::context("diagnostics.expand.stream_failed", error)),
+                    Err(_) => Err(diagnostic::error("diagnostics.expand.stream_thread_failed")),
                 };
                 break;
             }
@@ -365,23 +369,23 @@ async fn run_session(
                             finished = &mut media.finished => {
                                 sender_finished = true;
                                 result = match finished {
-                                    Ok(Ok(())) => Err(anyhow!("屏幕共享推流已停止")),
-                                    Ok(Err(error)) => Err(anyhow!("屏幕共享推流失败: {error}")),
-                                    Err(_) => Err(anyhow!("屏幕共享推流线程异常退出")),
+                                    Ok(Ok(())) => Err(diagnostic::error("diagnostics.expand.stream_stopped")),
+                                    Ok(Err(error)) => Err(diagnostic::context("diagnostics.expand.stream_failed", error)),
+                                    Err(_) => Err(diagnostic::error("diagnostics.expand.stream_thread_failed")),
                                 };
                                 break;
                             }
                             injected = screencast.as_ref().expect("portal session exists")
                                 .inject_touch(touch, &mut pressed, tablet_width, tablet_height, geometry) => {
                                 if let Err(error) = injected {
-                                    result = Err(error.context("注入远程触控失败"));
+                                    result = Err(diagnostic::context("diagnostics.expand.touch_inject_failed", error));
                                     break;
                                 }
                             }
                         }
                     }
                     None => {
-                        result = Err(anyhow!("平板触控通道已关闭"));
+                        result = Err(diagnostic::error("diagnostics.expand.touch_channel_closed"));
                         break;
                     }
                 }
@@ -453,9 +457,10 @@ async fn run_session(
         && let Some(session) = &screencast
         && let Err(error) = session.release_touch().await
     {
-        tracing::warn!("释放远程触控失败: {error:#}");
+        let error = diagnostic::context("diagnostics.expand.touch_release_failed", error);
+        tracing::warn!("{error:#}");
         if result.is_ok() {
-            result = Err(error.context("释放远程触控失败"));
+            result = Err(error);
         }
     }
     media.stop.store(true, Ordering::Release);
@@ -566,9 +571,11 @@ impl ScreencastSession {
             let tracker = self
                 .logical_size
                 .as_ref()
-                .context("系统未提供虚拟屏映射标识")?;
+                .localized("diagnostics.expand.virtual_mapping_missing")?;
             if tracker.has_changed().is_err() {
-                return Err(anyhow!("无法跟踪虚拟屏逻辑尺寸"));
+                return Err(diagnostic::error(
+                    "diagnostics.expand.virtual_size_unavailable",
+                ));
             }
             *tracker.borrow()
         } else {
@@ -668,9 +675,11 @@ fn virtual_source_for_request(
         (Some(1), None) if portal_version < 3 => Ok(true),
         (Some(2), None) if portal_version < 3 => Ok(false),
         (None, source) => Ok(source == Some(SourceType::VIRTUAL)),
-        (Some(1), _) => Err(anyhow!("系统未确认选择扩展屏，无法满足平板屏幕扩展请求")),
-        (Some(2), _) => Err(anyhow!("系统未确认选择显示器，无法满足平板屏幕镜像请求")),
-        _ => Err(anyhow!("不支持的屏幕共享模式")),
+        (Some(1), _) => Err(diagnostic::error(
+            "diagnostics.expand.virtual_display_required",
+        )),
+        (Some(2), _) => Err(diagnostic::error("diagnostics.expand.monitor_required")),
+        _ => Err(diagnostic::error("diagnostics.expand.mode_unsupported")),
     }
 }
 
@@ -685,14 +694,14 @@ async fn try_acquire_screencast(
     let created = tokio::select! {
         _ = cancel.changed() => return Ok(None),
         result = tokio::time::timeout_at(deadline, async {
-            let screencast = Screencast::new().await.context("connecting to screencast portal")?;
-            let remote = RemoteDesktop::new().await.context("连接远程桌面授权服务失败")?;
+            let screencast = Screencast::new().await.localized("diagnostics.expand.screencast_portal_failed")?;
+            let remote = RemoteDesktop::new().await.localized("diagnostics.expand.remote_portal_failed")?;
             let session = remote
                 .create_session(Default::default())
                 .await
-                .context("创建远程桌面会话失败")?;
+                .localized("diagnostics.expand.remote_session_failed")?;
             Ok::<_, anyhow::Error>((screencast, remote, session))
-        }) => result.context("portal screencast prompt timed out")??,
+        }) => result.localized("diagnostics.expand.portal_prompt_timeout")??,
     };
     let (screencast, remote, session) = created;
     let mut session = PortalSession(Some(session));
@@ -705,7 +714,9 @@ async fn try_acquire_screencast(
             remote.select_devices(
                 portal_session,
                 SelectDevicesOptions::default().set_devices(DeviceType::POINTER),
-            ).await.context("申请远程输入设备失败")?.response().context("远程输入设备申请被拒绝")?;
+            ).await.localized("diagnostics.expand.select_input_failed")?
+                .response()
+                .localized("diagnostics.expand.input_permission_denied")?;
             // Request exactly one source type: KDE's RemoteDesktop backend
             // creates a virtual output only for a Virtual-only request.
             screencast
@@ -720,20 +731,22 @@ async fn try_acquire_screencast(
                         .set_multiple(false),
                 )
                 .await
-                .context("选择屏幕源失败")?.response().context("屏幕源选择被拒绝")?;
+                .localized("diagnostics.expand.select_source_failed")?
+                .response()
+                .localized("diagnostics.expand.source_permission_denied")?;
             let response = remote
                 .start(portal_session, None, Default::default())
                 .await
-                .context("启动远程桌面授权失败")?
+                .localized("diagnostics.expand.remote_start_failed")?
                 .response()
-                .context("远程桌面授权被拒绝或失败")?;
+                .localized("diagnostics.expand.remote_permission_failed")?;
             if !response.devices().contains(DeviceType::POINTER) {
-                return Err(anyhow!("未获准使用指针输入设备"));
+                return Err(diagnostic::error("diagnostics.expand.pointer_permission_denied"));
             }
             let stream = response
                 .streams()
                 .first()
-                .context("no screencast streams in portal response")?;
+                .localized("diagnostics.expand.portal_stream_missing")?;
             let node = stream.pipe_wire_node_id();
             let virtual_output = virtual_source_for_request(mode, stream.source_type(), screencast.version())?;
             let size = stream
@@ -747,9 +760,9 @@ async fn try_acquire_screencast(
             let fd = screencast
                 .open_pipe_wire_remote(portal_session, Default::default())
                 .await
-                .context("opening pipewire remote fd")?;
+                .localized("diagnostics.expand.pipewire_remote_failed")?;
             Ok::<_, anyhow::Error>((fd, node, size, virtual_output, stream.mapping_id().map(str::to_owned)))
-        }) => result.context("portal screencast prompt timed out").and_then(|result| result).map(Some),
+        }) => result.localized("diagnostics.expand.portal_prompt_timeout").and_then(|result| result).map(Some),
     };
     match selected {
         Ok(Some((fd, node, size, virtual_output, mapping_id))) => Ok(Some(ScreencastSession {

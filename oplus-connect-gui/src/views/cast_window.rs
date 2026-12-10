@@ -1,6 +1,7 @@
 use crate::cast_input::{self, InputFrame};
 use crate::cast_media::VideoFrame;
 use crate::cast_session::InputSender;
+use crate::i18n::Locale;
 use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::component::tooltip::Tooltip;
@@ -63,6 +64,7 @@ pub struct CastWindow {
     size: (u32, u32),
     input: Option<InputSender>,
     input_enabled: bool,
+    title_locale: Option<Locale>,
     focus: FocusHandle,
     pressed: bool,
     // Throttle motion only; a release must never be dropped.
@@ -81,6 +83,7 @@ impl CastWindow {
             size: (720, 1560),
             input,
             input_enabled: crate::cast_settings::input(),
+            title_locale: None,
             focus: cx.focus_handle(),
             pressed: false,
             last_pointer: None,
@@ -224,7 +227,7 @@ impl CastWindow {
     }
 
     /// Bottom bar split into three equal, fully clickable thirds.
-    fn nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav_bar(&self, locale: Locale, cx: &mut Context<Self>) -> impl IntoElement {
         let nav_button = |id: &'static str,
                           glyph: &'static [u8],
                           label: &'static str,
@@ -262,21 +265,21 @@ impl CastWindow {
             .child(nav_button(
                 "cast-nav-menu",
                 NAV_MENU_GLYPH,
-                "菜单",
+                locale.text("cast.nav.recent_apps"),
                 cast_input::KEYCODE_APP_SWITCH,
                 cx,
             ))
             .child(nav_button(
                 "cast-nav-home",
                 NAV_HOME_GLYPH,
-                "主页",
+                locale.text("cast.nav.home"),
                 cast_input::KEYCODE_HOME,
                 cx,
             ))
             .child(nav_button(
                 "cast-nav-back",
                 NAV_BACK_GLYPH,
-                "返回",
+                locale.text("cast.nav.back"),
                 cast_input::KEYCODE_BACK,
                 cx,
             ))
@@ -313,6 +316,11 @@ impl Drop for CastWindow {
 
 impl Render for CastWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = Locale::current(cx);
+        if self.title_locale != Some(locale) {
+            window.set_window_title(locale.text("app.cast_title"));
+            self.title_locale = Some(locale);
+        }
         if self.subscriptions.is_empty() {
             self.subscriptions
                 .push(cx.on_blur(&self.focus, window, |this, _, _| {
@@ -336,7 +344,7 @@ impl Render for CastWindow {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(crate::theme::Theme::text_primary())
-                    .child("投屏"),
+                    .child(locale.text("cast.title")),
             );
 
         div()
@@ -454,7 +462,7 @@ impl Render for CastWindow {
                             .size_full()
                     })),
             )
-            .child(self.nav_bar(cx))
+            .child(self.nav_bar(locale, cx))
     }
 }
 

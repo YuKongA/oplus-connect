@@ -1,3 +1,4 @@
+use crate::i18n::{Locale, tr};
 use crate::models::*;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -14,6 +15,7 @@ impl NotificationView {
         window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let rows = state.notification_list_state(window.rem_size());
         let total_count = state.notification_history.len();
 
@@ -40,14 +42,13 @@ impl NotificationView {
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(Theme::text_primary())
-                                    .child("通知"),
+                                    .child(locale.text("notification.title")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Theme::text_muted())
-                                    .child(format!("共 {} 条", total_count)),
-                            ),
+                            .child(div().text_xs().text_color(Theme::text_muted()).child(tr!(
+                                locale,
+                                "view.count",
+                                count = total_count
+                            ))),
                     )
                     .child(
                         Button::new("btn-clear-notifications")
@@ -55,13 +56,13 @@ impl NotificationView {
                             .compact()
                             .size(px(28.0))
                             .p(px(0.0))
-                            .tooltip("清空所有通知")
+                            .tooltip(locale.text("notification.clear_all"))
                             .child(
                                 Icon::new(IconName::Trash)
                                     .size(px(16.0))
                                     .text_color(Theme::text_secondary()),
                             )
-                            .accessibility_label("清空所有通知")
+                            .accessibility_label(locale.text("notification.clear_all"))
                             .disabled(total_count == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.clear_notifications();
@@ -70,7 +71,7 @@ impl NotificationView {
                     ),
             )
             .child(if rows.item_count() == 0 {
-                Self::render_empty_state().into_any_element()
+                Self::render_empty_state(locale).into_any_element()
             } else {
                 list(
                     rows,
@@ -94,10 +95,11 @@ impl NotificationView {
         item: &NotificationRecord,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let locale = Locale::current(cx);
         let id_for_del = item.id.clone();
         let id_for_copy = item.id.clone();
         let app_label = if item.label.is_empty() {
-            SharedString::new_static("设备应用")
+            SharedString::new_static(locale.text("notification.default_app"))
         } else {
             item.label.clone()
         };
@@ -169,13 +171,13 @@ impl NotificationView {
                                     .compact()
                                     .size(px(28.0))
                                     .p(px(0.0))
-                                    .tooltip("复制")
+                                    .tooltip(locale.text("view.copy"))
                                     .child(
                                         Icon::new(IconName::Copy)
                                             .size(px(16.0))
                                             .text_color(Theme::text_secondary()),
                                     )
-                                    .accessibility_label("复制通知内容")
+                                    .accessibility_label(locale.text("notification.copy_content"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let Some(row) = this
                                             .state
@@ -189,7 +191,7 @@ impl NotificationView {
                                             "{}\n{}",
                                             row.title, row.content
                                         )));
-                                        this.state.set_toast("已复制");
+                                        this.state.set_toast("common.copied");
                                         cx.notify();
                                     })),
                             )
@@ -199,13 +201,13 @@ impl NotificationView {
                                     .compact()
                                     .size(px(28.0))
                                     .p(px(0.0))
-                                    .tooltip("删除")
+                                    .tooltip(locale.text("view.delete"))
                                     .child(
                                         Icon::new(IconName::X)
                                             .size(px(16.0))
                                             .text_color(Theme::text_secondary()),
                                     )
-                                    .accessibility_label("删除通知")
+                                    .accessibility_label(locale.text("notification.delete"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.delete_notification_record(&id_for_del);
                                         cx.notify();
@@ -224,7 +226,7 @@ impl NotificationView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(Theme::text_primary())
                             .child(if item.title.is_empty() {
-                                SharedString::new_static("新通知")
+                                SharedString::new_static(locale.text("notification.default_title"))
                             } else {
                                 item.title.clone()
                             }),
@@ -238,7 +240,7 @@ impl NotificationView {
             )
     }
 
-    fn render_empty_state() -> impl IntoElement {
+    fn render_empty_state(locale: Locale) -> impl IntoElement {
         div()
             .flex_1()
             .h(px(300.0))
@@ -257,13 +259,13 @@ impl NotificationView {
                     .text_base()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(Theme::text_secondary())
-                    .child("暂无通知"),
+                    .child(locale.text("notification.empty")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("已同步的设备通知会显示在这里"),
+                    .child(locale.text("notification.empty_hint")),
             )
     }
 }

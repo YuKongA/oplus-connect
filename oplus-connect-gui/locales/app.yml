@@ -1,0 +1,173 @@
+_version: 2
+app:
+  title:
+    en: "OPLUS Connect"
+    zh-CN: "OPLUS 互联"
+  cast_title:
+    en: "OPLUS Connect · Phone Mirroring"
+    zh-CN: "OPLUS 互联 · 投屏"
+tray:
+  show:
+    en: "Show Window"
+    zh-CN: "显示窗口"
+  quit:
+    en: "Quit"
+    zh-CN: "退出应用"
+common:
+  copied:
+    en: "Copied"
+    zh-CN: "已复制"
+device:
+  phone:
+    en: "Phone"
+    zh-CN: "手机"
+  tablet:
+    en: "Tablet"
+    zh-CN: "平板"
+  generic:
+    en: "Device"
+    zh-CN: "设备"
+  mobile:
+    en: "Mobile device"
+    zh-CN: "移动设备"
+  oplus:
+    en: "OPLUS device"
+    zh-CN: "OPLUS 设备"
+  connected:
+    en: "Connected"
+    zh-CN: "已连接"
+  forgotten:
+    en: "Device removed"
+    zh-CN: "已删除该设备"
+  disconnected:
+    en: "Device disconnected"
+    zh-CN: "设备已断开"
+  connection_failed:
+    en: "Connection failed: %{detail}"
+    zh-CN: "连接失败：%{detail}"
+  connection_failed_unknown:
+    en: "Connection failed for an unknown reason"
+    zh-CN: "连接失败，原因未知"
+  connection_unconfirmed:
+    en: "Could not confirm the connection because the daemon stopped sending events"
+    zh-CN: "无法确认连接结果：守护进程事件流已断开"
+  request_expired:
+    en: "Request expired"
+    zh-CN: "请求已失效"
+daemon:
+  startup_timeout:
+    en: "The daemon took too long to start. Check the logs."
+    zh-CN: "守护进程启动超时，请检查日志"
+  startup_failed:
+    en: "Failed to start the daemon: %{detail}"
+    zh-CN: "守护进程启动失败：%{detail}"
+history:
+  clipboard_cleared:
+    en: "Clipboard history cleared. Favorites kept."
+    zh-CN: "已清空，收藏保留"
+  notifications_cleared:
+    en: "Notifications cleared"
+    zh-CN: "已清空"
+session:
+  cast:
+    idle:
+      en: "No active phone mirroring session"
+      zh-CN: "尚未投屏"
+    probing:
+      en: "Checking video decoding and display support…"
+      zh-CN: "检查视频解码与显示环境…"
+    starting:
+      en: "Starting the mirroring signaling service…"
+      zh-CN: "正在启动投屏信令服务…"
+    waiting:
+      en: "Waiting for the phone to connect and authenticate…"
+      zh-CN: "等待手机连接并认证，尚无画面…"
+    negotiating:
+      en: "Negotiating WebRTC and waiting for video…"
+      zh-CN: "正在协商 WebRTC，等待视频画面…"
+    changed:
+      en: "Mirroring status changed"
+      zh-CN: "投屏状态变化"
+    displaying:
+      en: "Displaying · %{width} × %{height}"
+      zh-CN: "正在显示 · %{width} × %{height}"
+    stopping:
+      en: "Closing the mirroring connection…"
+      zh-CN: "正在关闭投屏连接…"
+    stopped:
+      en: "Mirroring stopped"
+      zh-CN: "投屏已停止"
+    incoming:
+      en: "The phone requested mirroring. Starting…"
+      zh-CN: "手机请求投屏，正在启动…"
+    incoming_busy:
+      en: "The phone requested mirroring. End the current session first."
+      zh-CN: "手机请求投屏，请先结束当前会话。"
+  kms:
+    permission:
+      en: "Waiting for system permission to capture keyboard and mouse input…"
+      zh-CN: "等待系统授权全局键鼠捕获…"
+    waiting:
+      en: "Waiting for the keyboard and mouse connection…"
+      zh-CN: "等待键鼠通道连接…"
+    armed:
+      en: "Ready. Move the pointer past the configured computer edge to control the device. Use the opposite edge to return."
+      zh-CN: "已就绪。从设置的电脑边缘移入设备，从设备相对边缘移回。"
+    sharing:
+      en: "The keyboard and mouse control the device. Move the pointer past the opposite edge to return."
+      zh-CN: "键盘和鼠标正在控制设备，从相对边缘移回电脑。"
+    preparing:
+      en: "Preparing to share the keyboard and mouse…"
+      zh-CN: "正在准备键鼠共享…"
+    stopped:
+      en: "Keyboard and mouse sharing stopped"
+      zh-CN: "键鼠共享已停止"
+    stopping:
+      en: "Releasing keys and stopping keyboard and mouse sharing…"
+      zh-CN: "正在释放按键并关闭键鼠共享…"
+    incoming:
+      en: "The tablet requested keyboard and mouse sharing. Allow input capture in the system dialog."
+      zh-CN: "平板请求键鼠共享，请在系统弹窗中授权捕获键鼠。"
+  screen:
+    preparing_extend:
+      en: "Preparing to extend the display. Grant permission in the system dialog…"
+      zh-CN: "正在准备屏幕扩展，请在系统弹窗中授权…"
+    preparing_mirror:
+      en: "Preparing to mirror the display. Grant permission in the system dialog…"
+      zh-CN: "正在准备屏幕镜像，请在系统弹窗中授权…"
+    preparing:
+      en: "Preparing to share the screen…"
+      zh-CN: "正在准备屏幕共享…"
+    waiting_extend:
+      en: "Extend Display · Waiting for the tablet to connect. Grant permission in the system dialog…"
+      zh-CN: "屏幕扩展：等待平板连接，并在系统弹窗中授权…"
+    waiting_mirror:
+      en: "Mirror Display · Waiting for the tablet to connect. Grant permission in the system dialog…"
+      zh-CN: "屏幕镜像：等待平板连接，并在系统弹窗中授权…"
+    waiting:
+      en: "Waiting for the tablet to connect. Choose a display to share in the system dialog…"
+      zh-CN: "等待平板连接，请在系统弹窗选择要共享的显示器…"
+    streaming_extend:
+      en: "Display access granted. Starting the stream. Display behavior depends on your system."
+      zh-CN: "扩展屏源已授权，正在启动推流。实际显示效果取决于系统。"
+    streaming_mirror:
+      en: "Display access granted. Starting the mirror stream…"
+      zh-CN: "显示器源已授权，正在启动镜像推流…"
+    streaming:
+      en: "Screen sharing started"
+      zh-CN: "屏幕共享推流已启动"
+    stopping:
+      en: "Stopping screen sharing…"
+      zh-CN: "正在停止共享屏幕…"
+    stopped:
+      en: "Screen sharing stopped"
+      zh-CN: "屏幕共享已停止"
+    incoming_extend:
+      en: "The tablet requested an extended display. Grant permission in the system dialog."
+      zh-CN: "平板请求屏幕扩展，请在系统弹窗中授权。"
+    incoming_mirror:
+      en: "The tablet requested display mirroring. Grant permission in the system dialog."
+      zh-CN: "平板请求屏幕镜像，请在系统弹窗中授权。"
+    incoming_busy:
+      en: "The tablet requested sharing. End the current session first."
+      zh-CN: "平板请求共享，请先结束当前会话。"
