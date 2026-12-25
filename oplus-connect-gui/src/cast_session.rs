@@ -3,8 +3,8 @@
 //! resolution.
 use crate::cast_input::{InputFrame, InputRouter};
 use crate::cast_media::{
-    FrameSender, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig, SignalingMessage,
-    probe_config, spawn_receiver,
+    CastPeerRole, FrameSender, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig,
+    SignalingMessage, probe_config, spawn_receiver,
 };
 use crate::client::{CastRequestRejected, DaemonClient};
 use crate::diagnostic::{self, LocalizedContext};
@@ -12,7 +12,10 @@ use crate::state::{CastEvent, CastIncoming, CastPhase};
 use anyhow::{Result, anyhow};
 use oplus_connect_daemon::cast::control::CastLockStatus;
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::sync::{mpsc, watch};
 
 type ShutdownSignal = (watch::Sender<bool>, watch::Receiver<bool>);
@@ -155,7 +158,7 @@ async fn run_session(
     // Do not cancel a start that may already have reached the daemon. An
     // explicit HTTP rejection proves this worker does not own the session;
     // transport/timeouts remain ambiguous and receive best-effort stop.
-    let start_result = client.cast_start(device_id).await;
+    let start_result = client.cast_start(device_id, config.audio_enabled).await;
     let result = match start_result {
         Ok(_) if !*cancel.borrow() => {
             pump_session(
@@ -193,6 +196,7 @@ async fn run_session(
 }
 
 struct Peer {
+    role: CastPeerRole,
     cancel: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     dimensions: Option<(u32, u32)>,
@@ -200,6 +204,14 @@ struct Peer {
     // Losing a used channel can strand a release, even before the first picture.
     input_used: bool,
     inputs: mpsc::Sender<MediaInput>,
+}
+
+fn should_isolate_audio_peer_exit(
+    role: CastPeerRole,
+    total_peers: usize,
+    has_video_peer: bool,
+) -> bool {
+    role == CastPeerRole::Audio && (total_peers > 1 || has_video_peer)
 }
 
 impl Peer {
@@ -279,6 +291,7 @@ async fn pump_session(
 ) -> Result<()> {
     let (peer_tx, mut peer_rx) = mpsc::channel(16);
     let mut peers: HashMap<u64, Peer> = HashMap::new();
+    let mut retired_audio_peers: HashSet<u64> = HashSet::new();
     let mut input_router = InputRouter::default();
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut has_frame = false;
@@ -316,6 +329,20 @@ async fn pump_session(
                         }
                     }
                     Some(PeerEvent::Ended(id, result)) if peers.contains_key(&id) => {
+                        if should_isolate_audio_peer_exit(
+                            peers[&id].role,
+                            peers.len(),
+                            frames.video_peer().is_some(),
+                        ) {
+                            match &result {
+                                Ok(()) => tracing::info!(connection_id = id, "cast audio peer closed"),
+                                Err(err) => tracing::warn!(connection_id = id, "cast audio peer ended: {err:#}"),
+                            }
+                            if let Some(peer) = peers.remove(&id) { stop_peer(peer).await; }
+                            frames.remove_peer(id);
+                            retired_audio_peers.insert(id);
+                            continue;
+                        }
                         // A token can disappear between status and receive. In
                         // that case discard its worker, never replay on a new ID.
                         if result.is_err() {
@@ -351,29 +378,47 @@ async fn pump_session(
                 if stale.iter().any(|id| peers[id].input_used) {
                     break Err(diagnostic::error("diagnostics.cast.input_connection_closed"));
                 }
+                retired_audio_peers.retain(|id| status.connection_ids.contains(id));
                 for id in stale {
                     if let Some(peer) = peers.remove(&id) { stop_peer(peer).await; }
                     frames.remove_peer(id);
                 }
                 for id in status.connection_ids {
-                    if id == 0 || peers.contains_key(&id) { continue; }
+                    if id == 0 || peers.contains_key(&id) || retired_audio_peers.contains(&id) {
+                        continue;
+                    }
+                    let role = match status.peer_roles.get(&id).map(String::as_str) {
+                        Some("video") => CastPeerRole::Video,
+                        Some("audio") => CastPeerRole::Audio,
+                        _ => CastPeerRole::Dual,
+                    };
+                    tracing::info!(
+                        connection_id = id,
+                        role = ?role,
+                        audio_enabled = config.audio_enabled,
+                        "cast session spawning peer"
+                    );
                     let (peer_cancel, peer_cancel_rx) = watch::channel(false);
                     let peer_events = peer_tx.clone();
                     let device_id = device_id.to_owned();
                     let (peer_input_tx, peer_inputs) = mpsc::channel(INPUT_CAPACITY);
-                    let peer_config = config.clone();
+                    let mut peer_config = config.clone();
+                    peer_config.role = role;
                     let peer_frames = frames.clone();
                     let task = tokio::spawn(async move {
                         let mut terminal_cancel = peer_cancel_rx.clone();
-                        let result =
+                        let result = if role == CastPeerRole::Audio && !peer_config.audio_enabled {
+                            run_idle_audio_peer(&device_id, id, peer_cancel_rx).await
+                        } else {
                             run_peer(&device_id, id, &peer_events, peer_inputs, peer_config, peer_frames, peer_cancel_rx)
-                                .await;
+                                .await
+                        };
                         tokio::select! {
                             _ = cancelled(&mut terminal_cancel) => {},
                             _ = peer_events.send(PeerEvent::Ended(id, result)) => {},
                         }
                     });
-                    peers.insert(id, Peer { cancel: peer_cancel, task, dimensions: None,
+                    peers.insert(id, Peer { role, cancel: peer_cancel, task, dimensions: None,
                         input_status: PeerInputStatus::default(), input_used: false, inputs: peer_input_tx });
                 }
             }
@@ -417,6 +462,37 @@ async fn pump_session(
     result
 }
 
+/// Drains control frames on an audio bus opened while PC audio is turned off,
+/// without offering WebRTC or sending video control messages.
+async fn run_idle_audio_peer(
+    device_id: &str,
+    id: u64,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let client = DaemonClient::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Ok(()),
+            received = client.cast_receive_batch(device_id, id, 16) => {
+                let items = received?;
+                for item in items {
+                    if let CastIncoming::Control(payload) = item
+                        && is_remote_disconnect(&payload)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
 async fn run_peer(
     device_id: &str,
     id: u64,
@@ -427,12 +503,13 @@ async fn run_peer(
     mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     let h265 = config.h265_enabled;
+    let role = config.role;
     let mut receiver =
         tokio::task::spawn_blocking(move || spawn_receiver(config, id, frames)).await??;
     let result = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => Ok(()),
-        result = pump_peer(&mut receiver, device_id, id, events, inputs, h265) => result,
+        result = pump_peer(&mut receiver, device_id, id, events, inputs, h265, role) => result,
     };
     let stopped = tokio::task::spawn_blocking(move || receiver.stop()).await?;
     result.and(stopped)
@@ -445,17 +522,20 @@ async fn pump_peer(
     events: &mpsc::Sender<PeerEvent>,
     mut inputs: mpsc::Receiver<MediaInput>,
     h265: bool,
+    role: CastPeerRole,
 ) -> Result<()> {
     let client = DaemonClient::new();
-    let codec = if h265 { "H265" } else { "H264" };
-    client
-        .cast_send(
-            device_id,
-            id,
-            &json!({"cmd":"send","codec":codec,"type":"pc_codec"}),
-        )
-        .await?;
-    client.cast_configure(device_id, id, 1080, 60).await?;
+    if matches!(role, CastPeerRole::Video | CastPeerRole::Dual) {
+        let codec = if h265 { "H265" } else { "H264" };
+        client
+            .cast_send(
+                device_id,
+                id,
+                &json!({"cmd":"send","codec":codec,"type":"pc_codec"}),
+            )
+            .await?;
+        client.cast_configure(device_id, id, 1080, 60).await?;
+    }
     let mut last_dimensions = None;
     let mut last_input_status = PeerInputStatus::default();
     let mut last_stats = std::time::Instant::now();
@@ -661,6 +741,11 @@ mod tests {
             let (inputs, rx) = mpsc::channel(2);
             (
                 Peer {
+                    role: if sends_video {
+                        CastPeerRole::Video
+                    } else {
+                        CastPeerRole::Audio
+                    },
                     cancel,
                     task: tokio::spawn(async {}),
                     dimensions: None,
@@ -740,5 +825,27 @@ mod tests {
             sdp: "v=0".into(),
         });
         assert_eq!(value, json!({"type":"offer","sdp":"v=0"}));
+    }
+
+    #[test]
+    fn audio_peer_exit_is_isolated_while_video_peer_remains() {
+        assert!(should_isolate_audio_peer_exit(CastPeerRole::Audio, 2, true));
+        assert!(should_isolate_audio_peer_exit(
+            CastPeerRole::Audio,
+            2,
+            false
+        ));
+        assert!(should_isolate_audio_peer_exit(CastPeerRole::Audio, 1, true));
+        assert!(!should_isolate_audio_peer_exit(
+            CastPeerRole::Audio,
+            1,
+            false
+        ));
+        assert!(!should_isolate_audio_peer_exit(
+            CastPeerRole::Video,
+            2,
+            true
+        ));
+        assert!(!should_isolate_audio_peer_exit(CastPeerRole::Dual, 2, true));
     }
 }

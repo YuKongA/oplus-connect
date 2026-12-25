@@ -53,6 +53,18 @@ struct CastDeviceReq {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CastStartReq {
+    device_id: String,
+    #[serde(default = "default_cast_audio_enabled")]
+    audio_enabled: bool,
+}
+
+fn default_cast_audio_enabled() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CastSendReq {
     device_id: String,
     connection_id: u64,
@@ -548,7 +560,32 @@ async fn handle_client(
                 (400, serde_json::to_string(&response).unwrap())
             }
         },
-        ("POST", "/cast/start" | "/cast/status" | "/cast/stop") => {
+        ("POST", "/cast/start") => {
+            let request = match serde_json::from_str::<CastStartReq>(body) {
+                Ok(request) if !request.device_id.trim().is_empty() => request,
+                _ => {
+                    let response = ApiResponse::error(400, "Malformed cast start request");
+                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
+                        .await;
+                }
+            };
+            match state
+                .cast
+                .start(&request.device_id, request.audio_enabled)
+                .await
+                .map(|info| serde_json::to_value(info).unwrap())
+            {
+                Ok(info) => (
+                    200,
+                    serde_json::to_string(&ApiResponse::success(info)).unwrap(),
+                ),
+                Err(message) => (
+                    409,
+                    serde_json::to_string(&ApiResponse::error(409, message)).unwrap(),
+                ),
+            }
+        }
+        ("POST", "/cast/status" | "/cast/stop") => {
             let request = match serde_json::from_str::<CastDeviceReq>(body) {
                 Ok(request) if !request.device_id.trim().is_empty() => request,
                 _ => {
@@ -558,11 +595,6 @@ async fn handle_client(
                 }
             };
             let result = match path {
-                "/cast/start" => state
-                    .cast
-                    .start(&request.device_id)
-                    .await
-                    .map(|info| serde_json::to_value(info).unwrap()),
                 "/cast/status" => state
                     .cast
                     .status(&request.device_id)
@@ -1378,6 +1410,16 @@ mod tests {
             ("/cast/status", r#"{"device_id":" "}"#, 400),
             ("/cast/stop", r#"{"device_id":"phone"}"#, 409),
             ("/cast/start", r#"{"device_id":"phone"}"#, 409),
+            (
+                "/cast/start",
+                r#"{"device_id":"phone","audio_enabled":false}"#,
+                409,
+            ),
+            (
+                "/cast/start",
+                r#"{"device_id":"phone","audio_enabled":"no"}"#,
+                400,
+            ),
             ("/cast/status", r#"{"device_id":"phone"}"#, 409),
             ("/cast/send", r#"{"device_id":"phone","payload":{}}"#, 400),
             (

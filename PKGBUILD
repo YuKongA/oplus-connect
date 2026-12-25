@@ -9,7 +9,7 @@ license=('MIT')
 # GCC LTO objects from C dependencies are incompatible with Rust's linker.
 options=('!lto' '!debug')
 depends=(
-  'glibc' 'gcc-libs' 'glib2' 'fontconfig' 'freetype2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+  'glibc' 'gcc-libs' 'glib2' 'fontconfig' 'freetype2' 'wayland' 'libxkbcommon'
   'vulkan-icd-loader'
   'ffmpeg' 'libpipewire' 'opus' 'xdg-desktop-portal' 'iproute2'
 )

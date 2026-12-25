@@ -176,6 +176,8 @@ pub struct CastSessionStatus {
     pub state: String,
     #[serde(default)]
     pub connection_ids: Vec<u64>,
+    #[serde(default)]
+    pub peer_roles: std::collections::HashMap<u64, String>,
     pub last_error: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

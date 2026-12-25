@@ -2496,11 +2496,14 @@ async fn run_session<F, Fut>(
                         break;
                     };
                     match command {
-                        crate::cast::control::BusCommand::Start { reply } => {
+                        crate::cast::control::BusCommand::Start {
+                            audio_enabled,
+                            reply,
+                        } => {
                             if reply.is_closed() {
                                 continue;
                             }
-                            match controller.start().await {
+                            match controller.start(audio_enabled).await {
                                 Ok(publication) => {
                                     if reply.is_closed() {
                                         let _ = controller.stop().await;
@@ -2655,7 +2658,7 @@ async fn run_session<F, Fut>(
                         crate::cast::control::BusCommand::Status { reply } => {
                             let _ = reply.send(Ok(controller.status()));
                         }
-                        crate::cast::control::BusCommand::Start { reply } => {
+                        crate::cast::control::BusCommand::Start { reply, .. } => {
                             let _ = reply.send(Err(reason.clone()));
                         }
                         crate::cast::control::BusCommand::Stop { reply } => {

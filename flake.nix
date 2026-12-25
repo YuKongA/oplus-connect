@@ -17,7 +17,6 @@
       dlopenDeps =
         pkgs: with pkgs; [
           libglvnd
-          libxcb
           libxkbcommon
           vulkan-loader
           wayland
@@ -29,7 +28,6 @@
           fontconfig
           freetype
           libopus
-          libxcb
           libxkbcommon
           pipewire
           vulkan-loader

@@ -19,6 +19,7 @@ type Reply<T> = oneshot::Sender<Result<T, String>>;
 
 pub enum BusCommand {
     Start {
+        audio_enabled: bool,
         reply: Reply<CastStatusInfo>,
     },
     Stop {
@@ -165,9 +166,16 @@ impl CastRegistry {
             .map_err(|_| "authenticated cast bus closed")?
     }
 
-    pub async fn start(&self, device_id: &str) -> Result<CastStatusInfo, String> {
-        self.request(device_id, |reply| BusCommand::Start { reply })
-            .await
+    pub async fn start(
+        &self,
+        device_id: &str,
+        audio_enabled: bool,
+    ) -> Result<CastStatusInfo, String> {
+        self.request(device_id, |reply| BusCommand::Start {
+            audio_enabled,
+            reply,
+        })
+        .await
     }
 
     pub async fn stop(&self, device_id: &str) -> Result<(), String> {
@@ -238,7 +246,7 @@ impl Controller {
         }
     }
 
-    pub async fn start(&mut self) -> Result<StartPublication, String> {
+    pub async fn start(&mut self, audio_enabled: bool) -> Result<StartPublication, String> {
         if self.server.is_some() {
             return Err("cast session already active".into());
         }
@@ -249,13 +257,16 @@ impl Controller {
         })
         .await
         .map_err(|error| error.to_string())?;
+        let audio_path = if audio_enabled { 0 } else { 1 };
         tracing::info!(
-            "cast server for {} bound {} (time sync {:?})",
+            "cast server for {} bound {} (time sync {:?}, audio_enabled={}, audio_path={})",
             self.device_id,
             server.local_addr(),
-            server.time_sync_addr()
+            server.time_sync_addr(),
+            audio_enabled,
+            audio_path
         );
-        let messages = startup_messages(server.local_addr(), server.advertisement());
+        let messages = startup_messages(server.local_addr(), server.advertisement(), audio_enabled);
         self.server = Some(server);
         Ok(StartPublication {
             info: self.status(),
@@ -345,11 +356,13 @@ fn cast_message(command: &str, body: String) -> String {
     )
 }
 
-fn startup_messages(address: SocketAddr, advertisement: Value) -> [String; 4] {
+fn startup_messages(address: SocketAddr, advertisement: Value, audio_enabled: bool) -> [String; 4] {
     // The phone starts its mirror scene as soon as it processes the capability
     // message, then dials the announced port. Announce our endpoint first so a
     // fresh identity/port is always known before that start; otherwise the peer
     // reuses the previous session endpoint and its connect fails silently.
+    // `audioPath`: 0 routes phone audio to the PC; 1 keeps audio on the phone.
+    let audio_path = if audio_enabled { 0 } else { 1 };
     [
         cast_message(
             "rsp_odmf_key",
@@ -362,7 +375,7 @@ fn startup_messages(address: SocketAddr, advertisement: Value) -> [String; 4] {
         cast_message(
             "pc_devicetype_supportodmf",
             json!({
-                "audioPath":0,"castComponent":"","castMode":0,"device_type":"Win",
+                "audioPath":audio_path,"castComponent":"","castMode":0,"device_type":"Win",
                 "mirageFrom":1,"notifyKey":"","pc_support_odmf":true
             })
             .to_string(),
@@ -402,7 +415,7 @@ mod tests {
         let mut controller = registry.register_bus("phone", ip, ip).unwrap();
         controller.sync_lock(Some(true), true);
         assert_eq!(
-            controller.start().await.unwrap().info.lock,
+            controller.start(true).await.unwrap().info.lock,
             CastLockStatus::default()
         );
 
@@ -420,10 +433,27 @@ mod tests {
         assert!(controller.status().lock.locked);
         controller.stop().await.unwrap();
         assert_eq!(
-            controller.start().await.unwrap().info.lock,
+            controller.start(false).await.unwrap().info.lock,
             CastLockStatus::default()
         );
         controller.stop().await.unwrap();
+    }
+
+    #[test]
+    fn startup_messages_toggle_audio_path_between_pc_and_phone() {
+        let parse_audio_path = |raw: &str| -> u64 {
+            let outer: Value = serde_json::from_str(raw).unwrap();
+            let payload: Value =
+                serde_json::from_str(outer["dbs_msg_payload"].as_str().unwrap()).unwrap();
+            let msg: Value = serde_json::from_str(payload["value"].as_str().unwrap()).unwrap();
+            let body: Value = serde_json::from_str(msg["msg_body"].as_str().unwrap()).unwrap();
+            body["audioPath"].as_u64().unwrap()
+        };
+        let addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let on = startup_messages(addr, json!({"id":"x"}), true);
+        let off = startup_messages(addr, json!({"id":"x"}), false);
+        assert_eq!(parse_audio_path(&on[1]), 0);
+        assert_eq!(parse_audio_path(&off[1]), 1);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use super::linux::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 #[cfg(target_os = "macos")]
 use super::macos::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 use super::{
-    DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaEvent, MediaInput, PeerFrames,
-    ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage, flush_pending_ice,
+    CastPeerRole, DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaEvent, MediaInput,
+    PeerFrames, ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage, flush_pending_ice,
     normalize_offer, offer_mids,
 };
 use crate::cast_input::{KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
@@ -45,8 +45,16 @@ pub struct MediaReceiver {
 }
 
 pub fn probe_config(config: &ReceiverConfig) -> Result<()> {
-    VideoDecoder::probe(config.h265_enabled).context("probing video decoder")?;
-    if config.audio_enabled {
+    let needs_video = matches!(config.role, CastPeerRole::Video | CastPeerRole::Dual);
+    let needs_audio =
+        config.audio_enabled && matches!(config.role, CastPeerRole::Audio | CastPeerRole::Dual);
+    if !needs_video && !needs_audio {
+        bail!("cast media peer configured with neither video nor audio");
+    }
+    if needs_video {
+        VideoDecoder::probe(config.h265_enabled).context("probing video decoder")?;
+    }
+    if needs_audio {
         OpusAudioPlayer::probe().context("probing Opus audio playout")?;
     }
     Ok(())
@@ -229,6 +237,10 @@ fn remote_media_from_sdp(sdp: &str) -> RemoteMedia {
 }
 
 fn build_rtc(config: &ReceiverConfig, start: Instant) -> Result<Rtc> {
+    let wants_video = matches!(config.role, CastPeerRole::Video | CastPeerRole::Dual);
+    let wants_audio =
+        config.audio_enabled && matches!(config.role, CastPeerRole::Audio | CastPeerRole::Dual);
+
     // Align RTP header extension IDs with `normalize_offer`'s audio extmap table (1..=6)
     // so video and audio m-sections never conflict under RFC 8843 BUNDLE validation.
     let mut builder = Rtc::builder()
@@ -242,12 +254,14 @@ fn build_rtc(config: &ReceiverConfig, start: Instant) -> Result<Rtc> {
         .set_extension(13, Extension::VideoOrientation);
     {
         let codecs = builder.codec_config();
-        if config.h265_enabled {
-            codecs.add_h265(Pt::new_with_value(35), None, 1, 0, 120);
-        } else {
-            codecs.add_h264(Pt::new_with_value(100), None, true, 0x42e01f);
+        if wants_video {
+            if config.h265_enabled {
+                codecs.add_h265(Pt::new_with_value(35), None, 1, 0, 120);
+            } else {
+                codecs.add_h264(Pt::new_with_value(100), None, true, 0x42e01f);
+            }
         }
-        if config.audio_enabled {
+        if wants_audio {
             codecs.enable_opus(true, false);
         }
     }
@@ -291,13 +305,22 @@ fn run_pipeline(
         }
     }
 
+    let wants_video = matches!(config.role, CastPeerRole::Video | CastPeerRole::Dual);
+    let wants_audio =
+        config.audio_enabled && matches!(config.role, CastPeerRole::Audio | CastPeerRole::Dual);
+    if !wants_video && !wants_audio {
+        bail!("cast media peer configured with neither video nor audio");
+    }
+
     let (offer, pending_offer, video_mid, audio_mid) = {
         let mut sdp = rtc.sdp_api();
-        let video_mid = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let audio_mid = config
-            .audio_enabled
+        let video_mid = wants_video
+            .then(|| sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
+        let audio_mid = wants_audio
             .then(|| sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
-        let _dc = sdp.add_channel("OdmfDataChannel".into());
+        if wants_video {
+            let _dc = sdp.add_channel("OdmfDataChannel".into());
+        }
         let (offer, pending) = sdp
             .apply()
             .ok_or_else(|| anyhow!("str0m failed to produce initial SDP offer"))?;
@@ -339,11 +362,15 @@ fn run_pipeline(
     let mut remote_ice_pending: VecDeque<String> = VecDeque::with_capacity(MAX_PENDING_ICE);
     let mut pending_dc_writes: VecDeque<Vec<u8>> = VecDeque::new();
     let mut data_channel: Option<ChannelId> = None;
-    let mut video_decoder = VideoDecoder::new(if config.h265_enabled {
-        VideoCodec::H265
+    let mut video_decoder = if wants_video {
+        Some(VideoDecoder::new(if config.h265_enabled {
+            VideoCodec::H265
+        } else {
+            VideoCodec::H264
+        })?)
     } else {
-        VideoCodec::H264
-    })?;
+        None
+    };
     let mut audio_player: Option<OpusAudioPlayer> = None;
     let mut last_pli: Option<Instant> = None;
     let mut udp_buf = vec![0u8; 65_536];
@@ -367,7 +394,7 @@ fn run_pipeline(
                 }
                 Output::Event(event) => match event {
                     Event::Connected => {
-                        tracing::info!("cast media WebRTC peer connected");
+                        tracing::info!(role = ?config.role, "cast media WebRTC peer connected");
                     }
                     Event::IceConnectionStateChange(state) => {
                         tracing::debug!(?state, "cast media ICE state changed");
@@ -387,13 +414,13 @@ fn run_pipeline(
                         }
                     }
                     Event::MediaData(media) => {
-                        if media.mid == video_mid {
+                        if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_mut())
+                            && media.mid == vmid
+                        {
                             status.frames_received.fetch_add(1, Ordering::Relaxed);
                             status.video_pad_seen.store(true, Ordering::Release);
                             let mut request_pli = !media.contiguous;
-                            match video_decoder
-                                .decode_annex_b(&media.data, media.time.numer() as i64)
-                            {
+                            match decoder.decode_annex_b(&media.data, media.time.numer() as i64) {
                                 Ok(outcome) => {
                                     request_pli |= outcome.needs_keyframe;
                                     if let Some(frame) = outcome.frame {
@@ -411,13 +438,13 @@ fn run_pipeline(
                             }
                             if request_pli
                                 && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL)
-                                && let Some(mut writer) = rtc.writer(video_mid)
+                                && let Some(mut writer) = rtc.writer(vmid)
                                 && writer.is_request_keyframe_possible(KeyframeRequestKind::Pli)
                             {
                                 let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
                                 last_pli = Some(Instant::now());
                             }
-                        } else if Some(media.mid) == audio_mid && config.audio_enabled {
+                        } else if Some(media.mid) == audio_mid && wants_audio {
                             if audio_player.is_none() {
                                 match OpusAudioPlayer::new() {
                                     Ok(player) => audio_player = Some(player),
@@ -808,5 +835,68 @@ mod tests {
 
         assert!(client_dc.is_some(), "DataChannel never opened");
         assert_eq!(received_payload.as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn audio_and_video_roles_generate_separate_offers() {
+        let (frames, _rx) = crate::cast_media::frame_channel();
+
+        let audio_cfg = ReceiverConfig {
+            audio_enabled: true,
+            h265_enabled: true,
+            role: CastPeerRole::Audio,
+            ..Default::default()
+        };
+        let mut audio_peer = spawn_receiver(audio_cfg, 1, frames.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let audio_sdp = loop {
+            if let Some(SignalingMessage::Sdp { type_, sdp }) = audio_peer.try_outgoing() {
+                assert_eq!(type_, "offer");
+                break sdp;
+            }
+            assert!(Instant::now() < deadline, "audio peer offer timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        audio_peer.stop().unwrap();
+        assert!(audio_sdp.contains("m=audio 9 "), "{audio_sdp}");
+        assert!(
+            audio_sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "{audio_sdp}"
+        );
+        assert!(
+            audio_sdp.contains("a=fmtp:111 minptime=10;sr=48000;stereo=1;useinbandfec=0"),
+            "{audio_sdp}"
+        );
+        assert!(!audio_sdp.contains("m=video "), "{audio_sdp}");
+        assert!(!audio_sdp.contains("m=application "), "{audio_sdp}");
+
+        let video_cfg = ReceiverConfig {
+            audio_enabled: true,
+            h265_enabled: true,
+            role: CastPeerRole::Video,
+            ..Default::default()
+        };
+        let mut video_peer = spawn_receiver(video_cfg, 2, frames).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let video_sdp = loop {
+            if let Some(SignalingMessage::Sdp { type_, sdp }) = video_peer.try_outgoing() {
+                assert_eq!(type_, "offer");
+                break sdp;
+            }
+            assert!(Instant::now() < deadline, "video peer offer timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        video_peer.stop().unwrap();
+        assert!(video_sdp.contains("m=video 9 "), "{video_sdp}");
+        assert!(video_sdp.contains("m=application 9 "), "{video_sdp}");
+        assert!(!video_sdp.contains("m=audio "), "{video_sdp}");
+
+        let disabled_audio = ReceiverConfig {
+            audio_enabled: false,
+            h265_enabled: true,
+            role: CastPeerRole::Audio,
+            ..Default::default()
+        };
+        assert!(probe_config(&disabled_audio).is_err());
     }
 }

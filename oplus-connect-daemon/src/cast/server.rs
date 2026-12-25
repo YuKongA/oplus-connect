@@ -46,11 +46,38 @@ pub enum ServerState {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRole {
+    Video,
+    Audio,
+    #[default]
+    Unknown,
+}
+
+impl PeerRole {
+    /// Distinguishes the phone's `ONLY_AUDIO` transport bus (a zero-padded
+    /// 13-digit ID like `"0000017869888"`) from its `ONLY_VIDEO` bus (a plain
+    /// numeric ID like `"52655515"`).
+    pub fn from_transport_bus_id(id: Option<&str>) -> Self {
+        let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Unknown;
+        };
+        if id.len() == 13 && id.starts_with("0000") {
+            Self::Audio
+        } else {
+            Self::Video
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub state: ServerState,
     /// IDs are unique per TCP connection and appear only after successful pairing.
     pub connection_ids: Vec<u64>,
+    #[serde(default)]
+    pub peer_roles: BTreeMap<u64, PeerRole>,
     pub last_error: Option<String>,
 }
 
@@ -71,6 +98,7 @@ struct Command {
 
 struct Peer {
     ready: bool,
+    role: PeerRole,
     outgoing: mpsc::Sender<Command>,
     incoming: mpsc::Receiver<IncomingMessage>,
     cancel: watch::Sender<bool>,
@@ -171,11 +199,14 @@ impl Server {
 
     pub fn status(&self) -> SessionStatus {
         let shared = self.shared.lock().unwrap();
-        let connection_ids: Vec<_> = shared
-            .peers
-            .iter()
-            .filter_map(|(&id, peer)| peer.ready.then_some(id))
-            .collect();
+        let mut connection_ids = Vec::new();
+        let mut peer_roles = BTreeMap::new();
+        for (&id, peer) in &shared.peers {
+            if peer.ready {
+                connection_ids.push(id);
+                peer_roles.insert(id, peer.role);
+            }
+        }
         let state = if shared.closed {
             ServerState::Closed
         } else if !connection_ids.is_empty() {
@@ -188,6 +219,7 @@ impl Server {
         SessionStatus {
             state,
             connection_ids,
+            peer_roles,
             last_error: shared.last_error.clone(),
         }
     }
@@ -409,7 +441,16 @@ async fn accept_loop(
                 let (outgoing, outgoing_rx) = mpsc::channel(QUEUE_CAPACITY);
                 let (incoming, incoming_rx) = mpsc::channel(QUEUE_CAPACITY);
                 let (cancel, mut cancelled) = watch::channel(false);
-                shared.lock().unwrap().peers.insert(id, Peer { ready: false, outgoing, incoming: incoming_rx, cancel });
+                shared.lock().unwrap().peers.insert(
+                    id,
+                    Peer {
+                        ready: false,
+                        role: PeerRole::Unknown,
+                        outgoing,
+                        incoming: incoming_rx,
+                        cancel,
+                    },
+                );
                 let shared = shared.clone();
                 let identity = identity.clone();
                 tasks.spawn(async move {
@@ -527,7 +568,7 @@ async fn handshake(
     identity: &Identity,
     codec: &Codec,
     buffer: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<PeerRole> {
     plain(
         stream,
         &json!({"auth_version":1,"cmd":"OdmfAuthRequest","msg":id}),
@@ -538,6 +579,10 @@ async fn handshake(
     }
     let response: Value =
         serde_json::from_slice(buffer).map_err(|_| invalid("invalid cast authentication JSON"))?;
+    let auth_bus_id = response
+        .get("local_transportbus_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let success = identity.authenticate(&response)?;
     plain(stream, &success).await?;
     tracing::info!("cast connection {id} authenticated peer identity");
@@ -549,21 +594,40 @@ async fn handshake(
     if request.get("cmd").and_then(Value::as_str) != Some("PairRequest") {
         return Err(invalid("expected encrypted cast PairRequest"));
     }
+    let pair_bus_id = request
+        .get("local_transportbus_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Prefer the authenticated AES-GCM PairRequest bus ID over plaintext auth JSON.
+    let bus_id = pair_bus_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| auth_bus_id.as_deref().filter(|s| !s.trim().is_empty()));
+    let role = PeerRole::from_transport_bus_id(bus_id);
+    let remote_bus_id = request
+        .get("remote_transportbus_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| id.to_string());
     // The successful official capture has plaintext PairSuccess, despite the
     // preceding encrypted PairRequest. This is not a downgrade for signaling.
     plain(
         stream,
         &json!({"cmd":"PairSuccess","high_performance":"","platform":"",
-        "remote_transportbus_id":id.to_string(),"remote_user_id":"local_client",
+        "remote_transportbus_id":remote_bus_id,"remote_user_id":"local_client",
         "remote_user_name":"local_client","x264":""}),
     )
     .await?;
-    tracing::info!("cast connection {id} paired");
+    tracing::info!(
+        "cast connection {id} paired (role={role:?}, local_transportbus_id={})",
+        bus_id.unwrap_or("none")
+    );
     // Observed official order: PairSuccess, TimeSyncServer, then the SDP offer.
     // The peer sent TimeSyncResult and its answer only after this control frame.
     let Some(addr) = time_sync_addr else {
         tracing::warn!("cast connection {id} has no time-sync endpoint to advertise");
-        return Ok(());
+        return Ok(role);
     };
     encrypted(
         stream,
@@ -573,7 +637,7 @@ async fn handshake(
     )
     .await?;
     tracing::info!("cast connection {id} advertised TimeSyncServer {addr}");
-    Ok(())
+    Ok(role)
 }
 
 fn is_bye(payload: &Value) -> bool {
@@ -583,10 +647,11 @@ fn is_bye(payload: &Value) -> bool {
     )
 }
 
-fn decode_message(codec: &Codec, buffer: &mut [u8]) -> io::Result<Value> {
+fn decode_message(codec: &Codec, buffer: &mut [u8]) -> io::Result<(Value, bool)> {
     if buffer.first() == Some(&1) {
-        serde_json::from_slice(codec.decode(buffer)?)
-            .map_err(|_| invalid("invalid encrypted cast JSON"))
+        let message = serde_json::from_slice(codec.decode(buffer)?)
+            .map_err(|_| invalid("invalid encrypted cast JSON"))?;
+        Ok((message, true))
     } else {
         let message: Value =
             serde_json::from_slice(buffer).map_err(|_| invalid("invalid plaintext cast JSON"))?;
@@ -596,7 +661,7 @@ fn decode_message(codec: &Codec, buffer: &mut [u8]) -> io::Result<Value> {
         ) {
             return Err(invalid("plaintext cast signaling is forbidden"));
         }
-        Ok(message)
+        Ok((message, false))
     }
 }
 
@@ -611,7 +676,7 @@ async fn serve_peer(
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
     let codec = identity.codec();
-    timeout(
+    let role = timeout(
         HANDSHAKE_TIMEOUT,
         handshake(
             &mut stream,
@@ -626,9 +691,12 @@ async fn serve_peer(
     .map_err(|_| io::Error::new(ErrorKind::TimedOut, "cast authentication/pairing timed out"))??;
     {
         let mut shared = shared.lock().unwrap();
-        shared.peers.get_mut(&id).ok_or_else(disconnected)?.ready = true;
+        let peer = shared.peers.get_mut(&id).ok_or_else(disconnected)?;
+        peer.role = role;
+        peer.ready = true;
     }
     let (mut reader, mut writer) = stream.split();
+    let mut logged_ping = false;
     loop {
         // Keep the same read future alive across outbound messages: cancelling
         // read_exact after a partial TCP frame would corrupt stream boundaries.
@@ -659,7 +727,7 @@ async fn serve_peer(
         if !received {
             return Ok(());
         }
-        let message = decode_message(&codec, &mut buffer)?;
+        let (message, was_encrypted) = decode_message(&codec, &mut buffer)?;
         let command = message
             .get("cmd")
             .and_then(|value| value.as_str())
@@ -672,11 +740,25 @@ async fn serve_peer(
                     &text[..text.len().min(400)]
                 );
             }
+            "ping" | "pong" => {
+                if !logged_ping {
+                    logged_ping = true;
+                    tracing::info!(
+                        "cast connection {id} received first {command} (encrypted={was_encrypted})"
+                    );
+                } else {
+                    tracing::debug!("cast connection {id} received {command}");
+                }
+            }
             _ => tracing::info!("cast connection {id} received {command}"),
         }
         let incoming_message = match message.get("cmd").and_then(Value::as_str) {
             Some("ping") => {
-                plain(&mut writer, &json!({"cmd":"pong"})).await?;
+                if was_encrypted {
+                    encrypted(&mut writer, &codec, &json!({"cmd":"pong"})).await?;
+                } else {
+                    plain(&mut writer, &json!({"cmd":"pong"})).await?;
+                }
                 continue;
             }
             Some("pong") => continue,

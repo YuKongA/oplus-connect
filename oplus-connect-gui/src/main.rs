@@ -2,6 +2,9 @@ use gpui_kit::*;
 use oplus_connect_gui::assets::LocalAssets;
 use oplus_connect_gui::tray::TrayCommand;
 use tracing::{info, warn};
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, PartialEq, Action)]
@@ -9,8 +12,15 @@ use tracing::{info, warn};
 struct Quit;
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_max_level(oplus_connect_daemon::log_level_from_env())
+    let level = oplus_connect_daemon::log_level_from_env();
+    // Keep OPLUS_CONNECT_LOG=debug/trace focused on our crates instead of
+    // dumping thousands of naga/wgpu shader compilation debug lines.
+    let filter = tracing_subscriber::filter::Targets::new()
+        .with_default(level.min(tracing_subscriber::filter::LevelFilter::INFO))
+        .with_target("oplus_connect_daemon", level)
+        .with_target("oplus_connect_gui", level);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
         .init();
     info!("Starting OPLUS CONNECT GUI (GPUI Kit)");
 

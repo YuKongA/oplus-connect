@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-gpui-kit = "1.1.0"
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 rust-i18n = "4.2.4"
 sys-locale = "0.3.2"
 serde = { version = "1.0", features = ["derive"] }

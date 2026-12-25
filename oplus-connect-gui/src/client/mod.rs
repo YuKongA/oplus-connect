@@ -207,12 +207,18 @@ impl DaemonClient {
     /// Start the authenticated cast bus. A successful response only means that
     /// the daemon is listening; callers must wait for connection_ids and media
     /// engine events before reporting a picture.
-    pub async fn cast_start(&self, device_id: &str) -> Result<CastStatus> {
+    pub async fn cast_start(&self, device_id: &str, audio_enabled: bool) -> Result<CastStatus> {
         let body = self
             .control_request(
                 "POST",
                 "/cast/start",
-                Some(&serde_json::json!({"device_id": device_id}).to_string()),
+                Some(
+                    &serde_json::json!({
+                        "device_id": device_id,
+                        "audio_enabled": audio_enabled,
+                    })
+                    .to_string(),
+                ),
             )
             .await?;
         parse_cast_status(&body)

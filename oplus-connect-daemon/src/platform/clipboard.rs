@@ -1,21 +1,125 @@
 //! Platform clipboard adapter used by the protocol core.
 //!
-//! Linux uses arboard's native backend: Wayland data-control is preferred when
-//! available and X11/XWayland is used as the fallback. Windows uses the native
-//! Win32 backend exposed by the same crate.
+//! Linux uses Wayland data-control (`ext-data-control` / `wlr-data-control`)
+//! directly via `wl-clipboard-rs` (Wayland-only, no X11 fallback). macOS and
+//! Windows use `arboard`'s native platform backends.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+const LINUX_CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_CLIPBOARD_READ_DEADLINE: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
 fn read_text_impl() -> Option<String> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    clipboard.get_text().ok()
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+
+    let (mut pipe, _) =
+        get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text).ok()?;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is owned by `pipe` for the duration of this function.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let deadline = Instant::now() + LINUX_CLIPBOARD_READ_DEADLINE;
+    let mut contents = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if contents.len().saturating_add(n) > LINUX_CLIPBOARD_MAX_BYTES {
+                    return None;
+                }
+                contents.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc <= 0 {
+                    if rc < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(contents).ok()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn write_text_impl(text: &str) -> bool {
+    use wl_clipboard_rs::copy::{ClipboardType, MimeType, Options, Source};
+
+    let mut opts = Options::new();
+    opts.clipboard(ClipboardType::Regular);
+    opts.copy(
+        Source::Bytes(text.as_bytes().to_vec().into_boxed_slice()),
+        MimeType::Text,
+    )
+    .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn read_text_impl() -> Option<String> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static READER_CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    }
+
+    READER_CLIPBOARD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = arboard::Clipboard::new().ok();
+        }
+        let clipboard = guard.as_mut()?;
+        match clipboard.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => None,
+            Err(_) => {
+                *guard = None;
+                None
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn write_text_impl(text: &str) -> bool {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         return false;
     };
     clipboard.set_text(text).is_ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn read_text_impl() -> Option<String> {
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn write_text_impl(_text: &str) -> bool {
+    false
 }
 
 /// Returns the current clipboard text, or `None` when the backend cannot read
@@ -196,12 +300,40 @@ pub(crate) async fn write_text_async(text: Arc<String>) -> bool {
     if let Err(error) = std::thread::Builder::new()
         .name("oplus-clipboard-write".into())
         .spawn(move || {
-            let ok = write_text(&text);
-            if ok && let Some(reader) = READER.as_ref() {
-                reader.state.lock().unwrap().revision += 1;
+            #[cfg(target_os = "linux")]
+            {
+                use wl_clipboard_rs::copy::{ClipboardType, MimeType, Options, Source};
+
+                let mut opts = Options::new();
+                opts.foreground(true);
+                opts.clipboard(ClipboardType::Regular);
+                match opts.prepare_copy(
+                    Source::Bytes(text.as_bytes().to_vec().into_boxed_slice()),
+                    MimeType::Text,
+                ) {
+                    Ok(prepared) => {
+                        if let Some(reader) = READER.as_ref() {
+                            reader.state.lock().unwrap().revision += 1;
+                        }
+                        drop(permit);
+                        let _ = reply.send(true);
+                        let _ = prepared.serve();
+                    }
+                    Err(_) => {
+                        drop(permit);
+                        let _ = reply.send(false);
+                    }
+                }
             }
-            drop(permit);
-            let _ = reply.send(ok);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let ok = write_text(&text);
+                if ok && let Some(reader) = READER.as_ref() {
+                    reader.state.lock().unwrap().revision += 1;
+                }
+                drop(permit);
+                let _ = reply.send(ok);
+            }
         })
     {
         warn!("cannot start clipboard write worker: {error}");

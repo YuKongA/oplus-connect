@@ -45,6 +45,15 @@ pub enum SignalingMessage {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CastPeerRole {
+    /// Fallback when the daemon does not report a transport bus role.
+    #[default]
+    Dual,
+    Video,
+    Audio,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
     pub incoming_capacity: usize,
@@ -52,6 +61,7 @@ pub struct ReceiverConfig {
     pub event_capacity: usize,
     pub audio_enabled: bool,
     pub h265_enabled: bool,
+    pub role: CastPeerRole,
 }
 
 impl Default for ReceiverConfig {
@@ -62,6 +72,7 @@ impl Default for ReceiverConfig {
             event_capacity: 32,
             audio_enabled: crate::cast_settings::audio(),
             h265_enabled: crate::cast_settings::h265(),
+            role: CastPeerRole::Dual,
         }
     }
 }

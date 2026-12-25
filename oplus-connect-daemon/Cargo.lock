@@ -51,7 +51,6 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "windows-sys 0.61.2",
- "wl-clipboard-rs",
  "x11rb",
 ]
 
@@ -937,6 +936,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winrt-toast-reborn",
+ "wl-clipboard-rs",
  "x25519-dalek",
 ]
 

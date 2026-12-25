@@ -436,6 +436,7 @@ async fn outgoing_queue_saturation_cancels_the_exact_tcp_token() {
         id,
         Peer {
             ready: true,
+            role: PeerRole::Unknown,
             outgoing,
             incoming: incoming_rx,
             cancel,
@@ -577,4 +578,108 @@ async fn time_sync_replies_with_captured_server_response_time_schema() {
     assert!(reply.get("server_receive_time").is_none());
     shutdown.send_replace(true);
     task.await.unwrap();
+}
+
+#[test]
+fn transport_bus_id_classifies_audio_and_video_roles() {
+    assert_eq!(
+        PeerRole::from_transport_bus_id(Some("0000017869888")),
+        PeerRole::Audio
+    );
+    assert_eq!(
+        PeerRole::from_transport_bus_id(Some("52655515")),
+        PeerRole::Video
+    );
+    assert_eq!(PeerRole::from_transport_bus_id(None), PeerRole::Unknown);
+    assert_eq!(
+        PeerRole::from_transport_bus_id(Some("   ")),
+        PeerRole::Unknown
+    );
+}
+
+#[tokio::test]
+async fn handshake_records_peer_role_echoes_remote_bus_id_and_replies_encrypted_pong() {
+    let mut server = server().await;
+    let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
+    assert_eq!(value(&mut stream).await["cmd"], "OdmfAuthRequest");
+
+    let (mut auth_resp, cipher) = proof(&server.advertisement());
+    // Plaintext auth tries to spoof Video, while encrypted PairRequest identifies Audio.
+    auth_resp["local_transportbus_id"] = json!("52655515");
+    write_plain(&mut stream, &auth_resp).await.unwrap();
+    let success = value(&mut stream).await;
+    assert_eq!(success["cmd"], "AuthSuccess");
+
+    let nonce: [u8; 12] = STANDARD
+        .decode(success["iv"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut cipher_bytes = STANDARD
+        .decode(success["encrypt_cipher"].as_str().unwrap())
+        .unwrap();
+    let tag_start = cipher_bytes.len() - 16;
+    let tag = Tag::from(<[u8; 16]>::try_from(&cipher_bytes[tag_start..]).unwrap());
+    cipher
+        .decrypt_inout_detached(
+            &Nonce::from(nonce),
+            success["timestamp"].as_str().unwrap().as_bytes(),
+            cipher_bytes[..tag_start].as_mut().into(),
+            &tag,
+        )
+        .unwrap();
+    let key: Value = serde_json::from_slice(&cipher_bytes[..tag_start]).unwrap();
+    let key: [u8; 32] = STANDARD
+        .decode(key["key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let codec = Codec::new(&key);
+
+    encrypted(
+        &mut stream,
+        &codec,
+        &json!({
+            "cmd": "PairRequest",
+            "local_transportbus_id": "0000017869888",
+            "remote_transportbus_id": "bus-remote-42"
+        }),
+    )
+    .await;
+
+    let pair_success = value(&mut stream).await;
+    assert_eq!(pair_success["cmd"], "PairSuccess");
+    assert_eq!(pair_success["remote_transportbus_id"], "bus-remote-42");
+
+    // Drain TimeSyncServer frame if advertised.
+    let mut frame = Vec::new();
+    if server.time_sync_addr().is_some() {
+        assert!(
+            timeout(Duration::from_secs(2), read_frame(&mut stream, &mut frame))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let ts: Value = serde_json::from_slice(codec.decode(&mut frame).unwrap()).unwrap();
+        assert_eq!(ts["cmd"], "TimeSyncServer");
+    }
+
+    wait_for(&server, |s| s.connection_ids.len() == 1).await;
+    let status = server.status();
+    let id = status.connection_ids[0];
+    assert_eq!(status.peer_roles.get(&id), Some(&PeerRole::Audio));
+
+    // Encrypted ping must receive an encrypted pong.
+    encrypted(&mut stream, &codec, &json!({"cmd": "ping"})).await;
+    assert!(
+        timeout(Duration::from_secs(2), read_frame(&mut stream, &mut frame))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(frame.first(), Some(&1), "pong must remain encrypted");
+    let pong: Value = serde_json::from_slice(codec.decode(&mut frame).unwrap()).unwrap();
+    assert_eq!(pong["cmd"], "pong");
+
+    server.shutdown().await;
 }
