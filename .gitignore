@@ -18,6 +18,9 @@ target/
 /result
 /result-*
 
+# macOS bundle packaging output
+/dist/
+
 # Compiled libraries, debug symbols, and installer packages
 *.o
 *.obj
