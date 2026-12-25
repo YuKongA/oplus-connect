@@ -562,7 +562,11 @@ impl RootView {
         if let Some(handle) = self.cast_window {
             let updated = handle.update(cx, |view, window, cx| {
                 if resized {
-                    window.resize(self.cast_window_size(width, height));
+                    let visible = window
+                        .display(cx)
+                        .or_else(|| cx.primary_display())
+                        .map(|display| display.visible_bounds().size);
+                    window.resize(cast_window_size(width, height, visible));
                 }
                 view.set_frame(frame, window, cx);
             });
@@ -614,19 +618,6 @@ impl RootView {
         }))
     }
 
-    /// Outer window size for a phone-sized picture, including the titlebar and
-    /// the navigation bar.
-    fn cast_window_size(&self, width: u32, height: u32) -> Size<Pixels> {
-        let max_height = 900.0_f32;
-        let scale = (max_height / height.max(1) as f32).min(1.0);
-        size(
-            px(width as f32 * scale),
-            px(height as f32 * scale)
-                + gpui_kit::component::TITLE_BAR_HEIGHT
-                + px(crate::cast_input::NAV_BAR_HEIGHT),
-        )
-    }
-
     fn cast_window_options(
         &self,
         width: u32,
@@ -635,8 +626,12 @@ impl RootView {
     ) -> WindowOptions {
         // The titlebar and navigation bar are drawn inside the window, so the
         // window is that much taller than the picture; otherwise `Contain`
-        // letterboxes it.
-        let bounds = Bounds::centered(None, self.cast_window_size(width, height), cx);
+        // letterboxes it. Clamp against the display's visible bounds so macOS
+        // does not shrink height independently of width and introduce sidebars.
+        let visible = cx
+            .primary_display()
+            .map(|display| display.visible_bounds().size);
+        let bounds = Bounds::centered(None, cast_window_size(width, height, visible), cx);
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
@@ -1289,6 +1284,31 @@ impl Render for RootView {
     }
 }
 
+/// Outer window size for a phone-sized picture, including the titlebar and
+/// navigation bar, bounded to the current display's visible frame so the OS
+/// never clamps height independently of width and creates sidebars.
+fn cast_window_size(width: u32, height: u32, visible: Option<Size<Pixels>>) -> Size<Pixels> {
+    const MAX_VIDEO_HEIGHT: f32 = 900.0;
+    const MIN_VIDEO_EDGE: f32 = 240.0;
+    const SCREEN_MARGIN: f32 = 24.0;
+    let chrome_height =
+        f32::from(gpui_kit::component::TITLE_BAR_HEIGHT) + crate::cast_input::NAV_BAR_HEIGHT;
+    let (max_video_w, max_video_h) = match visible {
+        Some(area) => (
+            (f32::from(area.width) - SCREEN_MARGIN).max(MIN_VIDEO_EDGE),
+            (f32::from(area.height) - chrome_height - SCREEN_MARGIN)
+                .clamp(MIN_VIDEO_EDGE, MAX_VIDEO_HEIGHT),
+        ),
+        None => (f32::INFINITY, MAX_VIDEO_HEIGHT),
+    };
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (max_video_h / h).min(max_video_w / w).min(1.0);
+    let video_w = (w * scale).round().max(1.0);
+    let video_h = (h * scale).round().max(1.0);
+    size(px(video_w), px(video_h + chrome_height))
+}
+
 #[cfg(test)]
 mod polling_tests {
     use super::{
@@ -1372,5 +1392,26 @@ mod polling_tests {
         let restarted = after + Duration::from_millis(1);
         assert!(current_device_snapshot(Ok(missing), after, Some(restarted)).is_none());
         assert!(current_device_snapshot(Ok(vec![]), before, None).is_some());
+    }
+
+    #[test]
+    fn cast_window_size_fits_visible_display_without_sidebars() {
+        let chrome =
+            f32::from(gpui_kit::component::TITLE_BAR_HEIGHT) + crate::cast_input::NAV_BAR_HEIGHT;
+        // Typical MacBook visible frame (excluding menu bar + Dock): 1512x860.
+        let visible = super::size(super::px(1512.0), super::px(860.0));
+        let portrait = super::cast_window_size(718, 1560, Some(visible));
+        assert!(f32::from(portrait.height) <= 860.0);
+        let video_h = f32::from(portrait.height) - chrome;
+        let expected_w = (video_h * 718.0 / 1560.0).round();
+        assert!((f32::from(portrait.width) - expected_w).abs() <= 1.0);
+
+        // Landscape phone rotated on the same display must also fit width and preserve aspect.
+        let landscape = super::cast_window_size(1560, 718, Some(visible));
+        assert!(f32::from(landscape.width) <= 1512.0);
+        assert!(f32::from(landscape.height) <= 860.0);
+        let land_video_h = f32::from(landscape.height) - chrome;
+        let expected_land_w = (land_video_h * 1560.0 / 718.0).round();
+        assert!((f32::from(landscape.width) - expected_land_w).abs() <= 1.0);
     }
 }

@@ -28,6 +28,7 @@ use str0m::{
     channel::ChannelId,
     media::{Direction, KeyframeRequestKind, MediaKind, Pt},
     net::{Protocol, Receive},
+    rtp::Extension,
 };
 use tokio::sync::mpsc;
 use video::{VideoCodec, VideoToolboxDecoder};
@@ -230,7 +231,17 @@ fn remote_media_from_sdp(sdp: &str) -> RemoteMedia {
 }
 
 fn build_rtc(config: &ReceiverConfig, start: Instant) -> Result<Rtc> {
-    let mut builder = Rtc::builder().clear_codecs();
+    // Align RTP header extension IDs with `normalize_offer`'s audio extmap table (1..=6)
+    // so video and audio m-sections never conflict under RFC 8843 BUNDLE validation.
+    let mut builder = Rtc::builder()
+        .clear_codecs()
+        .clear_extension_map()
+        .set_extension(1, Extension::AudioLevel)
+        .set_extension(2, Extension::AbsoluteSendTime)
+        .set_extension(3, Extension::AbsoluteCaptureTime)
+        .set_extension(5, Extension::TransportSequenceNumber)
+        .set_extension(6, Extension::RtpMid)
+        .set_extension(13, Extension::VideoOrientation);
     {
         let codecs = builder.codec_config();
         if config.h265_enabled {
@@ -243,6 +254,21 @@ fn build_rtc(config: &ReceiverConfig, start: Instant) -> Result<Rtc> {
         }
     }
     Ok(builder.build(start))
+}
+
+fn normalize_macos_offer(sdp: &str) -> String {
+    let normalized = normalize_offer(sdp);
+    let mut lines = Vec::new();
+    for line in normalized.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with("a=fmtp:35 ") && !line.contains("tx-mode=") {
+            lines.push(format!("{line};tx-mode=SRST"));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let mut text = lines.join("\r\n");
+    text.push_str("\r\n");
+    text
 }
 
 struct BoundSocket {
@@ -356,14 +382,18 @@ fn run_pipeline(
         let audio_mid = config
             .audio_enabled
             .then(|| sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
-        let _dc = sdp.add_channel("data".into());
+        let _dc = sdp.add_channel("OdmfDataChannel".into());
         let (offer, pending) = sdp
             .apply()
             .ok_or_else(|| anyhow!("str0m failed to produce initial SDP offer"))?;
         (offer, pending, video_mid, audio_mid)
     };
 
-    let offer_sdp = normalize_offer(&offer.to_sdp_string());
+    let offer_sdp = normalize_macos_offer(&offer.to_sdp_string());
+    tracing::debug!(
+        "macOS cast media local offer SDP ({} bytes):\n{offer_sdp}",
+        offer_sdp.len()
+    );
     let mids = offer_mids(&offer_sdp);
     let first_mid = mids.first().cloned();
     outgoing
@@ -702,13 +732,19 @@ mod tests {
                 ..Default::default()
             };
             let mut rtc = build_rtc(&config, Instant::now()).unwrap();
+            rtc.add_local_candidate(
+                Candidate::host("192.168.10.152:50000".parse().unwrap(), Protocol::Udp).unwrap(),
+            );
             let mut sdp = rtc.sdp_api();
             let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
             let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-            let _dc = sdp.add_channel("data".into());
+            let _dc = sdp.add_channel("OdmfDataChannel".into());
             let (offer, _) = sdp.apply().unwrap();
-            let normalized = normalize_offer(&offer.to_sdp_string());
+            let normalized = normalize_macos_offer(&offer.to_sdp_string());
             assert!(normalized.contains(expected_rtpmap), "{normalized}");
+            if h265 {
+                assert!(normalized.contains("tx-mode=SRST"), "{normalized}");
+            }
             assert!(
                 normalized.contains("a=rtpmap:111 opus/48000/2"),
                 "{normalized}"
@@ -719,6 +755,23 @@ mod tests {
             );
             assert!(normalized.contains("webrtc-datachannel"), "{normalized}");
             assert_eq!(offer_mids(&normalized).len(), 3);
+
+            // Verify no RFC 8843 BUNDLE extmap ID or URI conflicts across m-sections.
+            let mut id_to_uri = std::collections::HashMap::new();
+            let mut uri_to_id = std::collections::HashMap::new();
+            for line in normalized.lines().map(|l| l.trim_end_matches('\r')) {
+                if let Some(rest) = line.strip_prefix("a=extmap:") {
+                    let mut parts = rest.split_whitespace();
+                    let id = parts.next().unwrap();
+                    let uri = parts.next().unwrap();
+                    if let Some(prev) = id_to_uri.insert(id, uri) {
+                        assert_eq!(prev, uri, "conflicting extmap id {id} in:\n{normalized}");
+                    }
+                    if let Some(prev) = uri_to_id.insert(uri, id) {
+                        assert_eq!(prev, id, "conflicting extmap uri {uri} in:\n{normalized}");
+                    }
+                }
+            }
         }
     }
 
