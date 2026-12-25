@@ -122,6 +122,12 @@ diagnostics:
     platform_unsupported:
       en: "Keyboard and mouse sharing capture is not yet implemented on this platform"
       zh-CN: "当前平台尚未实现键鼠共享输入捕获"
+    accessibility_permission_denied:
+      en: "Accessibility permission is required for keyboard and mouse sharing. Enable OPLUS Connect in System Settings → Privacy & Security → Accessibility and try again."
+      zh-CN: "键鼠共享需要辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中启用 OPLUS Connect 后重试。"
+    event_tap_failed:
+      en: "Could not create the macOS global input event tap. Check Accessibility permission and try again."
+      zh-CN: "无法创建 macOS 全局输入事件监听，请检查辅助功能权限后重试。"
   expand:
     start_failed:
       en: "Could not start the tablet screen sharing service"

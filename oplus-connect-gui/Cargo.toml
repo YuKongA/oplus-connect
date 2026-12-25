@@ -63,9 +63,20 @@ objc2-core-audio-types = { version = "0.3", features = [
 ] }
 objc2-core-foundation = { version = "0.3", features = [
     "CFBase",
+    "CFCGTypes",
     "CFDictionary",
+    "CFMachPort",
     "CFNumber",
+    "CFRunLoop",
     "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGDirectDisplay",
+    "CGError",
+    "CGEvent",
+    "CGEventTypes",
+    "CGRemoteOperation",
+    "libc",
 ] }
 objc2-core-media = { version = "0.3", features = [
     "CMBase",

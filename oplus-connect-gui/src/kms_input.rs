@@ -1,4 +1,4 @@
-//! Linux evdev inputs translated to the captured Windows KMS wire vocabulary.
+//! Platform keyboard/mouse inputs translated to the captured Windows KMS wire vocabulary.
 use crate::kms_capture::CaptureEvent;
 use oplus_connect_daemon::kms::input::InputEvent;
 use smallvec::SmallVec;
@@ -103,9 +103,24 @@ fn accumulate(remainder: &mut f64, delta: f64) -> i32 {
     integer as i32
 }
 
-// Physical evdev positions mapped to Windows virtual keys, not Android keycodes.
+// Physical hardware scan codes mapped to Windows virtual keys, not Android keycodes.
 // Every key, Escape included, belongs to the peer device while the pointer is there.
 fn windows_vk(code: u32) -> Option<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        u16::try_from(code)
+            .ok()
+            .and_then(macos_keycode_to_windows_vk)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        evdev_to_windows_vk(code)
+    }
+}
+
+/// Linux evdev keycode to Windows VK mapping.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn evdev_to_windows_vk(code: u32) -> Option<u8> {
     Some(match code {
         1 => 0x1b,
         2..=10 => b'1' + (code - 2) as u8,
@@ -197,6 +212,121 @@ fn windows_vk(code: u32) -> Option<u8> {
     })
 }
 
+/// macOS `CGKeyCode` (`kVK_*` from HIToolbox `Events.h`) to Windows VK mapping.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_keycode_to_windows_vk(code: u16) -> Option<u8> {
+    Some(match code {
+        // ANSI letters
+        0x00 => b'A',
+        0x01 => b'S',
+        0x02 => b'D',
+        0x03 => b'F',
+        0x04 => b'H',
+        0x05 => b'G',
+        0x06 => b'Z',
+        0x07 => b'X',
+        0x08 => b'C',
+        0x09 => b'V',
+        0x0B => b'B',
+        0x0C => b'Q',
+        0x0D => b'W',
+        0x0E => b'E',
+        0x0F => b'R',
+        0x10 => b'Y',
+        0x11 => b'T',
+        0x1F => b'O',
+        0x20 => b'U',
+        0x22 => b'I',
+        0x23 => b'P',
+        0x25 => b'L',
+        0x26 => b'J',
+        0x28 => b'K',
+        0x2D => b'N',
+        0x2E => b'M',
+        // Digits
+        0x12 => b'1',
+        0x13 => b'2',
+        0x14 => b'3',
+        0x15 => b'4',
+        0x17 => b'5',
+        0x16 => b'6',
+        0x1A => b'7',
+        0x1C => b'8',
+        0x19 => b'9',
+        0x1D => b'0',
+        // Punctuation & symbols
+        0x18 => 0xbb, // Equal / Plus
+        0x1B => 0xbd, // Minus
+        0x1E => 0xdd, // RightBracket
+        0x21 => 0xdb, // LeftBracket
+        0x27 => 0xde, // Quote
+        0x29 => 0xba, // Semicolon
+        0x2A => 0xdc, // Backslash
+        0x2B => 0xbc, // Comma
+        0x2C => 0xbf, // Slash
+        0x2F => 0xbe, // Period
+        0x32 => 0xc0, // Grave
+        // Control & editing
+        0x24 | 0x4C => 0x0d, // Return / KeypadEnter
+        0x30 => 0x09,        // Tab
+        0x31 => 0x20,        // Space
+        0x33 => 0x08,        // Delete (Backspace)
+        0x35 => 0x1b,        // Escape
+        // Modifiers
+        0x36 => 0x5c, // RightCommand -> VK_RWIN
+        0x37 => 0x5b, // Command (Left) -> VK_LWIN
+        0x38 => 0xa0, // Shift (Left) -> VK_LSHIFT
+        0x39 => 0x14, // CapsLock -> VK_CAPITAL
+        0x3A => 0xa4, // Option (Left) -> VK_LMENU
+        0x3B => 0xa2, // Control (Left) -> VK_LCONTROL
+        0x3C => 0xa1, // RightShift -> VK_RSHIFT
+        0x3D => 0xa5, // RightOption -> VK_RMENU
+        0x3E => 0xa3, // RightControl -> VK_RCONTROL
+        // Keypad
+        0x41 => 0x6e, // KeypadDecimal
+        0x43 => 0x6a, // KeypadMultiply
+        0x45 => 0x6b, // KeypadPlus
+        0x47 => 0x90, // KeypadClear -> VK_NUMLOCK
+        0x4B => 0x6f, // KeypadDivide
+        0x4E => 0x6d, // KeypadMinus
+        0x52 => 0x60, // Keypad0
+        0x53 => 0x61, // Keypad1
+        0x54 => 0x62, // Keypad2
+        0x55 => 0x63, // Keypad3
+        0x56 => 0x64, // Keypad4
+        0x57 => 0x65, // Keypad5
+        0x58 => 0x66, // Keypad6
+        0x59 => 0x67, // Keypad7
+        0x5B => 0x68, // Keypad8
+        0x5C => 0x69, // Keypad9
+        // Function keys
+        0x7A => 0x70, // F1
+        0x78 => 0x71, // F2
+        0x63 => 0x72, // F3
+        0x76 => 0x73, // F4
+        0x60 => 0x74, // F5
+        0x61 => 0x75, // F6
+        0x62 => 0x76, // F7
+        0x64 => 0x77, // F8
+        0x65 => 0x78, // F9
+        0x6D => 0x79, // F10
+        0x67 => 0x7a, // F11
+        0x6F => 0x7b, // F12
+        // Navigation
+        0x72 => 0x2d, // Help -> VK_INSERT
+        0x73 => 0x24, // Home
+        0x74 => 0x21, // PageUp
+        0x75 => 0x2e, // ForwardDelete -> VK_DELETE
+        0x77 => 0x23, // End
+        0x79 => 0x22, // PageDown
+        0x7B => 0x25, // LeftArrow
+        0x7C => 0x27, // RightArrow
+        0x7D => 0x28, // DownArrow
+        0x7E => 0x26, // UpArrow
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,10 +368,15 @@ mod tests {
                 delta_y: -120
             }]
         );
+        let (lshift_code, o_code, esc_code) = if cfg!(target_os = "macos") {
+            (0x38, 0x1F, 0x35)
+        } else {
+            (42, 24, 1)
+        };
         assert_eq!(
             mapper
                 .translate(&CaptureEvent::Key {
-                    code: 42,
+                    code: lshift_code,
                     pressed: true
                 })
                 .as_slice(),
@@ -254,7 +389,7 @@ mod tests {
         assert_eq!(
             mapper
                 .translate(&CaptureEvent::Key {
-                    code: 24,
+                    code: o_code,
                     pressed: false
                 })
                 .as_slice(),
@@ -267,7 +402,7 @@ mod tests {
         assert_eq!(
             mapper
                 .translate(&CaptureEvent::Key {
-                    code: 1,
+                    code: esc_code,
                     pressed: true
                 })
                 .as_slice(),
@@ -280,7 +415,7 @@ mod tests {
         assert_eq!(
             mapper
                 .translate(&CaptureEvent::Key {
-                    code: 1,
+                    code: esc_code,
                     pressed: false
                 })
                 .as_slice(),
@@ -341,5 +476,35 @@ mod tests {
                 })
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn evdev_and_macos_tables_cover_letters_modifiers_and_navigation() {
+        assert_eq!(evdev_to_windows_vk(42), Some(0xa0));
+        assert_eq!(evdev_to_windows_vk(24), Some(b'O'));
+        assert_eq!(evdev_to_windows_vk(1), Some(0x1b));
+
+        assert_eq!(macos_keycode_to_windows_vk(0x00), Some(b'A'));
+        assert_eq!(macos_keycode_to_windows_vk(0x06), Some(b'Z'));
+        assert_eq!(macos_keycode_to_windows_vk(0x12), Some(b'1'));
+        assert_eq!(macos_keycode_to_windows_vk(0x1D), Some(b'0'));
+        assert_eq!(macos_keycode_to_windows_vk(0x24), Some(0x0d));
+        assert_eq!(macos_keycode_to_windows_vk(0x33), Some(0x08));
+        assert_eq!(macos_keycode_to_windows_vk(0x35), Some(0x1b));
+        assert_eq!(macos_keycode_to_windows_vk(0x37), Some(0x5b));
+        assert_eq!(macos_keycode_to_windows_vk(0x36), Some(0x5c));
+        assert_eq!(macos_keycode_to_windows_vk(0x38), Some(0xa0));
+        assert_eq!(macos_keycode_to_windows_vk(0x3C), Some(0xa1));
+        assert_eq!(macos_keycode_to_windows_vk(0x3A), Some(0xa4));
+        assert_eq!(macos_keycode_to_windows_vk(0x3D), Some(0xa5));
+        assert_eq!(macos_keycode_to_windows_vk(0x3B), Some(0xa2));
+        assert_eq!(macos_keycode_to_windows_vk(0x3E), Some(0xa3));
+        assert_eq!(macos_keycode_to_windows_vk(0x7A), Some(0x70));
+        assert_eq!(macos_keycode_to_windows_vk(0x6F), Some(0x7b));
+        assert_eq!(macos_keycode_to_windows_vk(0x7B), Some(0x25));
+        assert_eq!(macos_keycode_to_windows_vk(0x7E), Some(0x26));
+        assert_eq!(macos_keycode_to_windows_vk(0x7C), Some(0x27));
+        assert_eq!(macos_keycode_to_windows_vk(0x7D), Some(0x28));
+        assert_eq!(macos_keycode_to_windows_vk(0xFF), None);
     }
 }
