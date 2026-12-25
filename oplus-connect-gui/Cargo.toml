@@ -36,10 +36,10 @@ gstreamer-webrtc = { version = "0.25", features = ["v1_24"] }
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
 gstreamer-video = { version = "0.25", features = ["v1_24"] }
 ashpd = { version = "0.14", default-features = false, features = [
+    "async-io",
     "input_capture",
     "screencast",
     "remote_desktop",
-    "tokio",
 ] }
 reis = { version = "0.7.1", features = ["tokio"] }
 futures-util = "0.3"
