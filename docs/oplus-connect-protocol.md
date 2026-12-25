@@ -29,6 +29,7 @@ SDP 发现 (UDP 10150/10151, TCP HTTP QUERY)
 | 发现端口 | UDP `10150`（组播 `239.255.255.250` 接收 QUERY）、UDP `10151`（PC 发送 ANNOUNCE 的固定源端口） |
 | 手机反向探测端口 | TCP `10153`（PC 收到 business interaction 后探测 WLAN 可达性） |
 | 扩展屏 ODMF | TCP `7239`（PC 监听，平板连接） |
+| 文件共享（OPPO Share） | TCP `46890`（`OPLUS_FILE_PORT` 可配置，冲突回退随机端口；PC 监听自签名 TLS） |
 | 手机投屏 / KMS | PC 动态绑定局域网端口，通过 Panta topic 通告给对端 |
 
 **连接生命周期**：`SyncSecure` 与 business interaction 完成后，手机会主动关闭 SCP 控制连接，业务继续运行在 Panta 数据通道上。设备在线状态严格以数据通道为准；仅在最后一条数据通道关闭时移除设备并广播断线事件。
@@ -133,7 +134,7 @@ confirm_mac  = HMAC-SHA512(KSC, server_rc2 || LE64(client_fc))[:8]
 | --- | --- |
 | `PDID` / 设备 6B ID | 持久身份（禁止硬编码测试值） |
 | EPI `endpointId` | 本端进程内生成一次并复用 |
-| OAF `sessionId` | **每连接随机分配 `5..1023`**（`1..4` 保留），禁止硬编码历史值；确认后为双向通道，接收端须同时接受本端已确认与对端通告的所有 session |
+| OAF `sessionId` | **每连接随机分配 `32..1023`**（`0..31` 保留，低于 `32` 会被手机以 `status=3` 拒绝），禁止硬编码历史值；被拒时最多重试 3 次；确认后为双向通道，接收端须同时接受本端已确认与对端通告的所有 session |
 | Agent handle | 本端可固定且自洽，对端必须从 `0x0008 sub=02` 学习 |
 | `rc2`/`fc`/`server_time`/DBR `sequence` | 每次认证或每帧独立生成 |
 
@@ -235,16 +236,18 @@ DBS 外层 JSON envelope 包含 `dbs_msg_topic`（`dbs_topic_name`、`dbs_topic_
   - **macOS 14+**：`ScreenCaptureKit` 采集主屏 + `VideoToolbox` 硬件编码（当前仅镜像模式）。
   - 平板单指触控经 DataChannel 反传 30 B ODMF 载荷（带 8 B SCTP 外层前缀时总长 38 B，type `0x10`）；Linux 通过 RemoteDesktop portal 注入并按 `mapping_id` 跟踪 Wayland 输出逻辑尺寸，macOS 通过 `CGEvent`（辅助功能权限）注入。
 
-### 6.6 文件共享
+### 6.6 文件共享（`app:oshare.win.agent`）
 
-`system:filetransfer` 与 `app:oshare.win.agent` 代理注册已完成，文件传输数据面与前端入口尚未接入。
+- **Panta 通道建立**：从对端 `0x0008 sub=02` 选择 `app:oshare.win.agent` 的 provider handle（`role & 3 == 0`），响应 `sub=05` 认证，打开双通道 `[104, 110]`（QoS `(5,1)/(4,1)`，列式 `0x0004 sub=01` 编码）。业务帧采用 TL-mode-2 可靠传输（回发 `BLOCK_ACK`，64 位滑窗防重放，AES-128-GCM 加密，手机上行负载支持 gzip 压缩）。
+- **手机 → PC（`file_share/receive.rs`）**：监听 `init.connected` 下发的客户端证书/私钥与 `websocket.request { method: "serverstart", ip, port }`，通过 mTLS（`rustls` + 首次证书 SHA-256 pinning）连接对端 WebSocket 控制通道（`<kind>:<id>:<taskName>?<json>`）并经 HTTPS 下载至 `OPLUS_DOWNLOAD_DIR`（默认 `~/Downloads/OPlusConnect`），文件名经路径穿越与双向控制符清理并自动去重。
+- **PC → 手机（`file_share/send.rs`）**：在 TCP `46890`（`OPLUS_FILE_PORT` 可配，冲突自动回退）监听自签名 P-256 TLS WebSocket + HTTPS 服务，仅允许已认证对端 IP 访问；普通文件以 stored ZIP 下发，文件夹以 `folder-stream` 下发，等待对端连接超时 60 s 自动失败。
+- **私有 UDS 接口**：`POST /file/send`（`device_id`、`paths`、`cleanup_after_send`）、`POST /file/cancel`（`task_id`）、`GET /file/transfers`（返回聚合 `ready`、按设备就绪列表 `ready_device_ids`、`download_dir`、`transfers`），状态变更通过 `file_transfer_update` 事件实时广播。
 
 ---
 
 ## 7. 明确未知项
 
-- OAF session 分配器的官方 PRNG / 冲突重试细节、`status=1` 完整错误枚举与保留 session `1..4` 全部语义。
+- OAF session 分配器的官方 PRNG 细节、`status=1` 完整错误枚举与保留 session `0..31` 全部语义。
 - DBR 8 字节 `sequence` 的官方初始 seed 语义（实测从接近 UNIX 秒起步并严格单调递增即可互通）。
 - EPI answer 末尾 2 字节附加字段的校验算法，以及官方服务进程重启后 `endpointId` / agent handle 的稳定性。
 - 手机投屏中文 IME 文本提交协议、原生右键事件及通知点击/回复回传协议。
-- 文件传输（`app:oshare.win.agent`）完整端到端接入与跨平台互通验证。

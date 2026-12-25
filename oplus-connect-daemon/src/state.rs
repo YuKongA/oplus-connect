@@ -1,5 +1,6 @@
 use crate::cast::control::CastRegistry;
 use crate::expand_cast::control::ExpandCastRegistry;
+use crate::file_share::FileShareRegistry;
 use crate::kms::control::KmsRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -110,11 +111,17 @@ pub struct AppState {
     pub kms: Arc<KmsRegistry>,
     pub cast: Arc<CastRegistry>,
     pub expand_cast: Arc<ExpandCastRegistry>,
+    pub file_share: Arc<FileShareRegistry>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let (event_sender, _) = broadcast::channel(128);
+        let file_share = Arc::new(FileShareRegistry::new());
+        let tx = event_sender.clone();
+        file_share.set_broadcaster(Arc::new(move |msg: &str| {
+            let _ = tx.send(msg.to_string());
+        }));
 
         Self {
             devices: Arc::new(RwLock::new(HashMap::new())),
@@ -130,6 +137,7 @@ impl AppState {
             kms: Arc::new(KmsRegistry::new()),
             cast: Arc::new(CastRegistry::new()),
             expand_cast: Arc::new(ExpandCastRegistry::new()),
+            file_share,
         }
     }
 

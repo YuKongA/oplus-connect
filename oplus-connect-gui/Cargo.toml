@@ -50,6 +50,7 @@ zbus = { version = "6", default-features = false, features = ["tokio"] }
 ksni = { version = "0.4", features = ["blocking"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wl-clipboard-rs = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

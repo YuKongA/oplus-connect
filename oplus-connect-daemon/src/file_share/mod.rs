@@ -1,7 +1,204 @@
-use crate::state::AppState;
-use std::path::Path;
-use tracing::info;
+//! Native O+ Connect (OPPO Share) bidirectional file transfer engine.
+//!
+//! Coordinates the `app:oshare.win.agent` Panta win channel with:
+//! - [`receive`]: Phone → PC mutual-TLS WebSocket + HTTPS downloads.
+//! - [`send`]: PC → Phone self-signed TLS WebSocket + HTTPS server (TCP 46890).
 
+pub mod protocol;
+pub mod receive;
+pub mod send;
+pub mod tls;
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::state::AppState;
+
+const MAX_TRANSFER_HISTORY: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileTransferRecord {
+    pub id: String,
+    pub device_id: String,
+    /// `"outgoing"` (PC → phone) or `"incoming"` (phone → PC).
+    pub direction: String,
+    /// `"waiting"`, `"sending"`, `"receiving"`, `"done"`, `"failed"`, or `"cancelled"`.
+    pub state: String,
+    pub files: Vec<String>,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub timestamp: u64,
+}
+
+impl FileTransferRecord {
+    pub fn new(
+        id: String,
+        device_id: String,
+        direction: &str,
+        state: &str,
+        files: Vec<String>,
+        total_bytes: u64,
+        destination_dir: Option<String>,
+    ) -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Self {
+            id,
+            device_id,
+            direction: direction.to_string(),
+            state: state.to_string(),
+            files,
+            total_bytes,
+            transferred_bytes: 0,
+            destination_dir,
+            error: None,
+            timestamp,
+        }
+    }
+}
+
+type EventBroadcaster = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Process-wide registry owned by `AppState` tracking the active OPPO Share
+/// link and recent file transfers.
+pub struct FileShareRegistry {
+    transfers: Mutex<Vec<FileTransferRecord>>,
+    broadcaster: Mutex<Option<EventBroadcaster>>,
+}
+
+impl Default for FileShareRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileShareRegistry {
+    pub fn new() -> Self {
+        Self {
+            transfers: Mutex::new(Vec::new()),
+            broadcaster: Mutex::new(None),
+        }
+    }
+
+    pub fn set_broadcaster(&self, broadcaster: EventBroadcaster) {
+        *self.broadcaster.lock().unwrap_or_else(|p| p.into_inner()) = Some(broadcaster);
+    }
+
+    /// Attaches an authenticated Panta `app:oshare.win.agent` session.
+    /// Dropping the returned guard detaches the session cleanly.
+    pub async fn register_session(
+        self: &Arc<Self>,
+        device_id: String,
+        peer_ip: IpAddr,
+        local_ip: IpAddr,
+        win_tx: mpsc::UnboundedSender<String>,
+        broadcaster: Option<EventBroadcaster>,
+    ) -> Result<FileShareSessionGuard, String> {
+        if let Some(b) = broadcaster {
+            self.set_broadcaster(b);
+        }
+        let _ = send::ensure_server_started().await?;
+        let generation = NEXT_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed);
+        send::attach_link(generation, device_id.clone(), peer_ip, local_ip, win_tx);
+        receive::attach_session(&device_id, peer_ip, generation);
+        Ok(FileShareSessionGuard {
+            device_id,
+            generation,
+        })
+    }
+
+    /// Processes an incoming decoded UTF-8 JSON win-channel message from the phone.
+    pub fn on_win_message(self: &Arc<Self>, device_id: &str, peer_ip: IpAddr, text: &str) {
+        receive::on_win_message(self, device_id, peer_ip, text);
+    }
+
+    /// Queues local files or folders for transfer to the connected phone.
+    pub async fn send_paths(
+        self: &Arc<Self>,
+        device_id: Option<&str>,
+        paths: &[PathBuf],
+        cleanup_after_send: bool,
+    ) -> Result<String, String> {
+        send::queue_paths(Arc::clone(self), device_id, paths, cleanup_after_send).await
+    }
+
+    /// Cancels an active outgoing transfer task.
+    pub fn cancel_transfer(&self, task_id: &str) -> Result<(), String> {
+        send::cancel_task(task_id)
+    }
+
+    /// Returns whether an active OPPO Share session is ready for sending.
+    pub fn is_ready(&self, device_id: Option<&str>) -> bool {
+        send::is_ready_for(device_id)
+    }
+
+    /// Returns all device IDs with an active OPPO Share file-transfer channel.
+    pub fn ready_device_ids(&self) -> Vec<String> {
+        send::ready_device_ids()
+    }
+
+    /// Returns recent transfer records, newest first.
+    pub fn list_transfers(&self) -> Vec<FileTransferRecord> {
+        self.transfers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Inserts or updates a transfer record and broadcasts `file_transfer_update`.
+    pub fn record_update(&self, record: FileTransferRecord) {
+        {
+            let mut list = self.transfers.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = list.iter_mut().find(|r| r.id == record.id) {
+                *existing = record.clone();
+            } else {
+                list.insert(0, record.clone());
+                list.truncate(MAX_TRANSFER_HISTORY);
+            }
+        }
+        let payload = serde_json::json!({
+            "event": "file_transfer_update",
+            "data": record,
+        })
+        .to_string();
+        if let Some(broadcaster) = self
+            .broadcaster
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            broadcaster(&payload);
+        }
+    }
+}
+
+pub struct FileShareSessionGuard {
+    device_id: String,
+    generation: u64,
+}
+
+impl Drop for FileShareSessionGuard {
+    fn drop(&mut self) {
+        send::detach_link(&self.device_id, self.generation);
+        receive::detach_session(&self.device_id, self.generation);
+    }
+}
+
+/// Compatibility wrapper used by the legacy `GET /send_file` UDS route.
 pub struct FileShareManager {
     state: AppState,
 }
@@ -14,26 +211,22 @@ impl FileShareManager {
     pub async fn send_file_to_device(
         &self,
         local_path: &str,
-        _serial: Option<String>,
+        device_id: Option<String>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         if self.state.get_active_device().await.is_none() {
             return Err("No active device to receive file".into());
         }
-
-        let file_path = Path::new(local_path);
-        if !file_path.is_file() {
-            return Err("File does not exist or is not a regular file".into());
+        let path = PathBuf::from(local_path);
+        if !path.exists() {
+            return Err("File or folder does not exist".into());
         }
-
-        let file_name = file_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-
-        info!("File transfer requested for: {}", file_name);
-        // File sharing uses the Panta channel only; no ADB push fallback.
-        Err("Native Panta file transfer channel is not yet established".into())
+        let task_id = self
+            .state
+            .file_share
+            .send_paths(device_id.as_deref(), &[path], false)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(task_id)
     }
 
     pub async fn list_device_downloads(

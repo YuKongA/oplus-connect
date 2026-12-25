@@ -33,7 +33,7 @@ use sha2::Sha512;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -86,11 +86,21 @@ pub const AUTH_CONFIRM_LEN: usize = 11;
 ///
 /// The official client assigns a fresh local session for every service
 /// connection. The value is not an opcode and must not be copied from an old
-/// capture; sessions 0..=4 are reserved for control framing.
+/// capture; sessions 0..=31 are reserved for OAF control/system framing
+/// (values below 32 are rejected by the phone with `status=3`).
 pub fn allocate_session_id() -> u16 {
     let mut random = [0u8; 2];
     UnwrapErr(SysRng).fill_bytes(&mut random);
-    5 + (u16::from_be_bytes(random) % 1019)
+    32 + (u16::from_be_bytes(random) % 992)
+}
+
+fn allocate_distinct_session_id(exclude: &[u16]) -> u16 {
+    loop {
+        let candidate = allocate_session_id();
+        if !exclude.contains(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 /// Encodes the OAF transport header used by data/control frames.
@@ -165,19 +175,24 @@ pub fn parse_service_connection_request(body: &[u8]) -> Option<ServiceConnection
     }
     let profile_end = body[7..].iter().position(|byte| *byte == b';')? + 7;
     let profile = std::str::from_utf8(&body[7..profile_end]).ok()?.to_string();
-    let count = u16::from_be_bytes([*body.get(profile_end + 1)?, *body.get(profile_end + 2)?]);
-    let mut pos = profile_end + 3;
-    let mut infos = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let fields = body.get(pos..pos + 7)?;
-        infos.push((
-            u16::from_be_bytes([fields[0], fields[1]]),
-            u16::from_be_bytes([fields[2], fields[3]]),
-            fields[4],
-            fields[5],
-            fields[6],
-        ));
-        pos += 7;
+    let count =
+        u16::from_be_bytes([*body.get(profile_end + 1)?, *body.get(profile_end + 2)?]) as usize;
+    let base = profile_end + 3;
+    let total_needed = count.checked_mul(7)?;
+    let tail = body.get(base..base.checked_add(total_needed)?)?;
+    // OAF wire layout is columnar: n×session(u16), n×channel(u16), n×qos(2B), n×payloadType(1B).
+    let channels_off = count * 2;
+    let qos_off = count * 4;
+    let payload_off = count * 6;
+    let mut infos = Vec::with_capacity(count);
+    for i in 0..count {
+        let session = u16::from_be_bytes([tail[i * 2], tail[i * 2 + 1]]);
+        let channel =
+            u16::from_be_bytes([tail[channels_off + i * 2], tail[channels_off + i * 2 + 1]]);
+        let qos_type = tail[qos_off + i * 2];
+        let qos_class = tail[qos_off + i * 2 + 1];
+        let payload_type = tail[payload_off + i];
+        infos.push((session, channel, qos_type, qos_class, payload_type));
     }
     Some(ServiceConnectionRequest {
         acceptor_id: u16::from_be_bytes([body[3], body[4]]),
@@ -801,6 +816,171 @@ impl BusTopics {
 /// appear to start syncing once they have seen one.
 pub const SCREEN_STATUS_JSON: &str = r#"{"data_sync_msg_encrypt":false,"data_sync_msg_id":"","data_sync_msg_module":15001,"data_sync_msg_payload":"{\"device_screen_status\":true}","data_sync_msg_priority":-1,"data_sync_msg_type":"15001"}"#;
 
+/// `0x0004 sub=0x01` create-service request with multiple sessions/channels/QoS
+/// pairs (e.g. `app:oshare.win.agent` channels `[104, 110]` with QoS `(5,1)/(4,1)`).
+pub fn create_service_request_channels(
+    acceptor: u16,
+    initiator: u16,
+    profile: &str,
+    sessions: &[u16],
+    channels: &[u16],
+    qos: &[(u8, u8)],
+) -> Vec<u8> {
+    let mut out = vec![0x00, 0x04, 0x01];
+    out.extend_from_slice(&acceptor.to_be_bytes());
+    out.extend_from_slice(&initiator.to_be_bytes());
+    out.extend_from_slice(profile.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(&(sessions.len() as u16).to_be_bytes());
+    for session in sessions {
+        out.extend_from_slice(&session.to_be_bytes());
+    }
+    for channel in channels {
+        out.extend_from_slice(&channel.to_be_bytes());
+    }
+    for &(qos_type, qos_class) in qos {
+        out.push(qos_type);
+        out.push(qos_class);
+    }
+    out.extend(std::iter::repeat_n(0, channels.len())); // payloadType
+    out
+}
+
+/// `0x0004 sub=0x06` trusted no-certificate answer to a peer `sub=0x05`
+/// agent-authenticate request (`00 04 05 <our_agent> <phone_agent> "profile;"`).
+pub fn create_agent_auth_trusted(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 8 || req[0] != 0x00 || req[1] != 0x04 || req[2] != 0x05 {
+        return None;
+    }
+    let semi = req[7..].iter().position(|b| *b == b';')? + 7;
+    let mut out = vec![0x00, 0x04, 0x06];
+    // Swap back to our perspective: remote (phone's agent) first, local (ours) second.
+    out.extend_from_slice(&req[5..7]);
+    out.extend_from_slice(&req[3..5]);
+    out.extend_from_slice(&req[7..=semi]);
+    out.extend_from_slice(&[0x01, 0x01, 0x00, 0x00]);
+    Some(out)
+}
+
+/// TL-mode-2 `BLOCK_ACK` frame acknowledging `tl_seq` on a reliable service session.
+pub fn build_tl_block_ack(session: u16, tl_seq: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&encode_transport_header(session, 1));
+    out.push(0x01); // AFP_CONTROL_FRAME_BLOCK_ACK
+    out.extend_from_slice(&tl_seq.to_be_bytes());
+    out
+}
+
+/// Encrypts and wraps a plain UTF-8 win-channel payload for `app:oshare.win.agent`
+/// (TL-mode-2 header `tl_seq || 0x04 || counter || AES-128-GCM`).
+pub fn build_oshare_win_frame(
+    session: u16,
+    tl_seq: u16,
+    counter: u64,
+    ksc: &[u8],
+    client_rc2: &[u8; 8],
+    server_rc2: &[u8; 8],
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let seq_bytes = counter.to_be_bytes();
+    let (key, iv, aad) = business_key(Some(ksc), client_rc2, server_rc2, &seq_bytes)?;
+    let cipher = Aes128Gcm::new_from_slice(&key).ok()?;
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(iv),
+            aes_gcm::aead::Payload {
+                msg: payload,
+                aad: &aad,
+            },
+        )
+        .ok()?;
+    let mut out = Vec::with_capacity(13 + ciphertext.len());
+    out.extend_from_slice(&encode_transport_header(session, 0));
+    out.extend_from_slice(&tl_seq.to_be_bytes());
+    out.push(0x04); // encrypted
+    out.extend_from_slice(&seq_bytes);
+    out.extend_from_slice(&ciphertext);
+    Some(out)
+}
+
+/// Decodes a decrypted win-channel payload from the phone (gzipped or plain UTF-8).
+pub fn decode_oshare_win_payload(plain: &[u8]) -> Result<String, String> {
+    if plain.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read as _;
+        const MAX_INFLATED: u64 = 8 << 20;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(plain)
+            .take(MAX_INFLATED + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("gunzip failed: {e}"))?;
+        if out.len() as u64 > MAX_INFLATED {
+            return Err("gunzipped win-channel payload exceeds 8 MiB limit".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    } else {
+        Ok(String::from_utf8_lossy(plain).into_owned())
+    }
+}
+
+/// 64-entry sliding replay window for per-session AES-GCM counters.
+#[derive(Default)]
+struct OshareReplayWindow {
+    highest: u64,
+    seen: u64,
+}
+
+impl OshareReplayWindow {
+    fn is_fresh(&self, counter: u64) -> bool {
+        if counter == 0 {
+            return false;
+        }
+        if counter > self.highest {
+            true
+        } else {
+            let back = self.highest - counter;
+            back < 64 && (self.seen & (1u64 << back)) == 0
+        }
+    }
+
+    fn record(&mut self, counter: u64) {
+        if counter == 0 {
+            return;
+        }
+        if counter > self.highest {
+            let shift = counter - self.highest;
+            self.seen = if shift >= 64 { 0 } else { self.seen << shift };
+            self.seen |= 1;
+            self.highest = counter;
+        } else {
+            let back = self.highest - counter;
+            if back < 64 {
+                self.seen |= 1u64 << back;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn check_and_record(&mut self, counter: u64) -> bool {
+        if !self.is_fresh(counter) {
+            return false;
+        }
+        self.record(counter);
+        true
+    }
+}
+
+fn utf8_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    let lossy = String::from_utf8_lossy(bytes);
+    if lossy.len() <= max_bytes {
+        return lossy.into_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !lossy.is_char_boundary(end) {
+        end -= 1;
+    }
+    lossy[..end].to_string()
+}
+
 /// `0x0004 sub=0x01` create-service request: agent ids, profile, and the
 /// session info list that tells the peer which OAF session we will use.
 pub fn create_service_request(
@@ -900,11 +1080,14 @@ pub fn parse_create_service_request(body: &[u8]) -> Option<CreateServiceRequest>
     let mut cursor = semi + 1;
     let count = u16::from_be_bytes([*body.get(cursor)?, *body.get(cursor + 1)?]) as usize;
     cursor += 2;
+    let needed = count.checked_mul(4)?;
+    let tail = body.get(cursor..cursor.checked_add(needed)?)?;
+    let channels_off = count * 2;
     let mut sessions = Vec::with_capacity(count);
-    for _ in 0..count {
-        let session = u16::from_be_bytes([*body.get(cursor)?, *body.get(cursor + 1)?]);
-        let channel = u16::from_be_bytes([*body.get(cursor + 2)?, *body.get(cursor + 3)?]);
-        cursor += 7; // session, channel, qosType, qosClass, reserved
+    for i in 0..count {
+        let session = u16::from_be_bytes([tail[i * 2], tail[i * 2 + 1]]);
+        let channel =
+            u16::from_be_bytes([tail[channels_off + i * 2], tail[channels_off + i * 2 + 1]]);
         sessions.push((session, channel));
     }
     Some(CreateServiceRequest {
@@ -967,6 +1150,40 @@ pub fn agent_for_profile(registration: &[u8], profile: &str) -> Option<u16> {
         registration[position - 2],
         registration[position - 1],
     ]))
+}
+
+/// Selects the **provider** (`role & 3 == 0`) agent handle for `profile` inside
+/// a CapEx `0x0008 sub=0x02` registration frame. Falls back to the first match
+/// if no role byte indicates provider.
+///
+/// CapEx agent entry layout: `[agent_id: u16][profile ';'][version: u16][role: u8][timeout: u16]`.
+pub fn provider_agent_for_profile(registration: &[u8], profile: &str) -> Option<u16> {
+    let needle = format!("{profile};");
+    let needle_bytes = needle.as_bytes();
+    let mut fallback = None;
+    let mut cursor = 0usize;
+    while cursor + needle_bytes.len() <= registration.len() {
+        let Some(rel) = registration[cursor..]
+            .windows(needle_bytes.len())
+            .position(|window| window == needle_bytes)
+        else {
+            break;
+        };
+        let pos = cursor + rel;
+        if pos >= 2 {
+            let handle = u16::from_be_bytes([registration[pos - 2], registration[pos - 1]]);
+            if fallback.is_none() {
+                fallback = Some(handle);
+            }
+            if let Some(&role) = registration.get(pos + needle_bytes.len() + 2)
+                && (role & 3) == 0
+            {
+                return Some(handle);
+            }
+        }
+        cursor = pos + 1;
+    }
+    fallback
 }
 
 /// Business-frame key material: `HMAC-SHA512(KSC, client_rc2 || server_rc2 || seq)`
@@ -2285,21 +2502,25 @@ async fn run_session<F, Fut>(
     // Each endpoint contributes its own local session in `sub=01`; the peer
     // confirms it in `sub=02`. Every confirmed session is connection-scoped and
     // may carry traffic in either direction.
-    let local_session = configured_session("OPLUS_BUS_SESSION").unwrap_or_else(allocate_session_id);
-    let oshare_session = configured_session("OPLUS_OSHARE_SESSION").unwrap_or_else(|| {
-        loop {
-            let candidate = allocate_session_id();
-            if candidate != local_session {
-                break candidate;
-            }
-        }
-    });
+    let mut local_session =
+        configured_session("OPLUS_BUS_SESSION").unwrap_or_else(allocate_session_id);
+    let mut oshare_session = configured_session("OPLUS_OSHARE_SESSION")
+        .unwrap_or_else(|| allocate_distinct_session_id(&[local_session]));
+    let mut oshare_session_aux = allocate_distinct_session_id(&[local_session, oshare_session]);
+    let mut unite_retries: u8 = 0;
+    let mut oshare_retries: u8 = 0;
     let mut peer_sessions: Vec<u16> = Vec::new();
     let mut peer_service_agent = PEER_SERVICE_AGENT;
     let mut peer_oshare_agent = PEER_OSHARE_AGENT;
     let mut kms_controller: Option<crate::kms::control::Controller> = None;
     let mut cast_controller: Option<crate::cast::control::Controller> = None;
     let mut expand_cast_controller: Option<crate::expand_cast::control::Controller> = None;
+    let mut oshare_win_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>> = None;
+    let mut _file_share_guard: Option<crate::file_share::FileShareSessionGuard> = None;
+    let mut oshare_tx_seq: u16 = 0;
+    let mut oshare_tx_counter: u64 = 0;
+    let mut oshare_replays: std::collections::HashMap<u16, OshareReplayWindow> =
+        std::collections::HashMap::new();
     let mut bus_topics = BusTopics::default();
     let mut epi_name = String::new();
     let mut epi_type = 0u8;
@@ -2860,6 +3081,45 @@ async fn run_session<F, Fut>(
                     None => std::future::pending().await,
                 }
             }, if local_session_confirmed && link_info_sent => continue,
+            Some(win_json) = async {
+                match oshare_win_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if oshare_session_confirmed => {
+                if let Some(key) = ksc.as_deref() {
+                    oshare_tx_seq = oshare_tx_seq.wrapping_add(1).max(1);
+                    oshare_tx_counter = oshare_tx_counter.saturating_add(1);
+                    if let Some(frame) = build_oshare_win_frame(
+                        oshare_session,
+                        oshare_tx_seq,
+                        oshare_tx_counter,
+                        key,
+                        &client_rc2,
+                        &server_rc2,
+                        win_json.as_bytes(),
+                    ) {
+                        if let Err(error) = write_frame(&mut sock, &frame).await {
+                            warn!("panta[{}]: cannot send oshare win message: {}", peer, error);
+                            return;
+                        }
+                        info!(
+                            "panta[{}]: sent oshare win message on session={} tlSeq={} ({}B)",
+                            peer,
+                            oshare_session,
+                            oshare_tx_seq,
+                            win_json.len()
+                        );
+                        debug!(
+                            "panta[{}]: oshare win tx counter={} json={}",
+                            peer, oshare_tx_counter, win_json
+                        );
+                    } else {
+                        warn!("panta[{}]: failed to encrypt oshare win message", peer);
+                    }
+                }
+                continue;
+            }
             result = read_or_clipboard_tick(&mut sock, &mut clipboard_tick, &mut pending_clipboard, &mut chunk) => result,
         } {
             ClipboardPollResult::Tick => {
@@ -2987,6 +3247,139 @@ async fn run_session<F, Fut>(
         buf.extend_from_slice(&chunk[..read]);
 
         while let Some(body) = take_frame(&mut buf) {
+            if body.len() >= 2
+                && oshare_session_confirmed
+                && let Some((session_id, control)) = decode_transport_header([body[0], body[1]])
+                && (session_id == oshare_session || session_id == oshare_session_aux)
+            {
+                if control & 1 != 0 {
+                    debug!(
+                        "panta[{}]: oshare ctrl frame session={} control={:#04x} hex={}",
+                        peer,
+                        session_id,
+                        control,
+                        hex(&body)
+                    );
+                    continue;
+                }
+                let (flags_byte, seq_offset, cipher_offset, tl_seq) =
+                    if body.len() > 13 && (body[4] & 0x04 != 0) {
+                        let seq = u16::from_be_bytes([body[2], body[3]]);
+                        (body[4], 5usize, 13usize, Some(seq))
+                    } else if body.len() > 11 && (body[2] & 0x04 != 0) {
+                        (body[2], 3usize, 11usize, None)
+                    } else {
+                        debug!(
+                            "panta[{}]: oshare session={} unencrypted/short frame ({}B)",
+                            peer,
+                            session_id,
+                            body.len()
+                        );
+                        continue;
+                    };
+                let counter = u64::from_be_bytes(
+                    body[seq_offset..seq_offset + 8]
+                        .try_into()
+                        .expect("8-byte counter"),
+                );
+                if !oshare_replays
+                    .entry(session_id)
+                    .or_default()
+                    .is_fresh(counter)
+                {
+                    warn!(
+                        "panta[{}]: oshare session={} replayed counter={}; dropped",
+                        peer, session_id, counter
+                    );
+                    continue;
+                }
+                match business_key(
+                    ksc.as_deref(),
+                    &client_rc2,
+                    &server_rc2,
+                    &body[seq_offset..seq_offset + 8],
+                ) {
+                    Some((key, iv, aad)) => {
+                        let cipher = Aes128Gcm::new_from_slice(&key).expect("AES-128 key");
+                        let payload = aes_gcm::aead::Payload {
+                            msg: &body[cipher_offset..],
+                            aad: &aad,
+                        };
+                        match cipher.decrypt(&Nonce::from(iv), payload) {
+                            Ok(plain) => {
+                                oshare_replays
+                                    .entry(session_id)
+                                    .or_default()
+                                    .record(counter);
+                                if let Some(seq) = tl_seq {
+                                    let ack = build_tl_block_ack(session_id, seq);
+                                    if let Err(error) = write_frame(&mut sock, &ack).await {
+                                        warn!(
+                                            "panta[{}]: cannot send oshare BLOCK_ACK: {}",
+                                            peer, error
+                                        );
+                                        return;
+                                    }
+                                }
+                                let is_gzip = plain.starts_with(&[0x1f, 0x8b]);
+                                match decode_oshare_win_payload(&plain) {
+                                    Ok(text) => {
+                                        let parsed =
+                                            serde_json::from_str::<serde_json::Value>(&text).ok();
+                                        let api = parsed
+                                            .as_ref()
+                                            .and_then(|v| v["api"].as_str().map(str::to_string))
+                                            .unwrap_or_else(|| "unknown".to_string());
+                                        info!(
+                                            "panta[{}]: oshare win msg session={} api={} ({}B)",
+                                            peer,
+                                            session_id,
+                                            api,
+                                            text.len()
+                                        );
+                                        if api != "init.connected" {
+                                            debug!(
+                                                "panta[{}]: oshare win msg session={} tlSeq={:?} flags={:#04x} counter={} gzip={} api={} json={}",
+                                                peer,
+                                                session_id,
+                                                tl_seq,
+                                                flags_byte,
+                                                counter,
+                                                is_gzip,
+                                                api,
+                                                utf8_prefix(text.as_bytes(), 512)
+                                            );
+                                        }
+                                        if let (Some(state), Some(dev_id)) =
+                                            (params.lifecycle, authenticated_device_id)
+                                        {
+                                            state.file_share.on_win_message(
+                                                &hex(&dev_id),
+                                                peer.ip(),
+                                                &text,
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        warn!(
+                                            "panta[{}]: oshare win decode failed: {}",
+                                            peer, error
+                                        )
+                                    }
+                                }
+                            }
+                            Err(_) => warn!(
+                                "panta[{}]: oshare session={} GCM tag mismatch ({}B)",
+                                peer,
+                                session_id,
+                                body.len() - cipher_offset
+                            ),
+                        }
+                    }
+                    None => warn!("panta[{}]: oshare frame before KSC", peer),
+                }
+                continue;
+            }
             let is_business_frame = body.len() > 11
                 && body[2] & 0x04 != 0
                 && decode_transport_header([body[0], body[1]]).is_some_and(|(session, _)| {
@@ -2996,7 +3389,7 @@ async fn run_session<F, Fut>(
                         local_session,
                         local_session_confirmed,
                         oshare_session,
-                        oshare_session_confirmed,
+                        false,
                     )
                 });
             match body.first().copied() {
@@ -3145,17 +3538,17 @@ async fn run_session<F, Fut>(
                         peer,
                         hex(&body[..body.len().min(400)])
                     );
-                    if let Some(agent) = agent_for_profile(&body, "app:unite.oplus.onet") {
+                    if let Some(agent) = provider_agent_for_profile(&body, "app:unite.oplus.onet") {
                         peer_service_agent = agent;
                         info!(
                             "panta[{}]: phone unite acceptor agent={:#06x}",
                             peer, peer_service_agent
                         );
                     }
-                    if let Some(agent) = agent_for_profile(&body, "app:oshare.win.agent") {
+                    if let Some(agent) = provider_agent_for_profile(&body, "app:oshare.win.agent") {
                         peer_oshare_agent = agent;
                         info!(
-                            "panta[{}]: phone oshare acceptor agent={:#06x}",
+                            "panta[{}]: phone oshare provider agent={:#06x}",
                             peer, peer_oshare_agent
                         );
                     }
@@ -3630,7 +4023,7 @@ async fn run_session<F, Fut>(
                     // (protocol doc §17.4).
                     let peer_request = parse_create_service_request(&body);
                     let peer_confirm = parse_create_service_confirm(&body);
-                    let replies: Vec<Vec<u8>> = match sub {
+                    let mut replies: Vec<Vec<u8>> = match sub {
                         0x01 if !agent_answered => {
                             agent_answered = true;
                             let mut frames = Vec::new();
@@ -3672,18 +4065,20 @@ async fn run_session<F, Fut>(
                             }
                             frames
                         }
-                        0x05 if !oshare_certificate_sent
-                            && service_frame_profile(&body) == Some("app:oshare.win.agent") =>
-                        {
+                        0x05 if service_frame_profile(&body) == Some("app:oshare.win.agent") => {
                             oshare_certificate_sent = true;
-                            let der = hex_to_vec(OSHARE_RSA_PUBLIC_KEY_DER);
-                            vec![create_service_certificate(
-                                LOCAL_OSHARE_AGENT,
-                                peer_oshare_agent,
-                                "app:oshare.win.agent",
-                                0x0002,
-                                &der,
-                            )]
+                            if let Some(reply) = create_agent_auth_trusted(&body) {
+                                vec![reply]
+                            } else {
+                                let der = hex_to_vec(OSHARE_RSA_PUBLIC_KEY_DER);
+                                vec![create_service_certificate(
+                                    peer_oshare_agent,
+                                    LOCAL_OSHARE_AGENT,
+                                    "app:oshare.win.agent",
+                                    0x0002,
+                                    &der,
+                                )]
+                            }
                         }
                         _ => Vec::new(),
                     };
@@ -3698,13 +4093,93 @@ async fn run_session<F, Fut>(
                                 "panta[{}]: local unite session={} confirmed",
                                 peer, local_session
                             );
+                        } else if confirm.status != 0
+                            && confirm.profile == "app:unite.oplus.onet"
+                            && !local_session_confirmed
+                            && unite_retries < 3
+                        {
+                            unite_retries += 1;
+                            let mut excluded = peer_sessions.clone();
+                            excluded.extend([local_session, oshare_session, oshare_session_aux]);
+                            local_session = allocate_distinct_session_id(&excluded);
+                            warn!(
+                                "panta[{}]: unite session rejected (status={}); retrying ({}/3) with session={}",
+                                peer, confirm.status, unite_retries, local_session
+                            );
+                            replies.push(create_service_request(
+                                peer_service_agent,
+                                LOCAL_INITIATOR_AGENT,
+                                "app:unite.oplus.onet",
+                                local_session,
+                                104,
+                            ));
                         }
-                        if confirm.status == 0 && confirm.sessions.contains(&oshare_session) {
+                        if confirm.status == 0
+                            && !oshare_session_confirmed
+                            && (confirm.sessions.contains(&oshare_session)
+                                || confirm.sessions.contains(&oshare_session_aux))
+                        {
                             oshare_session_confirmed = true;
                             info!(
-                                "panta[{}]: local oshare session={} confirmed",
-                                peer, oshare_session
+                                "panta[{}]: local oshare sessions=[{}, {}] confirmed",
+                                peer, oshare_session, oshare_session_aux
                             );
+                            if let (Some(state), Some(dev_id), Ok(local_addr)) =
+                                (params.lifecycle, authenticated_device_id, sock.local_addr())
+                            {
+                                let (win_tx, win_rx) = tokio::sync::mpsc::unbounded_channel();
+                                match state
+                                    .file_share
+                                    .register_session(
+                                        hex(&dev_id),
+                                        peer.ip(),
+                                        local_addr.ip(),
+                                        win_tx,
+                                        params.event_broadcaster.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(guard) => {
+                                        oshare_win_rx = Some(win_rx);
+                                        _file_share_guard = Some(guard);
+                                        info!(
+                                            "panta[{}]: OPPO Share file transfer channel ready",
+                                            peer
+                                        );
+                                    }
+                                    Err(error) => warn!(
+                                        "panta[{}]: cannot start OPPO Share file server: {}",
+                                        peer, error
+                                    ),
+                                }
+                            }
+                        } else if confirm.status != 0
+                            && confirm.profile == "app:oshare.win.agent"
+                            && !oshare_session_confirmed
+                            && oshare_retries < 3
+                        {
+                            oshare_retries += 1;
+                            let mut excluded = peer_sessions.clone();
+                            excluded.extend([local_session, oshare_session, oshare_session_aux]);
+                            oshare_session = allocate_distinct_session_id(&excluded);
+                            excluded.push(oshare_session);
+                            oshare_session_aux = allocate_distinct_session_id(&excluded);
+                            warn!(
+                                "panta[{}]: oshare sessions rejected (status={}); retrying ({}/3) with sessions=[{}, {}]",
+                                peer,
+                                confirm.status,
+                                oshare_retries,
+                                oshare_session,
+                                oshare_session_aux
+                            );
+                            replies.push(create_service_request_channels(
+                                peer_oshare_agent,
+                                LOCAL_OSHARE_AGENT,
+                                "app:oshare.win.agent",
+                                &[oshare_session, oshare_session_aux],
+                                &[104, 110],
+                                &[(5, 1), (4, 1)],
+                            ));
                         }
                     } else if sub == 0x02 {
                         info!(
@@ -3724,28 +4199,34 @@ async fn run_session<F, Fut>(
                         info!("panta[{}]: replied to agent frame sub={:#04x}", peer, sub);
                         if sub == 0x05 && oshare_certificate_sent {
                             info!(
-                                "panta[{}]: sent oshare sub=06 certificate agent={:#06x}->{:#06x}",
+                                "panta[{}]: sent oshare sub=06 auth response agent={:#06x}->{:#06x}",
                                 peer, LOCAL_OSHARE_AGENT, peer_oshare_agent
                             );
                         }
                     }
-                    // The official client opens a dedicated session for the sharing agent.
+                    // The official client opens a dedicated 2-channel session ([104, 110])
+                    // to the phone's `app:oshare.win.agent` provider for native file transfer.
                     if !oshare_session_opened && matches!(sub, 0x03 | 0x06) {
                         oshare_session_opened = true;
-                        let frame = create_service_request(
+                        let frame = create_service_request_channels(
                             peer_oshare_agent,
                             LOCAL_OSHARE_AGENT,
                             "app:oshare.win.agent",
-                            oshare_session,
-                            104,
+                            &[oshare_session, oshare_session_aux],
+                            &[104, 110],
+                            &[(5, 1), (4, 1)],
                         );
                         if let Err(error) = write_frame(&mut sock, &frame).await {
                             warn!("panta[{}]: cannot open oshare session: {}", peer, error);
                             return;
                         }
                         info!(
-                            "panta[{}]: opened oshare session {} agent={:#06x}->{:#06x}",
-                            peer, oshare_session, LOCAL_OSHARE_AGENT, peer_oshare_agent
+                            "panta[{}]: opened oshare sessions=[{}, {}] agent={:#06x}->{:#06x}",
+                            peer,
+                            oshare_session,
+                            oshare_session_aux,
+                            LOCAL_OSHARE_AGENT,
+                            peer_oshare_agent
                         );
                     }
                 }
@@ -5198,7 +5679,7 @@ mod tests {
     fn allocated_sessions_are_in_the_data_range() {
         for _ in 0..256 {
             let session = allocate_session_id();
-            assert!((5..=1023).contains(&session));
+            assert!((32..=1023).contains(&session));
         }
     }
 
@@ -5229,5 +5710,85 @@ mod tests {
         assert_eq!(request.initiator_id, 0x1ee4);
         assert_eq!(request.profile, "app:unite.oplus.onet");
         assert_eq!(request.infos, vec![(614, 104, 0, 1, 0)]);
+    }
+
+    #[test]
+    fn provider_agent_picks_role_zero_on_consumer_first_registration() {
+        let oneplus = hex_to_vec(
+            "0008020380edf0a90001636f6d2e6f6e65706c75732e6f73686172653b44354632443731343730303238413237463034303233344442453742363242303b00024ea56170703a6f73686172652e77696e2e6167656e743b010005000aa0b06170703a6f73686172652e77696e2e6167656e743b010004000a",
+        );
+        assert_eq!(
+            provider_agent_for_profile(&oneplus, "app:oshare.win.agent"),
+            Some(0xa0b0)
+        );
+    }
+
+    #[test]
+    fn oshare_request_auth_ack_and_win_frame_match_wire_layout() {
+        let req = create_service_request_channels(
+            0xa0b0,
+            LOCAL_OSHARE_AGENT,
+            "app:oshare.win.agent",
+            &[600, 601],
+            &[104, 110],
+            &[(5, 1), (4, 1)],
+        );
+        let parsed = parse_service_connection_request(&req).expect("multi-channel request parses");
+        assert_eq!(parsed.acceptor_id, 0xa0b0);
+        assert_eq!(parsed.initiator_id, LOCAL_OSHARE_AGENT);
+        assert_eq!(parsed.profile, "app:oshare.win.agent");
+        assert_eq!(parsed.infos, vec![(600, 104, 5, 1, 0), (601, 110, 4, 1, 0)]);
+
+        let challenge = create_service_bind(LOCAL_OSHARE_AGENT, 0xa0b0, "app:oshare.win.agent");
+        let auth = create_agent_auth_trusted(&challenge).expect("auth reply builds");
+        assert_eq!(&auth[..7], &[0x00, 0x04, 0x06, 0xa0, 0xb0, 0x1e, 0x98]);
+        assert!(auth.ends_with(&[0x01, 0x01, 0x00, 0x00]));
+
+        let ack = build_tl_block_ack(452, 1);
+        assert_eq!(ack, vec![0x17, 0x10, 0x01, 0x00, 0x01]);
+
+        let ksc = [0x11u8; 16];
+        let c_rc2 = [1u8; 8];
+        let s_rc2 = [2u8; 8];
+        let frame = build_oshare_win_frame(600, 1, 1, &ksc, &c_rc2, &s_rc2, br#"{"api":"ok"}"#)
+            .expect("encrypts oshare frame");
+        assert_eq!(
+            decode_transport_header([frame[0], frame[1]]),
+            Some((600, 0))
+        );
+        assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 1);
+        assert_eq!(frame[4], 0x04);
+        let (key, iv, aad) = business_key(Some(&ksc), &c_rc2, &s_rc2, &frame[5..13]).unwrap();
+        let plain = Aes128Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                &Nonce::from(iv),
+                aes_gcm::aead::Payload {
+                    msg: &frame[13..],
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            decode_oshare_win_payload(&plain).unwrap(),
+            r#"{"api":"ok"}"#
+        );
+
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(br#"{"api":"init.connected"}"#).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(
+            decode_oshare_win_payload(&gz).unwrap(),
+            r#"{"api":"init.connected"}"#
+        );
+
+        let mut window = OshareReplayWindow::default();
+        assert!(!window.check_and_record(0));
+        assert!(window.check_and_record(1));
+        assert!(!window.check_and_record(1));
+        assert!(window.check_and_record(3));
+        assert!(window.check_and_record(2));
+        assert!(!window.check_and_record(2));
     }
 }

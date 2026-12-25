@@ -2,6 +2,7 @@ pub mod cast_window;
 pub mod clipboard_view;
 pub mod confirm_modal;
 pub mod device_detail_view;
+pub mod file_transfer_view;
 pub mod notification_view;
 pub mod settings_view;
 pub mod window_frame;
@@ -88,6 +89,9 @@ impl MainContainer {
             NavTab::DeviceDetail => {
                 device_detail_view::DeviceDetailView::render(state, kms, expand_cast, window, cx)
                     .into_any_element()
+            }
+            NavTab::FileTransfer => {
+                file_transfer_view::FileTransferView::render(state, window, cx).into_any_element()
             }
             NavTab::Settings => settings_view::SettingsView::render(
                 state,

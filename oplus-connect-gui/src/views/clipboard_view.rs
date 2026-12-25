@@ -6,6 +6,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub struct ClipboardView;
@@ -23,6 +24,7 @@ impl ClipboardView {
             .clipboard_history
             .iter()
             .any(|record| !record.is_favorite);
+        let has_connected_device = state.known_devices.iter().any(|d| d.is_connected);
 
         div()
             .flex_1()
@@ -56,22 +58,51 @@ impl ClipboardView {
                             ))),
                     )
                     .child(
-                        Button::new("btn-clear-clipboards")
-                            .ghost()
-                            .compact()
-                            .size(px(28.0))
-                            .p(px(0.0))
-                            .tooltip(locale.text("clipboard.clear_history"))
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(has_connected_device, |el| {
+                                el.child(
+                                    Button::new("btn-clipboard-send-image")
+                                        .secondary()
+                                        .compact()
+                                        .tooltip(
+                                            locale.text("file_share.send_clipboard_image_tooltip"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(Icon::new(IconName::Image).size(px(14.0)))
+                                                .child(
+                                                    locale.text("file_share.send_clipboard_image"),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_clipboard_image(None, cx);
+                                        })),
+                                )
+                            })
                             .child(
-                                Icon::new(IconName::Trash)
-                                    .size(px(16.0))
-                                    .text_color(Theme::text_secondary()),
-                            )
-                            .accessibility_label(locale.text("clipboard.clear_history"))
-                            .disabled(!has_clearable_records)
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                Self::confirm_clear(window, cx);
-                            })),
+                                Button::new("btn-clear-clipboards")
+                                    .ghost()
+                                    .compact()
+                                    .size(px(28.0))
+                                    .p(px(0.0))
+                                    .tooltip(locale.text("clipboard.clear_history"))
+                                    .child(
+                                        Icon::new(IconName::Trash)
+                                            .size(px(16.0))
+                                            .text_color(Theme::text_secondary()),
+                                    )
+                                    .accessibility_label(locale.text("clipboard.clear_history"))
+                                    .disabled(!has_clearable_records)
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        Self::confirm_clear(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(

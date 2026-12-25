@@ -174,3 +174,49 @@ session:
     extend_unsupported:
       en: "Extended virtual display is not yet supported on this platform."
       zh-CN: "当前平台暂不支持虚拟扩展屏。"
+file_share:
+  connect_first:
+    en: "Connect a device before sending files"
+    zh-CN: "请先连接设备后再发送文件"
+  connect_first_image:
+    en: "Connect a device before sending a clipboard image"
+    zh-CN: "请先连接设备后再发送剪贴板图片"
+  sending_one:
+    en: "Sending 1 item — confirm on your device"
+    zh-CN: "正在发送 1 个项目，请在设备上确认"
+  sending_many:
+    en: "Sending %{count} items — confirm on your device"
+    zh-CN: "正在发送 %{count} 个项目，请在设备上确认"
+  send_failed:
+    en: "Unable to send files: %{detail}"
+    zh-CN: "发送文件失败：%{detail}"
+  picker_failed:
+    en: "Could not open file picker: %{detail}"
+    zh-CN: "无法打开文件选择器：%{detail}"
+  no_clipboard_image:
+    en: "No image found in clipboard. Copy an image or take a screenshot first."
+    zh-CN: "剪贴板中未找到图片，请先截图或复制图片"
+  prepare_image_failed:
+    en: "Failed to prepare clipboard image: %{detail}"
+    zh-CN: "准备剪贴板图片失败：%{detail}"
+  cancel_failed:
+    en: "Failed to cancel transfer: %{detail}"
+    zh-CN: "取消传输失败：%{detail}"
+  sent_done:
+    en: "Sent %{files} to device"
+    zh-CN: "已向设备发送 %{files}"
+  saved_done:
+    en: "Saved %{files} to %{dest}"
+    zh-CN: "已保存 %{files} 至 %{dest}"
+  transfer_failed:
+    en: "File transfer failed: %{detail}"
+    zh-CN: "文件传输失败：%{detail}"
+  transfer_cancelled:
+    en: "File transfer cancelled"
+    zh-CN: "文件传输已取消"
+  files_fallback:
+    en: "files"
+    zh-CN: "文件"
+  files_and_more:
+    en: "%{first} and %{rest} more"
+    zh-CN: "%{first} 等 %{count} 项"

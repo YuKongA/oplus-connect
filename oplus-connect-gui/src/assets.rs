@@ -9,7 +9,23 @@ use gpui_kit::{AssetSource, SharedString};
 icon_assets!(
     AppIcons,
     [
-        Clipboard, Download, Monitor, QrCode, Smartphone, Tablet, Trash, X
+        ArrowLeftRight,
+        Clipboard,
+        Download,
+        File,
+        FileUp,
+        Folder,
+        FolderOpen,
+        FolderUp,
+        Image,
+        ImageUp,
+        Monitor,
+        QrCode,
+        Smartphone,
+        Tablet,
+        Trash,
+        Upload,
+        X
     ]
 );
 
@@ -201,7 +217,16 @@ mod tests {
             "icons/smartphone.svg",
             "icons/tablet.svg",
             "icons/monitor.svg",
+            "icons/arrow-left-right.svg",
             "icons/download.svg",
+            "icons/upload.svg",
+            "icons/file.svg",
+            "icons/file-up.svg",
+            "icons/folder.svg",
+            "icons/folder-open.svg",
+            "icons/folder-up.svg",
+            "icons/image.svg",
+            "icons/image-up.svg",
         ] {
             let loaded = assets.load(path).expect("asset load");
             assert!(loaded.is_some(), "missing kit icon {path}");

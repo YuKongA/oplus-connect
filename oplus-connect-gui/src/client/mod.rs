@@ -1,7 +1,8 @@
 use crate::diagnostic::{self, LocalizedContext};
 use crate::i18n::Locale;
 use crate::state::{
-    CastIncoming, CastStatus, DaemonStatus, DeviceInfo, ExpandCastStatus, RemoteDevicePayload,
+    CastIncoming, CastStatus, DaemonStatus, DeviceInfo, ExpandCastStatus, FileTransfersSnapshot,
+    RemoteDevicePayload,
 };
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
@@ -44,7 +45,7 @@ impl DaemonClient {
     }
 
     /// The daemon's IPC directory, or `None` when it is absent or not owner-only.
-    fn runtime_dir() -> Option<PathBuf> {
+    pub(crate) fn runtime_dir() -> Option<PathBuf> {
         let dir = oplus_connect_daemon::ipc::runtime::default_runtime_dir()?;
         validate_runtime_dir(&dir).then_some(dir)
     }
@@ -567,6 +568,101 @@ impl DaemonClient {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn send_files(
+        &self,
+        device_id: Option<&str>,
+        paths: &[PathBuf],
+        cleanup_after_send: bool,
+    ) -> Result<String> {
+        let path_strings: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let req = serde_json::json!({
+            "device_id": device_id,
+            "paths": path_strings,
+            "cleanup_after_send": cleanup_after_send,
+        });
+        let value = self
+            .file_request("POST", "/file/send", Some(req.to_string()))
+            .await?;
+        value
+            .get("data")
+            .and_then(|d| d.get("task_id"))
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("Missing task_id in /file/send response"))
+    }
+
+    pub async fn cancel_file_transfer(&self, task_id: &str) -> Result<()> {
+        let req = serde_json::json!({ "task_id": task_id });
+        self.file_request("POST", "/file/cancel", Some(req.to_string()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_file_transfers(&self) -> Result<FileTransfersSnapshot> {
+        let value = self.file_request("GET", "/file/transfers", None).await?;
+        let data = value
+            .get("data")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Missing data in /file/transfers response"))?;
+        serde_json::from_value(data).context("Malformed /file/transfers response")
+    }
+
+    async fn file_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let socket_path = self.socket()?;
+        let method = method.to_string();
+        let path = path.to_string();
+        let body = body.unwrap_or_default();
+        crate::TOKIO_RT
+            .spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut stream = tokio::net::UnixStream::connect(&socket_path)
+                        .await
+                        .with_context(|| format!("{socket_path:?}"))
+                        .localized("diagnostics.client.socket_connect_failed")?;
+                    let req = format!(
+                        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(req.as_bytes()).await?;
+                    let mut response = Vec::new();
+                    stream
+                        .take(4 * 1024 * 1024 + 1)
+                        .read_to_end(&mut response)
+                        .await?;
+                    if response.len() > 4 * 1024 * 1024 {
+                        return Err(anyhow::anyhow!("File transfer IPC response is too large"));
+                    }
+                    let response = String::from_utf8(response)?;
+                    let body = response
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b)
+                        .unwrap_or(&response);
+                    let value: serde_json::Value = serde_json::from_str(body)
+                        .context("Daemon returned an invalid response")?;
+                    if value.get("code").and_then(|v| v.as_i64()) != Some(0) {
+                        let msg = value
+                            .get("msg")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("File transfer request rejected");
+                        return Err(anyhow::anyhow!("{msg}"));
+                    }
+                    Ok(value)
+                })
+                .await
+                .context("File transfer IPC request timed out")?
+            })
+            .await?
     }
 
     // Cast and KMS workers run on TOKIO_RT. Unlike the legacy UI RPC adapter this

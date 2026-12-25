@@ -67,6 +67,14 @@ impl WindowFrame {
                             cx,
                         ))
                         .child(Self::nav_item(
+                            NavTab::FileTransfer,
+                            IconName::ArrowLeftRight,
+                            locale.text("file_share.section_title"),
+                            Some(state.file_transfers.len()),
+                            state.active_tab == NavTab::FileTransfer,
+                            cx,
+                        ))
+                        .child(Self::nav_item(
                             NavTab::Clipboard,
                             IconName::Clipboard,
                             locale.text("clipboard.title"),

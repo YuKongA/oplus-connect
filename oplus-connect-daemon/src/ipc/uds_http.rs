@@ -15,6 +15,22 @@ struct FileSendReq {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePathsSendReq {
+    #[serde(default)]
+    device_id: Option<String>,
+    paths: Vec<String>,
+    #[serde(default)]
+    cleanup_after_send: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCancelReq {
+    task_id: String,
+}
+
+#[derive(serde::Deserialize)]
 struct KmsStartReq {
     device_id: String,
     width: u32,
@@ -548,8 +564,8 @@ async fn handle_client(
                             }));
                             (200, serde_json::to_string(&response).unwrap())
                         }
-                        Err(_) => {
-                            let response = ApiResponse::error(500, "File transfer failed");
+                        Err(error) => {
+                            let response = ApiResponse::error(500, error.to_string());
                             (500, serde_json::to_string(&response).unwrap())
                         }
                     }
@@ -560,6 +576,71 @@ async fn handle_client(
                 (400, serde_json::to_string(&response).unwrap())
             }
         },
+        ("POST", "/file/send") => {
+            let request = match serde_json::from_str::<FilePathsSendReq>(body) {
+                Ok(req) if !req.paths.is_empty() && req.paths.len() <= 512 => req,
+                _ => {
+                    let response = ApiResponse::error(400, "Malformed file send request");
+                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
+                        .await;
+                }
+            };
+            let paths: Vec<std::path::PathBuf> = request
+                .paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            match state
+                .file_share
+                .send_paths(
+                    request.device_id.as_deref(),
+                    &paths,
+                    request.cleanup_after_send,
+                )
+                .await
+            {
+                Ok(task_id) => (
+                    200,
+                    serde_json::to_string(&ApiResponse::success(serde_json::json!({
+                        "task_id": task_id,
+                    })))
+                    .unwrap(),
+                ),
+                Err(message) => (
+                    409,
+                    serde_json::to_string(&ApiResponse::error(409, message)).unwrap(),
+                ),
+            }
+        }
+        ("POST", "/file/cancel") => {
+            let request = match serde_json::from_str::<FileCancelReq>(body) {
+                Ok(req) if !req.task_id.trim().is_empty() => req,
+                _ => {
+                    let response = ApiResponse::error(400, "Malformed file cancel request");
+                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
+                        .await;
+                }
+            };
+            match state.file_share.cancel_transfer(request.task_id.trim()) {
+                Ok(()) => (200, serde_json::to_string(&ApiResponse::ok()).unwrap()),
+                Err(message) => (
+                    409,
+                    serde_json::to_string(&ApiResponse::error(409, message)).unwrap(),
+                ),
+            }
+        }
+        ("GET", "/file/transfers") => {
+            let payload = serde_json::json!({
+                "ready": state.file_share.is_ready(None),
+                "ready_device_ids": state.file_share.ready_device_ids(),
+                "download_dir": crate::file_share::receive::download_dir().display().to_string(),
+                "transfers": state.file_share.list_transfers(),
+            });
+            (
+                200,
+                serde_json::to_string(&ApiResponse::success(payload)).unwrap(),
+            )
+        }
         ("POST", "/cast/start") => {
             let request = match serde_json::from_str::<CastStartReq>(body) {
                 Ok(request) if !request.device_id.trim().is_empty() => request,
@@ -1885,5 +1966,42 @@ mod tests {
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
         assert_eq!(api.data.unwrap()["history"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn file_transfer_ipc_routes_validate_and_report_state() {
+        let rpc = RpcServer::start();
+
+        let response = rpc.request(b"GET /file/transfers HTTP/1.1\r\n\r\n").await;
+        assert_status(&response, 200);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        let data = api.data.unwrap();
+        assert!(data["download_dir"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(data["transfers"].as_array().is_some());
+
+        let empty = r#"{"paths":[]}"#;
+        let req = format!(
+            "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            empty.len(),
+            empty
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 400);
+
+        let missing_link = r#"{"device_id":"NO-SUCH-DEVICE","paths":["/etc/hosts"]}"#;
+        let req = format!(
+            "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            missing_link.len(),
+            missing_link
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 409);
+
+        let cancel = r#"{"task_id":"does-not-exist"}"#;
+        let req = format!(
+            "POST /file/cancel HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            cancel.len(),
+            cancel
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 409);
     }
 }

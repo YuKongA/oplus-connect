@@ -14,10 +14,18 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
+    DeviceDetail,
+    FileTransfer,
     Clipboard,
     Notifications,
-    DeviceDetail,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransferFilter {
+    All,
+    Outgoing,
+    Incoming,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,30 +254,64 @@ pub enum CastEvent {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferItem {
+    pub id: String,
+    pub device_id: String,
+    /// `"outgoing"` (PC → phone) or `"incoming"` (phone → PC).
+    pub direction: String,
+    /// `"waiting"`, `"sending"`, `"receiving"`, `"done"`, `"failed"`, or `"cancelled"`.
+    pub state: String,
+    pub files: Vec<String>,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    #[serde(default)]
+    pub destination_dir: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub timestamp: u64,
+}
+
+impl FileTransferItem {
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "waiting" | "sending" | "receiving")
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.direction == "outgoing" && matches!(self.state.as_str(), "waiting" | "sending")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransfersSnapshot {
+    pub ready: bool,
+    #[serde(default)]
+    pub ready_device_ids: Vec<String>,
+    pub download_dir: String,
+    #[serde(default)]
+    pub transfers: Vec<FileTransferItem>,
+}
+
+#[derive(Debug)]
+pub struct DaemonPollSnapshot {
+    pub status: Result<DaemonStatus, String>,
+    pub devices: Result<Vec<DeviceInfo>, String>,
+    pub devices_requested_at: std::time::Instant,
+    pub remote: Result<Option<RemoteDevicePayload>, String>,
+    pub file_transfers: Result<FileTransfersSnapshot, String>,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
-    DaemonPolled {
-        status: Result<DaemonStatus, String>,
-        devices: Result<Vec<DeviceInfo>, String>,
-        devices_requested_at: std::time::Instant,
-        remote: Result<Option<RemoteDevicePayload>, String>,
-    },
+    DaemonPolled(Box<DaemonPollSnapshot>),
     IpcMessage(serde_json::Value),
     Notification(NotificationRecord),
-    TabletShareRequest {
-        device: DeviceInfo,
-        mode: u8,
-    },
-    PhoneCastRequest {
-        device: DeviceInfo,
-    },
+    TabletShareRequest { device: DeviceInfo, mode: u8 },
+    PhoneCastRequest { device: DeviceInfo },
     Toast(String),
     DaemonStartup(Result<(), String>),
     EventStreamDisconnected,
-    CastChanged {
-        generation: u64,
-        event: CastEvent,
-    },
+    CastChanged { generation: u64, event: CastEvent },
 }
 
 pub struct AppState {
@@ -279,6 +321,12 @@ pub struct AppState {
     pub known_devices_dirty: bool,
     pub clipboard_history: Vec<ClipboardRecord>,
     pub notification_history: Vec<NotificationRecord>,
+    pub file_transfers: Vec<FileTransferItem>,
+    pub file_share_ready: bool,
+    pub file_share_ready_devices: Vec<String>,
+    pub file_transfer_filter: FileTransferFilter,
+    pub file_transfer_target: Option<String>,
+    pub download_dir: Option<String>,
     clipboard_list: HistoryList,
     notification_list: HistoryList,
     pub connection_request: Option<PendingApproval>,
@@ -319,6 +367,12 @@ impl AppState {
             known_devices_dirty: false,
             clipboard_history: Vec::new(),
             notification_history: Vec::new(),
+            file_transfers: Vec::new(),
+            file_share_ready: false,
+            file_share_ready_devices: Vec::new(),
+            file_transfer_filter: FileTransferFilter::All,
+            file_transfer_target: None,
+            download_dir: None,
             clipboard_list: HistoryList::default(),
             notification_list: HistoryList::default(),
             connection_request: None,
@@ -471,6 +525,78 @@ impl AppState {
         self.notification_list.invalidate();
         self.set_toast("history.notifications_cleared");
     }
+
+    pub fn upsert_file_transfer(&mut self, item: FileTransferItem) -> bool {
+        if let Some(existing) = self.file_transfers.iter_mut().find(|t| t.id == item.id) {
+            if *existing == item {
+                return false;
+            }
+            *existing = item;
+            return true;
+        }
+        self.file_transfers.insert(0, item);
+        self.file_transfers.truncate(50);
+        true
+    }
+
+    pub fn is_file_share_ready(&self, device_id: &str) -> bool {
+        self.file_share_ready_devices
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(device_id))
+    }
+
+    pub fn resolved_file_transfer_target(&self) -> Option<&DeviceInfo> {
+        if let Some(target_id) = self.file_transfer_target.as_deref()
+            && let Some(device) = self
+                .known_devices
+                .iter()
+                .find(|d| d.is_connected && d.device_id.eq_ignore_ascii_case(target_id))
+        {
+            return Some(device);
+        }
+        self.known_devices
+            .iter()
+            .find(|d| d.is_connected && self.is_file_share_ready(&d.device_id))
+            .or_else(|| self.known_devices.iter().find(|d| d.is_connected))
+    }
+
+    pub fn reconcile_file_transfers(
+        &mut self,
+        snapshot: Result<FileTransfersSnapshot, String>,
+    ) -> bool {
+        let Ok(snapshot) = snapshot else {
+            let mut changed = false;
+            if self.file_share_ready {
+                self.file_share_ready = false;
+                changed = true;
+            }
+            if !self.file_share_ready_devices.is_empty() {
+                self.file_share_ready_devices.clear();
+                changed = true;
+            }
+            return changed;
+        };
+        let mut changed = false;
+        if self.file_share_ready != snapshot.ready {
+            self.file_share_ready = snapshot.ready;
+            changed = true;
+        }
+        if self.file_share_ready_devices != snapshot.ready_device_ids {
+            self.file_share_ready_devices = snapshot.ready_device_ids;
+            changed = true;
+        }
+        let next_dir = (!snapshot.download_dir.is_empty()).then_some(snapshot.download_dir);
+        if self.download_dir != next_dir {
+            self.download_dir = next_dir;
+            changed = true;
+        }
+        if self.file_transfers != snapshot.transfers {
+            self.file_transfers = snapshot.transfers;
+            self.file_transfers.truncate(50);
+            changed = true;
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -573,5 +699,106 @@ mod notification_icon_tests {
         let mut state = AppState::new();
         state.add_notification_record(record("first", None));
         assert!(state.notification_history[0].icon.is_none());
+    }
+}
+
+#[cfg(test)]
+mod file_transfer_state_tests {
+    use super::*;
+
+    fn transfer(id: &str, state: &str, transferred: u64) -> FileTransferItem {
+        FileTransferItem {
+            id: id.into(),
+            device_id: "dev-1".into(),
+            direction: "outgoing".into(),
+            state: state.into(),
+            files: vec!["photo.png".into()],
+            total_bytes: 1000,
+            transferred_bytes: transferred,
+            destination_dir: None,
+            error: None,
+            timestamp: 1,
+        }
+    }
+
+    #[test]
+    fn upsert_orders_newest_first_updates_in_place_and_caps_at_50() {
+        let mut state = AppState::new();
+        assert!(state.upsert_file_transfer(transfer("t1", "waiting", 0)));
+        assert!(state.upsert_file_transfer(transfer("t2", "waiting", 0)));
+        assert_eq!(state.file_transfers[0].id, "t2");
+        assert_eq!(state.file_transfers[1].id, "t1");
+
+        assert!(!state.upsert_file_transfer(transfer("t1", "waiting", 0)));
+        assert!(state.upsert_file_transfer(transfer("t1", "sending", 500)));
+        assert_eq!(state.file_transfers[1].state, "sending");
+        assert_eq!(state.file_transfers[1].transferred_bytes, 500);
+
+        for i in 0..60 {
+            state.upsert_file_transfer(transfer(&format!("bulk-{i}"), "done", 1000));
+        }
+        assert_eq!(state.file_transfers.len(), 50);
+    }
+
+    #[test]
+    fn reconcile_updates_readiness_download_dir_and_list() {
+        let mut state = AppState::new();
+        let snap = FileTransfersSnapshot {
+            ready: true,
+            ready_device_ids: vec!["dev-1".into()],
+            download_dir: "/home/user/Downloads/OPlusConnect".into(),
+            transfers: vec![transfer("t1", "done", 1000)],
+        };
+        assert!(state.reconcile_file_transfers(Ok(snap.clone())));
+        assert!(state.file_share_ready);
+        assert!(state.is_file_share_ready("DEV-1"));
+        assert!(!state.is_file_share_ready("dev-2"));
+        assert_eq!(
+            state.download_dir.as_deref(),
+            Some("/home/user/Downloads/OPlusConnect")
+        );
+        assert_eq!(state.file_transfers.len(), 1);
+        assert!(!state.reconcile_file_transfers(Ok(snap)));
+        assert!(state.reconcile_file_transfers(Err("daemon unavailable".into())));
+        assert!(!state.file_share_ready);
+        assert!(!state.is_file_share_ready("dev-1"));
+        assert!(!state.reconcile_file_transfers(Err("daemon unavailable".into())));
+    }
+
+    #[test]
+    fn resolved_target_prefers_explicit_then_ready_then_connected() {
+        let mut state = AppState::new();
+        let make_dev = |id: &str, connected: bool| DeviceInfo {
+            device_id: id.into(),
+            device_name: id.into(),
+            device_type: "phone".into(),
+            is_connected: connected,
+            ..DeviceInfo::default()
+        };
+        state.known_devices = vec![make_dev("dev-1", true), make_dev("dev-2", true)];
+        state.file_share_ready_devices = vec!["dev-2".into()];
+
+        assert_eq!(
+            state
+                .resolved_file_transfer_target()
+                .map(|d| d.device_id.as_str()),
+            Some("dev-2")
+        );
+
+        state.file_transfer_target = Some("DEV-1".into());
+        assert_eq!(
+            state
+                .resolved_file_transfer_target()
+                .map(|d| d.device_id.as_str()),
+            Some("dev-1")
+        );
+
+        state.known_devices[0].is_connected = false;
+        assert_eq!(
+            state
+                .resolved_file_transfer_target()
+                .map(|d| d.device_id.as_str()),
+            Some("dev-2")
+        );
     }
 }

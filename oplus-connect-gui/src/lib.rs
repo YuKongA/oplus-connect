@@ -7,6 +7,7 @@ pub mod client;
 mod diagnostic;
 pub mod expand_cast_media;
 pub mod expand_cast_session;
+pub mod file_clipboard;
 pub mod i18n;
 pub mod icons;
 pub mod kms_capture;
@@ -31,7 +32,7 @@ pub const APP_VERSION: &str = "v1.0.0";
 use client::DaemonClient;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
-use i18n::{Locale, Message};
+use i18n::{Locale, Message, tr};
 use state::*;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -696,6 +697,11 @@ impl RootView {
                 let reachable = status.is_ok();
                 let mut devices = client.get_devices().await.map_err(|e| e.to_string());
                 let mut remote = client.get_remote_device().await.map_err(|e| e.to_string());
+                let file_transfers = if reachable {
+                    client.get_file_transfers().await.map_err(|e| e.to_string())
+                } else {
+                    Err("daemon unavailable".to_string())
+                };
                 if devices.as_ref().is_ok_and(|list| !list.is_empty())
                     || matches!(remote, Ok(Some(_)))
                 {
@@ -714,12 +720,13 @@ impl RootView {
                 }
 
                 if tx
-                    .send(AppEvent::DaemonPolled {
+                    .send(AppEvent::DaemonPolled(Box::new(DaemonPollSnapshot {
                         status,
                         devices,
                         devices_requested_at,
                         remote,
-                    })
+                        file_transfers,
+                    })))
                     .await
                     .is_err()
                 {
@@ -897,14 +904,206 @@ impl RootView {
         cx.notify();
     }
 
+    fn preferred_connected_device_id(&self) -> Option<String> {
+        self.state
+            .resolved_file_transfer_target()
+            .map(|d| d.device_id.clone())
+    }
+
+    pub fn send_paths_to_device(
+        &mut self,
+        device_id: Option<String>,
+        paths: Vec<std::path::PathBuf>,
+        cleanup_after_send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let target_device = device_id.or_else(|| self.preferred_connected_device_id());
+        if target_device.is_none() {
+            if cleanup_after_send {
+                for path in &paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            self.state.set_toast("file_share.connect_first");
+            cx.notify();
+            return;
+        }
+
+        let count = paths.len();
+        let cleanup_paths = if cleanup_after_send {
+            paths.clone()
+        } else {
+            Vec::new()
+        };
+        cx.spawn(async move |this, app| {
+            let client = DaemonClient::new();
+            let result = client
+                .send_files(target_device.as_deref(), &paths, cleanup_after_send)
+                .await;
+            if result.is_err() && !cleanup_paths.is_empty() {
+                for path in cleanup_paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            let _ = this.update(app, |view, cx| {
+                let locale = Locale::current(cx);
+                match result {
+                    Ok(_) => {
+                        if count == 1 {
+                            view.state.set_toast("file_share.sending_one");
+                        } else {
+                            view.state.set_toast(tr!(
+                                locale,
+                                "file_share.sending_many",
+                                count = count
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        view.state.set_toast(Message::with_detail(
+                            "file_share.send_failed",
+                            error.to_string(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_and_send_files(
+        &mut self,
+        device_id: String,
+        directories: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Locale::current(cx);
+        let prompt = locale.text(if directories {
+            "file_share.pick_folder_prompt"
+        } else {
+            "file_share.pick_files_prompt"
+        });
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, app| {
+            let picked = receiver.await;
+            let _ = this.update(app, |view, cx| match picked {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    view.send_paths_to_device(Some(device_id), paths, false, cx);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    view.state.set_toast(Message::with_detail(
+                        "file_share.picker_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub fn send_clipboard_image(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
+        let target_device = device_id.or_else(|| self.preferred_connected_device_id());
+        if target_device.is_none() {
+            self.state.set_toast("file_share.connect_first_image");
+            cx.notify();
+            return;
+        }
+        let native = file_clipboard::extract_from_gpui(cx.read_from_clipboard());
+        cx.spawn(async move |this, app| {
+            let staged: anyhow::Result<Option<(Vec<std::path::PathBuf>, bool)>> = app
+                .background_executor()
+                .spawn(async move {
+                    let payload = native.or_else(file_clipboard::read_fallback_from_system);
+                    match payload {
+                        Some(file_clipboard::ClipboardPayload::Image { bytes, extension }) => {
+                            let path = file_clipboard::write_temp_image(&bytes, extension)?;
+                            Ok(Some((vec![path], true)))
+                        }
+                        Some(file_clipboard::ClipboardPayload::Paths(paths)) => {
+                            Ok(Some((paths, false)))
+                        }
+                        None => Ok(None),
+                    }
+                })
+                .await;
+
+            let _ = this.update(app, |view, cx| match staged {
+                Ok(Some((paths, cleanup))) => {
+                    view.send_paths_to_device(target_device, paths, cleanup, cx);
+                }
+                Ok(None) => {
+                    view.state.set_toast("file_share.no_clipboard_image");
+                    cx.notify();
+                }
+                Err(error) => {
+                    view.state.set_toast(Message::with_detail(
+                        "file_share.prepare_image_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let existing: Vec<std::path::PathBuf> =
+            paths.into_iter().filter(|path| path.exists()).collect();
+        if existing.is_empty() {
+            return;
+        }
+        self.send_paths_to_device(None, existing, false, cx);
+    }
+
+    pub fn cancel_file_transfer(&mut self, task_id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, app| {
+            let client = DaemonClient::new();
+            let result = client.cancel_file_transfer(&task_id).await;
+            let _ = this.update(app, |view, cx| {
+                if let Err(error) = result {
+                    view.state.set_toast(Message::with_detail(
+                        "file_share.cancel_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_download_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.state.download_dir.as_deref() else {
+            return;
+        };
+        let path = std::path::Path::new(dir);
+        let _ = std::fs::create_dir_all(path);
+        cx.open_with_system(path);
+    }
+
     pub fn handle_app_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
         match event {
-            AppEvent::DaemonPolled {
-                status,
-                devices,
-                devices_requested_at,
-                remote,
-            } => {
+            AppEvent::DaemonPolled(poll) => {
+                let DaemonPollSnapshot {
+                    status,
+                    devices,
+                    devices_requested_at,
+                    remote,
+                    file_transfers,
+                } = *poll;
                 let mut changed = false;
                 let share_started_at = if self.kms.active() || self.expand_cast.active() {
                     self.share_started_at
@@ -961,6 +1160,7 @@ impl RootView {
                 if current_poll {
                     changed |= self.state.reconcile_devices(snapshot, remote);
                 }
+                changed |= self.state.reconcile_file_transfers(file_transfers);
                 // Only a complete list proves absence. The newer remote response
                 // may already have reconnected a peer that was missing from it.
                 if complete {
@@ -1103,6 +1303,61 @@ impl RootView {
                                 val["device_id"].as_str(),
                                 val["device_name"].as_str(),
                             );
+                        }
+                    }
+                    "file_transfer_update" => {
+                        if let Some(data) = val.get("data").cloned()
+                            && let Ok(item) = serde_json::from_value::<FileTransferItem>(data)
+                        {
+                            let previous_state = self
+                                .state
+                                .file_transfers
+                                .iter()
+                                .find(|existing| existing.id == item.id)
+                                .map(|existing| existing.state.clone());
+                            let state_changed =
+                                previous_state.as_deref() != Some(item.state.as_str());
+                            let updated = self.state.upsert_file_transfer(item.clone());
+                            if state_changed {
+                                let locale = Locale::current(cx);
+                                let label = summarize_transfer_files(&item.files, locale);
+                                match item.state.as_str() {
+                                    "done" if item.direction == "outgoing" => {
+                                        self.state.set_toast(tr!(
+                                            locale,
+                                            "file_share.sent_done",
+                                            files = label
+                                        ));
+                                    }
+                                    "done" => {
+                                        let dest = item
+                                            .destination_dir
+                                            .as_deref()
+                                            .unwrap_or("Downloads/OPlusConnect");
+                                        self.state.set_toast(tr!(
+                                            locale,
+                                            "file_share.saved_done",
+                                            files = label,
+                                            dest = dest
+                                        ));
+                                    }
+                                    "failed" => {
+                                        let reason = item
+                                            .error
+                                            .as_deref()
+                                            .unwrap_or(locale.text("file_share.status_failed"));
+                                        self.state.set_toast(Message::with_detail(
+                                            "file_share.transfer_failed",
+                                            reason,
+                                        ));
+                                    }
+                                    "cancelled" => {
+                                        self.state.set_toast("file_share.transfer_cancelled");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return updated || state_changed;
                         }
                     }
                     "notification_deleted" => {
@@ -1269,7 +1524,16 @@ impl Render for RootView {
             )
         });
         div()
+            .id("root-drop-zone")
             .size_full()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .border_2()
+                    .border_color(crate::theme::Theme::brand_blue())
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_dropped_paths(paths.paths().to_vec(), cx);
+            }))
             .child(views::MainContainer::render(
                 &self.state,
                 &self.kms,
@@ -1305,6 +1569,20 @@ fn cast_window_size(width: u32, height: u32, visible: Option<Size<Pixels>>) -> S
     let video_w = (w * scale).round().max(1.0);
     let video_h = (h * scale).round().max(1.0);
     size(px(video_w), px(video_h + chrome_height))
+}
+
+pub(crate) fn summarize_transfer_files(files: &[String], locale: Locale) -> String {
+    match files.len() {
+        0 => locale.text("file_share.files_fallback").to_string(),
+        1 => files[0].clone(),
+        n => tr!(
+            locale,
+            "file_share.files_and_more",
+            first = files[0],
+            rest = n - 1,
+            count = n
+        ),
+    }
 }
 
 #[cfg(test)]

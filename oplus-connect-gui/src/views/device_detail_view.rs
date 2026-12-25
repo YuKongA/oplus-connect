@@ -182,13 +182,8 @@ impl DeviceDetailView {
             Theme::bg_header()
         };
 
-        let mut card = div()
-            .id(SharedString::from(device.device_id.clone()))
-            .p(px(16.0))
-            .rounded_xl()
-            .bg(Theme::bg_card())
-            .border_1()
-            .border_color(Theme::border_card())
+        let mut header_row = div()
+            .w_full()
             .flex()
             .flex_wrap()
             .gap(px(12.0))
@@ -342,21 +337,22 @@ impl DeviceDetailView {
                     );
                 }
             }
+            let disconnect_id = device_id.clone();
             actions = actions.child(
                 Button::new("btn-disconnect")
                     .secondary()
                     .label(locale.text("devices.disconnect"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.state.cast.device_id == device_id {
+                        if this.state.cast.device_id == disconnect_id {
                             this.stop_cast(cx);
                         }
-                        if this.kms.device_id == device_id {
+                        if this.kms.device_id == disconnect_id {
                             this.stop_kms(cx);
                         }
-                        if this.expand_cast.device_id == device_id {
+                        if this.expand_cast.device_id == disconnect_id {
                             this.stop_expand_cast(cx);
                         }
-                        let device_id = device_id.clone();
+                        let device_id = disconnect_id.clone();
                         cx.spawn(async move |this, app| {
                             let client = DaemonClient::new();
                             let result = app
@@ -375,13 +371,24 @@ impl DeviceDetailView {
                         .detach();
                     })),
             );
-            card = card.child(actions);
+            header_row = header_row.child(actions);
         } else {
-            card = card.child(Self::render_disconnected_actions(
+            header_row = header_row.child(Self::render_disconnected_actions(
                 device, state, address, waiting, cx,
             ));
         }
 
+        let card = div()
+            .id(SharedString::from(device.device_id.clone()))
+            .p(px(16.0))
+            .rounded_xl()
+            .bg(Theme::bg_card())
+            .border_1()
+            .border_color(Theme::border_card())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header_row);
         div().flex().flex_col().gap(px(8.0)).child(card)
     }
 

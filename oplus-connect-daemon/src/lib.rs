@@ -2,6 +2,7 @@ pub mod cast;
 pub mod clipboard;
 pub mod discovery;
 pub mod expand_cast;
+pub mod file_share;
 pub mod kms;
 pub mod net_utils;
 pub mod panta;
@@ -11,8 +12,6 @@ pub mod reverse;
 pub mod scp;
 pub mod state;
 
-#[cfg(unix)]
-pub mod file_share;
 #[cfg(unix)]
 pub mod ipc;
 

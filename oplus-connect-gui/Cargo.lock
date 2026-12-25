@@ -5361,8 +5361,10 @@ version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "arboard",
+ "aws-lc-rs",
  "base64 0.23.1",
  "block2 0.6.2",
+ "flate2",
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
@@ -5372,14 +5374,20 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "p256",
+ "percent-encoding",
  "rand_core 0.10.1",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha1_smol",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "winrt-toast-reborn",
  "wl-clipboard-rs",
  "x25519-dalek",
@@ -5428,6 +5436,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
+ "wl-clipboard-rs",
  "zbus 6.6.0",
 ]
 
@@ -6643,6 +6652,7 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -6679,6 +6689,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted 0.9.0",

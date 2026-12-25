@@ -12,6 +12,7 @@ tokio = { version = "1.40", features = [
     "time",
     "net",
     "io-util",
+    "fs",
     "process",
     "signal",
 ] }
@@ -35,6 +36,21 @@ hkdf = "0.13"
 x25519-dalek = "3"
 base64 = "0.23"
 tempfile = "3"
+aws-lc-rs = "1"
+flate2 = "1"
+percent-encoding = "2"
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "std",
+    "tls12",
+] }
+rustls-pki-types = { version = "1", features = ["std"] }
+sha1_smol = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "aws_lc_rs",
+    "tls12",
+] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1.40", features = ["test-util"] }
