@@ -78,7 +78,7 @@ pub fn open_main_window(
     let bounds = Bounds::centered(None, size(px(1020.0), px(680.0)), cx);
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_decorations: Some(WindowDecorations::Client),
+        window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
         app_id: Some("oplus-connect".into()),
         titlebar: Some(TitlebarOptions {
             title: Some(Locale::current(cx).text("app.title").into()),
@@ -639,7 +639,7 @@ impl RootView {
         let bounds = Bounds::centered(None, self.cast_window_size(width, height), cx);
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_decorations: Some(WindowDecorations::Client),
+            window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
             app_id: Some("oplus-connect-cast".into()),
             titlebar: Some(TitlebarOptions {
                 title: Some(Locale::current(cx).text("app.cast_title").into()),
@@ -1037,6 +1037,8 @@ impl RootView {
                 if mode == 0 {
                     self.state.set_toast("session.kms.incoming");
                     self.start_kms(device_id, cx);
+                } else if mode == 1 && !cfg!(target_os = "linux") {
+                    self.state.set_toast("session.screen.extend_unsupported");
                 } else {
                     self.state.set_toast(if mode == 1 {
                         "session.screen.incoming_extend"

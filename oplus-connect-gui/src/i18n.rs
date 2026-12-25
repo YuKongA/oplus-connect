@@ -81,7 +81,7 @@ impl Locale {
         cx.global::<Language>().locale
     }
 
-    pub(crate) fn text(self, key: &'static str) -> &'static str {
+    pub fn text(self, key: &'static str) -> &'static str {
         match crate::_rust_i18n_try_translate(self.code(), key) {
             Some(Cow::Borrowed(text)) => text,
             _ => key,

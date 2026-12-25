@@ -1,12 +1,7 @@
+use super::TrayCommand;
 use crate::i18n::Locale;
 use std::sync::mpsc::Receiver;
 use tokio::sync::mpsc::UnboundedSender;
-
-pub enum TrayCommand {
-    ToggleMainWindow,
-    ShowMainWindow,
-    Quit,
-}
 
 struct Tray {
     commands: UnboundedSender<TrayCommand>,

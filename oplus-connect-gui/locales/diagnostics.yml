@@ -55,6 +55,9 @@ diagnostics:
     ice_candidate_missing:
       en: "ICE message is missing its candidate field"
       zh-CN: "ICE 消息缺少 candidate"
+    platform_unsupported:
+      en: "Phone mirroring media pipeline is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现手机投屏媒体管道"
   kms:
     stopped:
       en: "Keyboard and mouse sharing stopped"
@@ -116,6 +119,9 @@ diagnostics:
     capture_task_failed:
       en: "The system input capture task failed"
       zh-CN: "系统输入捕获任务异常退出"
+    platform_unsupported:
+      en: "Keyboard and mouse sharing capture is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现键鼠共享输入捕获"
   expand:
     start_failed:
       en: "Could not start the tablet screen sharing service"
@@ -159,6 +165,9 @@ diagnostics:
     virtual_size_unavailable:
       en: "Could not track the virtual display size"
       zh-CN: "无法跟踪虚拟屏逻辑尺寸"
+    platform_unsupported:
+      en: "Tablet screen sharing is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现平板屏幕共享"
     virtual_display_required:
       en: "The system did not confirm an extended display for the tablet"
       zh-CN: "系统未确认选择扩展屏，无法满足平板屏幕扩展请求"

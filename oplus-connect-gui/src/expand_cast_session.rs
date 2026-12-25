@@ -1,10 +1,16 @@
 //! Lifecycle management for tablet secondary display session.
+#[cfg(target_os = "linux")]
 use crate::client::DaemonClient;
-use crate::diagnostic::{self, LocalizedContext};
-use crate::expand_cast_media::{self, SenderConfig, SignalingMessage, TouchAction, TouchEvent};
+use crate::diagnostic;
+#[cfg(target_os = "linux")]
+use crate::diagnostic::LocalizedContext;
+use crate::expand_cast_media::{self, TouchAction};
+#[cfg(target_os = "linux")]
+use crate::expand_cast_media::{SenderConfig, SignalingMessage, TouchEvent};
 use crate::i18n::Message;
 use crate::persisted::ExpandCastSettings;
 use anyhow::Result;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     sync::{
@@ -161,6 +167,18 @@ pub fn start(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn run_session(
+    _device_id: &str,
+    _events: &mpsc::Sender<ExpandCastEvent>,
+    _cancel: watch::Receiver<bool>,
+    _settings: ExpandCastSettings,
+    _mode: Option<u8>,
+) -> Result<()> {
+    Err(diagnostic::error("diagnostics.expand.platform_unsupported"))
+}
+
+#[cfg(target_os = "linux")]
 async fn run_session(
     device_id: &str,
     events: &mpsc::Sender<ExpandCastEvent>,
@@ -479,6 +497,7 @@ async fn run_session(
 }
 
 /// Portal-granted capture and its explicitly closed portal session.
+#[cfg(target_os = "linux")]
 pub struct ScreencastSession {
     fd: Arc<OwnedFd>,
     node: u32,
@@ -489,10 +508,12 @@ pub struct ScreencastSession {
     session: PortalSession,
 }
 
+#[cfg(target_os = "linux")]
 struct PortalSession(
     Option<ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>>,
 );
 
+#[cfg(target_os = "linux")]
 impl PortalSession {
     async fn close(&mut self) {
         if let Some(session) = self.0.as_ref() {
@@ -505,6 +526,7 @@ impl PortalSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for PortalSession {
     fn drop(&mut self) {
         if let Some(session) = self.0.take() {
@@ -517,6 +539,7 @@ impl Drop for PortalSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ScreencastSession {
     fn fd(&self) -> i32 {
         self.fd.as_raw_fd()
@@ -661,6 +684,7 @@ fn accept_contact_event(pressed: bool, action: TouchAction) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn virtual_source_for_request(
     mode: Option<u8>,
     source: Option<ashpd::desktop::screencast::SourceType>,
@@ -683,6 +707,7 @@ fn virtual_source_for_request(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn try_acquire_screencast(
     cancel: &mut watch::Receiver<bool>,
     mode: Option<u8>,
@@ -865,6 +890,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn legacy_portal_uses_the_single_requested_source_type() {
         use ashpd::desktop::screencast::SourceType;

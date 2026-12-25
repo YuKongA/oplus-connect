@@ -45,13 +45,7 @@ impl DaemonClient {
 
     /// The daemon's IPC directory, or `None` when it is absent or not owner-only.
     fn runtime_dir() -> Option<PathBuf> {
-        let dir = match std::env::var_os("OPLUS_CONNECT_RUNTIME_DIR") {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => {
-                let root = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
-                PathBuf::from(root).join("oppo-connect")
-            }
-        };
+        let dir = oplus_connect_daemon::ipc::runtime::default_runtime_dir()?;
         validate_runtime_dir(&dir).then_some(dir)
     }
 
@@ -740,7 +734,8 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-        let root = std::env::temp_dir().join(format!("oplus-ipc-{}", std::process::id()));
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base.join(format!("oplus-ipc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let private = root.join("private");
         fs::DirBuilder::new()

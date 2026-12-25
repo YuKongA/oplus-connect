@@ -26,13 +26,15 @@ anyhow = "1.0"
 base64 = "0.23"
 sha2 = "0.11"
 oplus-connect-daemon = { path = "../oplus-connect-daemon" }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+smallvec = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 gstreamer = { version = "0.25", features = ["v1_24"] }
 gstreamer-sdp = { version = "0.25", features = ["v1_24"] }
 gstreamer-webrtc = { version = "0.25", features = ["v1_24"] }
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
 gstreamer-video = { version = "0.25", features = ["v1_24"] }
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-smallvec = "2"
 ashpd = { version = "0.14", default-features = false, features = [
     "input_capture",
     "screencast",
@@ -45,6 +47,30 @@ zbus = { version = "6", default-features = false, features = ["tokio"] }
 ksni = { version = "0.4", features = ["blocking"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = [
+    "NSData",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSButton",
+    "NSControl",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

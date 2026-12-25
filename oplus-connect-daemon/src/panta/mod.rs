@@ -1396,16 +1396,16 @@ impl<B: NotificationBackend> DesktopNotifications<B> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct NativeNotification {
     handle: notify_rust::NotificationHandle,
     icon_file: Option<tempfile::NamedTempFile>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct NativeNotificationBackend;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl NotificationBackend for NativeNotificationBackend {
     type Handle = NativeNotification;
 
@@ -1486,6 +1486,168 @@ impl NotificationBackend for NativeNotificationBackend {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MacNotificationHandle {
+    id: String,
+}
+
+#[cfg(target_os = "macos")]
+struct NativeNotificationBackend {
+    next_id: u64,
+    authorized_requested: bool,
+    bundle_warned: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for NativeNotificationBackend {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            authorized_requested: false,
+            bundle_warned: false,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NativeNotificationBackend {
+    /// `UNUserNotificationCenter::currentNotificationCenter()` throws an
+    /// Objective-C exception when the process is not running from a `.app` bundle.
+    fn has_app_bundle() -> bool {
+        use objc2_foundation::NSBundle;
+
+        let bundle = NSBundle::mainBundle();
+        bundle.bundleIdentifier().is_some() && bundle.bundlePath().to_string().ends_with(".app")
+    }
+
+    fn post(&mut self, id: &str, snapshot: &NotificationSnapshot) -> bool {
+        use block2::RcBlock;
+        use objc2::runtime::Bool;
+        use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+        use objc2_user_notifications::{
+            UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationAttachment,
+            UNNotificationRequest, UNNotificationSound, UNUserNotificationCenter,
+        };
+
+        if !Self::has_app_bundle() {
+            if !self.bundle_warned {
+                self.bundle_warned = true;
+                tracing::debug!("skipping macOS UserNotifications outside an .app bundle");
+            }
+            return false;
+        }
+
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        if !self.authorized_requested {
+            self.authorized_requested = true;
+            let block = RcBlock::new(|_granted: Bool, _error: *mut NSError| {});
+            center.requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &block,
+            );
+        }
+
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&snapshot.title));
+        if !snapshot.label.is_empty() {
+            content.setSubtitle(&NSString::from_str(&snapshot.label));
+        }
+        content.setBody(&NSString::from_str(&snapshot.content));
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+
+        if let Some(icon_file) = snapshot
+            .icon_base64
+            .as_deref()
+            .and_then(notification_icon_file)
+            && let Ok(path) = icon_file.keep().map(|(_, path)| path)
+        {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let attach_id = NSString::from_str("icon");
+            match unsafe {
+                UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                    &attach_id, &url, None,
+                )
+            } {
+                Ok(attachment) => {
+                    let attachments = NSArray::from_retained_slice(&[attachment]);
+                    content.setAttachments(&attachments);
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&path);
+                    tracing::debug!("macOS notification icon attachment skipped: {error}");
+                }
+            }
+        }
+
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &NSString::from_str(id),
+            &content,
+            None,
+        );
+        let completion = RcBlock::new(|error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                warn!("macOS desktop notification failed: {error}");
+            }
+        });
+        center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NotificationBackend for NativeNotificationBackend {
+    type Handle = MacNotificationHandle;
+
+    fn show(&mut self, snapshot: &NotificationSnapshot) -> Option<Self::Handle> {
+        let id = format!("oplus-connect-{}", self.next_id);
+        self.next_id = self.next_id.wrapping_add(1);
+        self.post(&id, snapshot)
+            .then_some(MacNotificationHandle { id })
+    }
+
+    fn update(
+        &mut self,
+        native: &mut Self::Handle,
+        _previous: &NotificationSnapshot,
+        snapshot: &NotificationSnapshot,
+    ) -> bool {
+        self.post(&native.id, snapshot)
+    }
+
+    fn close(&mut self, native: Self::Handle) {
+        use objc2_foundation::{NSArray, NSString};
+        use objc2_user_notifications::UNUserNotificationCenter;
+
+        if !Self::has_app_bundle() {
+            return;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(&native.id)]);
+        center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+struct NativeNotificationBackend;
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+impl NotificationBackend for NativeNotificationBackend {
+    type Handle = ();
+    fn show(&mut self, _snapshot: &NotificationSnapshot) -> Option<Self::Handle> {
+        None
+    }
+    fn update(
+        &mut self,
+        _native: &mut Self::Handle,
+        _previous: &NotificationSnapshot,
+        _snapshot: &NotificationSnapshot,
+    ) -> bool {
+        false
+    }
+    fn close(&mut self, _native: Self::Handle) {}
+}
+
 #[cfg(unix)]
 enum DesktopNotificationCommand {
     Show(String, NotificationSnapshot),
@@ -1496,7 +1658,11 @@ enum DesktopNotificationCommand {
 fn desktop_notification_worker(receiver: std::sync::mpsc::Receiver<DesktopNotificationCommand>) {
     use std::sync::mpsc::RecvTimeoutError;
 
-    let mut notifications = DesktopNotifications::new(NativeNotificationBackend);
+    #[cfg(target_os = "macos")]
+    let backend = NativeNotificationBackend::default();
+    #[cfg(not(target_os = "macos"))]
+    let backend = NativeNotificationBackend;
+    let mut notifications = DesktopNotifications::new(backend);
     loop {
         let command = match notifications.next_deadline() {
             Some(deadline) => {

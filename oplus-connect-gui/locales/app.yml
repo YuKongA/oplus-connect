@@ -171,3 +171,6 @@ session:
     incoming_busy:
       en: "The tablet requested sharing. End the current session first."
       zh-CN: "平板请求共享，请先结束当前会话。"
+    extend_unsupported:
+      en: "Extended virtual display is not yet supported on this platform."
+      zh-CN: "当前平台暂不支持虚拟扩展屏。"
