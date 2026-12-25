@@ -318,10 +318,11 @@ impl DeviceDetailView {
                     );
                 } else {
                     let disabled = expand_cast.active() || state.cast.active() || kms.active();
-                    let ext_id = device_id.clone();
                     let mirror_id = device_id.clone();
-                    actions = actions
-                        .child(
+                    #[cfg(target_os = "linux")]
+                    {
+                        let ext_id = device_id.clone();
+                        actions = actions.child(
                             Button::new("btn-expand-cast-virtual")
                                 .primary()
                                 .disabled(disabled)
@@ -329,16 +330,17 @@ impl DeviceDetailView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_expand_cast(ext_id.clone(), 1, cx);
                                 })),
-                        )
-                        .child(
-                            Button::new("btn-expand-cast-mirror")
-                                .primary()
-                                .disabled(disabled)
-                                .label(locale.text("devices.mirror"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_expand_cast(mirror_id.clone(), 2, cx);
-                                })),
                         );
+                    }
+                    actions = actions.child(
+                        Button::new("btn-expand-cast-mirror")
+                            .primary()
+                            .disabled(disabled)
+                            .label(locale.text("devices.mirror"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_expand_cast(mirror_id.clone(), 2, cx);
+                            })),
+                    );
                 }
             }
             actions = actions.child(

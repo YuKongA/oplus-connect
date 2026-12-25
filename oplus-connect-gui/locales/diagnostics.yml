@@ -55,6 +55,9 @@ diagnostics:
     ice_candidate_missing:
       en: "ICE message is missing its candidate field"
       zh-CN: "ICE 消息缺少 candidate"
+    platform_unsupported:
+      en: "Phone mirroring media pipeline is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现手机投屏媒体管道"
   kms:
     stopped:
       en: "Keyboard and mouse sharing stopped"
@@ -116,6 +119,15 @@ diagnostics:
     capture_task_failed:
       en: "The system input capture task failed"
       zh-CN: "系统输入捕获任务异常退出"
+    platform_unsupported:
+      en: "Keyboard and mouse sharing capture is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现键鼠共享输入捕获"
+    accessibility_permission_denied:
+      en: "Accessibility permission is required for keyboard and mouse sharing. Enable OPLUS Connect in System Settings → Privacy & Security → Accessibility and try again."
+      zh-CN: "键鼠共享需要辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中启用 OPLUS Connect 后重试。"
+    event_tap_failed:
+      en: "Could not create the macOS global input event tap. Check Accessibility permission and try again."
+      zh-CN: "无法创建 macOS 全局输入事件监听，请检查辅助功能权限后重试。"
   expand:
     start_failed:
       en: "Could not start the tablet screen sharing service"
@@ -159,6 +171,9 @@ diagnostics:
     virtual_size_unavailable:
       en: "Could not track the virtual display size"
       zh-CN: "无法跟踪虚拟屏逻辑尺寸"
+    platform_unsupported:
+      en: "Tablet screen sharing is not yet implemented on this platform"
+      zh-CN: "当前平台尚未实现平板屏幕共享"
     virtual_display_required:
       en: "The system did not confirm an extended display for the tablet"
       zh-CN: "系统未确认选择扩展屏，无法满足平板屏幕扩展请求"
@@ -210,6 +225,12 @@ diagnostics:
     capture_permission_missing:
       en: "Screen capture requires system screen sharing permission"
       zh-CN: "未获得系统屏幕共享授权，无法采集屏幕画面"
+    screen_recording_permission_denied:
+      en: "Screen Recording permission is required for tablet screen sharing. Enable OPLUS Connect in System Settings → Privacy & Security → Screen & System Audio Recording and reopen the app."
+      zh-CN: "平板屏幕共享需要屏幕录制权限。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中启用 OPLUS Connect 并重新打开应用。"
+    virtual_display_unsupported_macos:
+      en: "Virtual extended display mode is not yet supported on macOS; use Mirror mode instead."
+      zh-CN: "macOS 暂不支持虚拟扩展屏模式，请使用镜像模式。"
   client:
     runtime_dir_unavailable:
       en: "No private daemon IPC directory is available. Set XDG_RUNTIME_DIR or OPLUS_CONNECT_RUNTIME_DIR to a directory owned by this user with mode 0700."

@@ -1,0 +1,905 @@
+//! Native macOS WebRTC receiver built on `str0m` + Apple VideoToolbox + AudioToolbox.
+mod audio;
+mod video;
+
+use super::{
+    DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaEvent, MediaInput, PeerFrames,
+    ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage, flush_pending_ice,
+    normalize_offer, offer_mids,
+};
+use crate::cast_input::{KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
+use anyhow::{Context, Result, anyhow, bail};
+use audio::OpusAudioPlayer;
+use std::{
+    collections::VecDeque,
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    os::fd::AsRawFd,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use str0m::{
+    Candidate, Event, IceConnectionState, Input, Output, Rtc,
+    change::{SdpAnswer, SdpOffer, SdpPendingOffer},
+    channel::ChannelId,
+    media::{Direction, KeyframeRequestKind, MediaKind, Pt},
+    net::{Protocol, Receive},
+    rtp::Extension,
+};
+use tokio::sync::mpsc;
+use video::{VideoCodec, VideoToolboxDecoder};
+
+const PLI_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// One peer connection. A phone's audio-only peer legitimately decodes no video.
+pub struct MediaReceiver {
+    incoming: mpsc::Sender<SignalingMessage>,
+    outgoing: mpsc::Receiver<SignalingMessage>,
+    events: mpsc::Receiver<MediaEvent>,
+    stop: Arc<AtomicBool>,
+    status: Arc<SharedStatus>,
+    inputs: mpsc::Sender<MediaInput>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+pub fn probe_config(config: &ReceiverConfig) -> Result<()> {
+    VideoToolboxDecoder::probe().context("initializing VideoToolbox")?;
+    if config.audio_enabled {
+        OpusAudioPlayer::probe().context("initializing AudioToolbox Opus playout")?;
+    }
+    Ok(())
+}
+
+pub fn spawn_receiver(
+    config: ReceiverConfig,
+    peer: u64,
+    frames: FrameSender,
+) -> Result<MediaReceiver> {
+    probe_config(&config)?;
+    if [
+        config.incoming_capacity,
+        config.outgoing_capacity,
+        config.event_capacity,
+    ]
+    .contains(&0)
+    {
+        bail!("cast media channel capacities must be non-zero");
+    }
+    let (incoming, incoming_rx) = mpsc::channel(config.incoming_capacity);
+    let (outgoing_tx, outgoing) = mpsc::channel(config.outgoing_capacity);
+    let (event_tx, events) = mpsc::channel(config.event_capacity);
+    let (input_tx, input_rx) = mpsc::channel(config.incoming_capacity.max(16));
+    let stop = Arc::new(AtomicBool::new(false));
+    let status = Arc::new(SharedStatus::default());
+    let worker_stop = stop.clone();
+    let worker_status = status.clone();
+    let thread = thread::Builder::new()
+        .name("oplus-media-receiver".into())
+        .spawn(move || {
+            let result = run_pipeline(
+                incoming_rx,
+                input_rx,
+                outgoing_tx,
+                &worker_stop,
+                &worker_status,
+                &config,
+                PeerFrames {
+                    id: peer,
+                    sender: frames,
+                },
+            );
+            if let Err(error) = result
+                && !worker_stop.load(Ordering::Acquire)
+            {
+                let detail = format!("{error:#}");
+                worker_status.fail(&detail);
+                let _ = event_tx.try_send(MediaEvent::Error(detail));
+            }
+            worker_status.input_ready.store(false, Ordering::Release);
+            worker_status.running.store(false, Ordering::Release);
+            let _ = event_tx.try_send(MediaEvent::Ended);
+        })
+        .context("spawning macOS media receiver")?;
+    Ok(MediaReceiver {
+        incoming,
+        outgoing,
+        events,
+        stop,
+        status,
+        inputs: input_tx,
+        thread: Mutex::new(Some(thread)),
+    })
+}
+
+impl MediaReceiver {
+    pub fn send(&self, message: SignalingMessage) -> Result<()> {
+        self.incoming
+            .try_send(message)
+            .map_err(|error| anyhow!("cast signaling input queue is full or closed: {error}"))
+    }
+
+    pub fn try_outgoing(&mut self) -> Option<SignalingMessage> {
+        self.outgoing.try_recv().ok()
+    }
+
+    pub fn try_event(&mut self) -> Option<MediaEvent> {
+        self.events.try_recv().ok()
+    }
+
+    pub fn status(&self) -> ReceiverStatus {
+        self.status.snapshot()
+    }
+
+    /// Queue reverse-control bytes for the pipeline worker.
+    pub(crate) fn send_input(&self, input: MediaInput) -> Result<()> {
+        if !self.status.input_ready.load(Ordering::Acquire) {
+            bail!("cast data channel is not open");
+        }
+        self.inputs
+            .try_send(input)
+            .map_err(|_| anyhow!("cast input queue is closed or full"))?;
+        Ok(())
+    }
+
+    /// Join from a background thread, never from a GUI event handler.
+    pub fn stop(&self) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            worker
+                .join()
+                .map_err(|_| anyhow!("media receiver worker panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MediaReceiver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RemoteMedia {
+    video: bool,
+    audio: bool,
+    data: bool,
+}
+
+fn remote_media_from_sdp(sdp: &str) -> RemoteMedia {
+    fn is_direction(line: &str) -> bool {
+        matches!(
+            line,
+            "a=inactive" | "a=recvonly" | "a=sendonly" | "a=sendrecv"
+        )
+    }
+
+    let mut session_direction = "a=sendrecv";
+    let mut lines = sdp.lines().map(|l| l.trim_end_matches('\r')).peekable();
+    while let Some(&line) = lines.peek() {
+        if line.starts_with("m=") {
+            break;
+        }
+        if is_direction(line) {
+            session_direction = line;
+        }
+        lines.next();
+    }
+
+    let mut remote = RemoteMedia::default();
+    while let Some(header) = lines.next() {
+        let Some(rest) = header.strip_prefix("m=") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let kind = parts.next().unwrap_or_default();
+        let port = parts
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        let mut direction = session_direction;
+        while let Some(&line) = lines.peek() {
+            if line.starts_with("m=") {
+                break;
+            }
+            if is_direction(line) {
+                direction = line;
+            }
+            lines.next();
+        }
+        if port == 0 {
+            continue;
+        }
+        if kind == "application" {
+            remote.data = true;
+            continue;
+        }
+        if matches!(direction, "a=sendonly" | "a=sendrecv") {
+            match kind {
+                "video" => remote.video = true,
+                "audio" => remote.audio = true,
+                _ => {}
+            }
+        }
+    }
+    remote
+}
+
+fn build_rtc(config: &ReceiverConfig, start: Instant) -> Result<Rtc> {
+    // Align RTP header extension IDs with `normalize_offer`'s audio extmap table (1..=6)
+    // so video and audio m-sections never conflict under RFC 8843 BUNDLE validation.
+    let mut builder = Rtc::builder()
+        .clear_codecs()
+        .clear_extension_map()
+        .set_extension(1, Extension::AudioLevel)
+        .set_extension(2, Extension::AbsoluteSendTime)
+        .set_extension(3, Extension::AbsoluteCaptureTime)
+        .set_extension(5, Extension::TransportSequenceNumber)
+        .set_extension(6, Extension::RtpMid)
+        .set_extension(13, Extension::VideoOrientation);
+    {
+        let codecs = builder.codec_config();
+        if config.h265_enabled {
+            codecs.add_h265(Pt::new_with_value(35), None, 1, 0, 120);
+        } else {
+            codecs.add_h264(Pt::new_with_value(100), None, true, 0x42e01f);
+        }
+        if config.audio_enabled {
+            codecs.enable_opus(true, false);
+        }
+    }
+    Ok(builder.build(start))
+}
+
+fn normalize_macos_offer(sdp: &str) -> String {
+    let normalized = normalize_offer(sdp);
+    let mut lines = Vec::new();
+    for line in normalized.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with("a=fmtp:35 ") && !line.contains("tx-mode=") {
+            lines.push(format!("{line};tx-mode=SRST"));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let mut text = lines.join("\r\n");
+    text.push_str("\r\n");
+    text
+}
+
+struct BoundSocket {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+}
+
+fn bind_udp_sockets() -> Result<Vec<BoundSocket>> {
+    let mut ips = oplus_connect_daemon::net_utils::private_interface_ips();
+    if ips.is_empty() {
+        ips.push(Ipv4Addr::LOCALHOST);
+    }
+
+    let mut bound = Vec::new();
+    for ip in ips {
+        match UdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)) {
+            Ok(socket) => {
+                if let Err(err) = socket.set_nonblocking(true) {
+                    tracing::debug!(%ip, %err, "failed to set WebRTC UDP socket nonblocking");
+                    continue;
+                }
+                if let Ok(local_addr) = socket.local_addr() {
+                    bound.push(BoundSocket { socket, local_addr });
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%ip, %err, "skipping WebRTC UDP bind on interface");
+            }
+        }
+    }
+
+    if bound.is_empty() {
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .context("binding fallback loopback WebRTC UDP socket")?;
+        socket
+            .set_nonblocking(true)
+            .context("configuring fallback WebRTC UDP socket nonblocking")?;
+        let local_addr = socket.local_addr()?;
+        bound.push(BoundSocket { socket, local_addr });
+    }
+    Ok(bound)
+}
+
+fn parse_remote_candidate(raw: &str) -> Option<Candidate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("a=").unwrap_or(trimmed);
+    match Candidate::from_sdp_string(stripped) {
+        Ok(cand) => Some(cand),
+        Err(err) => {
+            tracing::debug!(candidate = %trimmed, %err, "ignoring unsupported remote ICE candidate");
+            None
+        }
+    }
+}
+
+fn poll_readable_socket(sockets: &[BoundSocket], wait: Duration) -> Result<Option<usize>> {
+    let mut fds: Vec<libc::pollfd> = sockets
+        .iter()
+        .map(|s| libc::pollfd {
+            fd: s.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    // SAFETY: `fds` points to a contiguous array of `fds.len()` valid `pollfd` structs.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(err).context("polling WebRTC UDP sockets");
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    Ok(fds
+        .iter()
+        .position(|pfd| (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0))
+}
+
+fn run_pipeline(
+    mut incoming: mpsc::Receiver<SignalingMessage>,
+    mut inputs: mpsc::Receiver<MediaInput>,
+    outgoing: mpsc::Sender<SignalingMessage>,
+    stop: &Arc<AtomicBool>,
+    status: &Arc<SharedStatus>,
+    config: &ReceiverConfig,
+    frames: PeerFrames,
+) -> Result<()> {
+    let sockets = bind_udp_sockets()?;
+
+    let start = Instant::now();
+    let mut rtc = build_rtc(config, start)?;
+    let mut local_candidates = Vec::new();
+    for bound in &sockets {
+        if let Ok(candidate) = Candidate::host(bound.local_addr, Protocol::Udp) {
+            let sdp_cand = candidate.to_sdp_string();
+            rtc.add_local_candidate(candidate);
+            local_candidates.push(sdp_cand);
+        }
+    }
+
+    let (offer, pending_offer, video_mid, audio_mid) = {
+        let mut sdp = rtc.sdp_api();
+        let video_mid = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let audio_mid = config
+            .audio_enabled
+            .then(|| sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
+        let _dc = sdp.add_channel("OdmfDataChannel".into());
+        let (offer, pending) = sdp
+            .apply()
+            .ok_or_else(|| anyhow!("str0m failed to produce initial SDP offer"))?;
+        (offer, pending, video_mid, audio_mid)
+    };
+
+    let offer_sdp = normalize_macos_offer(&offer.to_sdp_string());
+    tracing::debug!(
+        "macOS cast media local offer SDP ({} bytes):\n{offer_sdp}",
+        offer_sdp.len()
+    );
+    let mids = offer_mids(&offer_sdp);
+    let first_mid = mids.first().cloned();
+    outgoing
+        .try_send(SignalingMessage::Sdp {
+            type_: "offer".into(),
+            sdp: offer_sdp,
+        })
+        .map_err(|error| anyhow!("outgoing signaling queue full or closed: {error}"))?;
+
+    let ice_pending = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_PENDING_ICE)));
+    {
+        let mut queue = ice_pending.lock().unwrap_or_else(|e| e.into_inner());
+        for candidate in local_candidates {
+            if queue.len() < MAX_PENDING_ICE {
+                queue.push_back(SignalingMessage::Ice {
+                    candidate,
+                    sdp_mline_index: 0,
+                    mid: first_mid.clone(),
+                });
+            }
+        }
+    }
+    flush_pending_ice(&outgoing, &ice_pending)?;
+
+    status.running.store(true, Ordering::Release);
+
+    let mut pending_offer: Option<SdpPendingOffer> = Some(pending_offer);
+    let mut remote_ice_pending: VecDeque<String> = VecDeque::with_capacity(MAX_PENDING_ICE);
+    let mut pending_dc_writes: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut data_channel: Option<ChannelId> = None;
+    let mut video_decoder = VideoToolboxDecoder::new(if config.h265_enabled {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    });
+    let mut audio_player: Option<OpusAudioPlayer> = None;
+    let mut last_pli: Option<Instant> = None;
+    let mut udp_buf = vec![0u8; 65_536];
+    let description_deadline = Instant::now() + DESCRIPTION_TIMEOUT;
+
+    while !stop.load(Ordering::Acquire) && rtc.is_alive() {
+        // 1. Drain str0m outputs until Timeout (required single-mutation invariant).
+        let timeout = loop {
+            match rtc.poll_output().context("polling str0m output")? {
+                Output::Timeout(when) => break when,
+                Output::Transmit(tx) => {
+                    let target = sockets
+                        .iter()
+                        .find(|s| s.local_addr == tx.source)
+                        .unwrap_or(&sockets[0]);
+                    if let Err(err) = target.socket.send_to(&tx.contents, tx.destination)
+                        && !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    {
+                        tracing::debug!(%err, src = %target.local_addr, dest = %tx.destination, "UDP transmit failed");
+                    }
+                }
+                Output::Event(event) => match event {
+                    Event::Connected => {
+                        tracing::info!("macOS cast media WebRTC peer connected");
+                    }
+                    Event::IceConnectionStateChange(state) => {
+                        tracing::debug!(?state, "macOS cast media ICE state changed");
+                        if state == IceConnectionState::Disconnected {
+                            return Ok(());
+                        }
+                    }
+                    Event::ChannelOpen(cid, label) => {
+                        tracing::info!(?cid, %label, "macOS cast media DataChannel opened");
+                        data_channel = Some(cid);
+                        status.input_ready.store(true, Ordering::Release);
+                    }
+                    Event::ChannelClose(cid) => {
+                        if data_channel == Some(cid) {
+                            data_channel = None;
+                            status.input_ready.store(false, Ordering::Release);
+                        }
+                    }
+                    Event::MediaData(media) => {
+                        if media.mid == video_mid {
+                            status.frames_received.fetch_add(1, Ordering::Relaxed);
+                            status.video_pad_seen.store(true, Ordering::Release);
+                            let mut request_pli = !media.contiguous;
+                            match video_decoder
+                                .decode_annex_b(&media.data, media.time.numer() as i64)
+                            {
+                                Ok(outcome) => {
+                                    request_pli |= outcome.needs_keyframe;
+                                    if let Some(frame) = outcome.frame {
+                                        status.width.store(frame.width, Ordering::Relaxed);
+                                        status.height.store(frame.height, Ordering::Relaxed);
+                                        status.frames_decoded.fetch_add(1, Ordering::Relaxed);
+                                        frames.sender.publish(frames.id, frame);
+                                        status.frames_presented.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "VideoToolbox frame decode failed");
+                                    request_pli = true;
+                                }
+                            }
+                            if request_pli
+                                && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL)
+                                && let Some(mut writer) = rtc.writer(video_mid)
+                                && writer.is_request_keyframe_possible(KeyframeRequestKind::Pli)
+                            {
+                                let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                                last_pli = Some(Instant::now());
+                            }
+                        } else if Some(media.mid) == audio_mid && config.audio_enabled {
+                            if audio_player.is_none() {
+                                match OpusAudioPlayer::new() {
+                                    Ok(player) => audio_player = Some(player),
+                                    Err(err) => {
+                                        tracing::warn!(%err, "cannot start AudioToolbox Opus player");
+                                    }
+                                }
+                            }
+                            if let Some(player) = &mut audio_player
+                                && let Err(err) = player.push_packet(&media.data)
+                            {
+                                tracing::debug!(%err, "AudioToolbox Opus enqueue failed");
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        };
+
+        flush_pending_ice(&outgoing, &ice_pending)?;
+
+        if !status.remote_description_set.load(Ordering::Acquire)
+            && Instant::now() >= description_deadline
+        {
+            bail!("timed out waiting for remote SDP description");
+        }
+
+        // 2. Apply at most ONE signaling mutation per drain cycle.
+        let mut mutated = false;
+        match incoming.try_recv() {
+            Ok(SignalingMessage::Sdp { type_, sdp }) => {
+                let remote = remote_media_from_sdp(&sdp);
+                status
+                    .remote_sends_video
+                    .store(remote.video, Ordering::Release);
+                if type_.eq_ignore_ascii_case("answer") {
+                    let pending = pending_offer.take().ok_or_else(|| {
+                        anyhow!("unexpected remote SDP answer without pending offer")
+                    })?;
+                    let answer =
+                        SdpAnswer::from_sdp_string(&sdp).context("parsing remote SDP answer")?;
+                    rtc.sdp_api()
+                        .accept_answer(pending, answer)
+                        .context("applying remote SDP answer")?;
+                } else if type_.eq_ignore_ascii_case("offer") {
+                    let offer =
+                        SdpOffer::from_sdp_string(&sdp).context("parsing remote SDP offer")?;
+                    let answer = rtc
+                        .sdp_api()
+                        .accept_offer(offer)
+                        .context("creating SDP answer")?;
+                    outgoing
+                        .try_send(SignalingMessage::Sdp {
+                            type_: "answer".into(),
+                            sdp: answer.to_sdp_string(),
+                        })
+                        .map_err(|e| anyhow!("outgoing signaling queue full or closed: {e}"))?;
+                } else {
+                    bail!("unsupported SDP type: {type_}");
+                }
+                status.remote_description_set.store(true, Ordering::Release);
+                mutated = true;
+            }
+            Ok(SignalingMessage::Ice { candidate, .. }) => {
+                if status.remote_description_set.load(Ordering::Acquire) {
+                    if let Some(cand) = parse_remote_candidate(&candidate) {
+                        rtc.add_remote_candidate(cand);
+                        mutated = true;
+                    }
+                } else {
+                    if remote_ice_pending.len() >= MAX_PENDING_ICE {
+                        bail!(
+                            "too many ICE candidates before remote SDP (limit {MAX_PENDING_ICE})"
+                        );
+                    }
+                    remote_ice_pending.push_back(candidate);
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
+        }
+        if mutated {
+            continue;
+        }
+
+        // 3. Flush one queued remote ICE candidate after remote SDP is set.
+        if status.remote_description_set.load(Ordering::Acquire)
+            && let Some(candidate) = remote_ice_pending.pop_front()
+            && let Some(cand) = parse_remote_candidate(&candidate)
+        {
+            rtc.add_remote_candidate(cand);
+            continue;
+        }
+
+        // 4. Send at most ONE queued reverse-control DataChannel frame per drain cycle
+        //    (preserves str0m's single-mutation invariant even when WakeLockScreen emits down + up).
+        if let Some(cid) = data_channel {
+            if pending_dc_writes.is_empty()
+                && let Ok(input) = inputs.try_recv()
+            {
+                let millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                match input {
+                    MediaInput::Frame(frame) => {
+                        pending_dc_writes.push_back(frame.timestamped(millis).as_ref().to_vec());
+                    }
+                    MediaInput::WakeLockScreen => {
+                        pending_dc_writes.push_back(
+                            key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, true, LOCK_DISPLAY)
+                                .timestamped(millis)
+                                .as_ref()
+                                .to_vec(),
+                        );
+                        pending_dc_writes.push_back(
+                            key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, false, LOCK_DISPLAY)
+                                .timestamped(millis)
+                                .as_ref()
+                                .to_vec(),
+                        );
+                    }
+                }
+            }
+            if let Some(bytes) = pending_dc_writes.pop_front()
+                && let Some(mut channel) = rtc.channel(cid)
+            {
+                let _ = channel.write(true, &bytes);
+                continue;
+            }
+        }
+
+        // 5. Wait for an incoming UDP packet or next timeout slice (capped at 10ms for responsive input/stop).
+        let now = Instant::now();
+        let wait = timeout
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(10));
+        if wait.is_zero() {
+            rtc.handle_input(Input::Timeout(now))
+                .context("handling str0m timeout")?;
+            continue;
+        }
+        if let Some(index) = poll_readable_socket(&sockets, wait)? {
+            let bound = &sockets[index];
+            match bound.socket.recv_from(&mut udp_buf) {
+                Ok((n, source)) => {
+                    let recv = Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: bound.local_addr,
+                        contents: (&udp_buf[..n]).try_into().context("invalid UDP datagram")?,
+                    };
+                    rtc.handle_input(Input::Receive(Instant::now(), recv))
+                        .context("handling str0m UDP receive")?;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    rtc.handle_input(Input::Timeout(Instant::now()))
+                        .context("handling str0m timeout")?;
+                }
+                Err(err) => return Err(err).context("reading WebRTC UDP socket"),
+            }
+        } else {
+            rtc.handle_input(Input::Timeout(Instant::now()))
+                .context("handling str0m timeout")?;
+        }
+    }
+
+    rtc.disconnect();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_remote_media_roles_from_sdp() {
+        let audio_only = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\na=inactive\r\n";
+        assert_eq!(
+            remote_media_from_sdp(audio_only),
+            RemoteMedia {
+                video: false,
+                audio: true,
+                data: false
+            }
+        );
+
+        let video_and_dc = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\na=sendonly\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        assert_eq!(
+            remote_media_from_sdp(video_and_dc),
+            RemoteMedia {
+                video: true,
+                audio: false,
+                data: true
+            }
+        );
+
+        let rejected = "v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 100\r\na=sendonly\r\n";
+        assert!(!remote_media_from_sdp(rejected).video);
+    }
+
+    #[test]
+    fn parses_remote_candidates_with_or_without_attribute_prefix() {
+        let plain = "candidate:1 1 udp 2130706175 192.168.1.5 50000 typ host";
+        let prefixed = "a=candidate:1 1 udp 2130706175 192.168.1.5 50000 typ host";
+        assert!(parse_remote_candidate(plain).is_some());
+        assert!(parse_remote_candidate(prefixed).is_some());
+        assert!(parse_remote_candidate("").is_none());
+        assert!(parse_remote_candidate("   ").is_none());
+    }
+
+    #[test]
+    fn str0m_generates_normalized_h264_and_h265_offers() {
+        for (h265, expected_rtpmap) in [
+            (false, "a=rtpmap:100 H264/90000"),
+            (true, "a=rtpmap:35 H265/90000"),
+        ] {
+            let config = ReceiverConfig {
+                audio_enabled: true,
+                h265_enabled: h265,
+                ..Default::default()
+            };
+            let mut rtc = build_rtc(&config, Instant::now()).unwrap();
+            rtc.add_local_candidate(
+                Candidate::host("192.168.10.152:50000".parse().unwrap(), Protocol::Udp).unwrap(),
+            );
+            let mut sdp = rtc.sdp_api();
+            let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let _dc = sdp.add_channel("OdmfDataChannel".into());
+            let (offer, _) = sdp.apply().unwrap();
+            let normalized = normalize_macos_offer(&offer.to_sdp_string());
+            assert!(normalized.contains(expected_rtpmap), "{normalized}");
+            if h265 {
+                assert!(normalized.contains("tx-mode=SRST"), "{normalized}");
+            }
+            assert!(
+                normalized.contains("a=rtpmap:111 opus/48000/2"),
+                "{normalized}"
+            );
+            assert!(
+                normalized.contains("a=fmtp:111 minptime=10;sr=48000;stereo=1;useinbandfec=0"),
+                "{normalized}"
+            );
+            assert!(normalized.contains("webrtc-datachannel"), "{normalized}");
+            assert_eq!(offer_mids(&normalized).len(), 3);
+
+            // Verify no RFC 8843 BUNDLE extmap ID or URI conflicts across m-sections.
+            let mut id_to_uri = std::collections::HashMap::new();
+            let mut uri_to_id = std::collections::HashMap::new();
+            for line in normalized.lines().map(|l| l.trim_end_matches('\r')) {
+                if let Some(rest) = line.strip_prefix("a=extmap:") {
+                    let mut parts = rest.split_whitespace();
+                    let id = parts.next().unwrap();
+                    let uri = parts.next().unwrap();
+                    if let Some(prev) = id_to_uri.insert(id, uri) {
+                        assert_eq!(prev, uri, "conflicting extmap id {id} in:\n{normalized}");
+                    }
+                    if let Some(prev) = uri_to_id.insert(uri, id) {
+                        assert_eq!(prev, id, "conflicting extmap uri {uri} in:\n{normalized}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn str0m_apple_crypto_loopback_opens_datachannel_and_delivers_binary_input() {
+        let now = Instant::now();
+        let client_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let phone_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let config = ReceiverConfig {
+            audio_enabled: true,
+            h265_enabled: false,
+            ..Default::default()
+        };
+        let mut client = build_rtc(&config, now).unwrap();
+        let mut phone = build_rtc(&config, now).unwrap();
+
+        client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+        phone.add_local_candidate(Candidate::host(phone_addr, Protocol::Udp).unwrap());
+
+        let (offer, pending) = {
+            let mut sdp = client.sdp_api();
+            let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let _dc = sdp.add_channel("data".into());
+            sdp.apply().unwrap()
+        };
+        let normalized_offer = normalize_offer(&offer.to_sdp_string());
+        let remote_offer = SdpOffer::from_sdp_string(&normalized_offer).unwrap();
+        let answer = phone.sdp_api().accept_offer(remote_offer).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+
+        fn drain(
+            rtc: &mut Rtc,
+            out: &mut VecDeque<str0m::net::Transmit>,
+            dc: &mut Option<ChannelId>,
+            received: &mut Option<Vec<u8>>,
+        ) {
+            loop {
+                match rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(tx) => out.push_back(tx),
+                    Output::Event(Event::ChannelOpen(cid, _)) => *dc = Some(cid),
+                    Output::Event(Event::ChannelData(data)) => *received = Some(data.data),
+                    Output::Event(_) => {}
+                }
+            }
+        }
+
+        let mut t = now;
+        let mut client_dc = None;
+        let mut phone_dc = None;
+        let mut client_received = None;
+        let mut sent = false;
+        let mut received_payload: Option<Vec<u8>> = None;
+        let payload = b"oplus-cast-input-frame";
+        let mut to_phone = VecDeque::new();
+        let mut to_client = VecDeque::new();
+
+        for _ in 0..200 {
+            drain(
+                &mut client,
+                &mut to_phone,
+                &mut client_dc,
+                &mut client_received,
+            );
+            drain(
+                &mut phone,
+                &mut to_client,
+                &mut phone_dc,
+                &mut received_payload,
+            );
+
+            if !sent
+                && let Some(cid) = client_dc
+                && let Some(mut ch) = client.channel(cid)
+            {
+                ch.write(true, payload).unwrap();
+                sent = true;
+                drain(
+                    &mut client,
+                    &mut to_phone,
+                    &mut client_dc,
+                    &mut client_received,
+                );
+            }
+
+            while let Some(tx) = to_phone.pop_front() {
+                let recv = Receive {
+                    proto: Protocol::Udp,
+                    source: tx.source,
+                    destination: tx.destination,
+                    contents: (&*tx.contents).try_into().unwrap(),
+                };
+                phone.handle_input(Input::Receive(t, recv)).unwrap();
+                drain(
+                    &mut phone,
+                    &mut to_client,
+                    &mut phone_dc,
+                    &mut received_payload,
+                );
+            }
+
+            while let Some(tx) = to_client.pop_front() {
+                let recv = Receive {
+                    proto: Protocol::Udp,
+                    source: tx.source,
+                    destination: tx.destination,
+                    contents: (&*tx.contents).try_into().unwrap(),
+                };
+                client.handle_input(Input::Receive(t, recv)).unwrap();
+                drain(
+                    &mut client,
+                    &mut to_phone,
+                    &mut client_dc,
+                    &mut client_received,
+                );
+            }
+
+            if received_payload.is_some() {
+                break;
+            }
+            t += Duration::from_millis(10);
+            client.handle_input(Input::Timeout(t)).unwrap();
+            phone.handle_input(Input::Timeout(t)).unwrap();
+        }
+
+        assert!(client_dc.is_some(), "DataChannel never opened");
+        assert_eq!(received_payload.as_deref(), Some(payload.as_slice()));
+    }
+}

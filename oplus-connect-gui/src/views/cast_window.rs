@@ -6,7 +6,6 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
-use smallvec::SmallVec;
 use std::sync::Arc;
 
 // Drain each wheel notch gradually to preserve the phone's continuous scrolling.
@@ -296,9 +295,7 @@ impl CastWindow {
             return;
         };
         self.size = (frame.width, frame.height);
-        let image = Arc::new(RenderImage::new(SmallVec::from_const([image::Frame::new(
-            buffer,
-        )])));
+        let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
         if let Some(old) = self.frame.replace(image)
             && let Err(error) = window.drop_image(old)
         {

@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-gpui-kit = "0.13.0"
+gpui-kit = "1.1.0"
 rust-i18n = "4.2.4"
 sys-locale = "0.3.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -26,25 +26,117 @@ anyhow = "1.0"
 base64 = "0.23"
 sha2 = "0.11"
 oplus-connect-daemon = { path = "../oplus-connect-daemon" }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+smallvec = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 gstreamer = { version = "0.25", features = ["v1_24"] }
 gstreamer-sdp = { version = "0.25", features = ["v1_24"] }
 gstreamer-webrtc = { version = "0.25", features = ["v1_24"] }
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
 gstreamer-video = { version = "0.25", features = ["v1_24"] }
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-smallvec = "1"
 ashpd = { version = "0.14", default-features = false, features = [
+    "async-io",
     "input_capture",
     "screencast",
     "remote_desktop",
-    "tokio",
 ] }
 reis = { version = "0.7.1", features = ["tokio"] }
 futures-util = "0.3"
 zbus = { version = "6", default-features = false, features = ["tokio"] }
-ksni = { version = "0.3", features = ["blocking"] }
+ksni = { version = "0.4", features = ["blocking"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-audio-toolbox = { version = "0.3", features = [
+    "AudioQueue",
+    "block2",
+    "dispatch2",
+    "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3", features = [
+    "CoreAudioBaseTypes",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFMachPort",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGColor",
+    "CGDirectDisplay",
+    "CGError",
+    "CGEvent",
+    "CGEventTypes",
+    "CGRemoteOperation",
+    "CGWindow",
+    "libc",
+] }
+objc2-core-media = { version = "0.3", features = [
+    "CMBase",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSButton",
+    "NSControl",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "objc2-core-foundation",
+] }
+objc2-screen-capture-kit = { version = "0.3", features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+objc2-video-toolbox = { version = "0.3", features = [
+    "VTCompressionProperties",
+    "VTCompressionSession",
+    "VTDecompressionSession",
+    "VTErrors",
+    "VTPixelTransferSession",
+    "VTSession",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+str0m = { version = "0.26", default-features = false, features = ["apple-crypto"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

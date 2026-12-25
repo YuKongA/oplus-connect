@@ -1,12 +1,7 @@
+use super::TrayCommand;
 use crate::i18n::Locale;
 use std::sync::mpsc::Receiver;
 use tokio::sync::mpsc::UnboundedSender;
-
-pub enum TrayCommand {
-    ToggleMainWindow,
-    ShowMainWindow,
-    Quit,
-}
 
 struct Tray {
     commands: UnboundedSender<TrayCommand>,
@@ -26,7 +21,7 @@ impl ksni::Tray for Tray {
         self.locale.text("app.title").into()
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.commands.send(TrayCommand::ToggleMainWindow);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -35,7 +30,7 @@ impl ksni::Tray for Tray {
         vec![
             StandardItem {
                 label: self.locale.text("tray.show").into(),
-                activate: Box::new(|tray: &mut Tray| {
+                activate: Box::new(|tray: &mut Tray, _| {
                     let _ = tray.commands.send(TrayCommand::ShowMainWindow);
                 }),
                 ..Default::default()
@@ -44,7 +39,7 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             StandardItem {
                 label: self.locale.text("tray.quit").into(),
-                activate: Box::new(|tray: &mut Tray| {
+                activate: Box::new(|tray: &mut Tray, _| {
                     let _ = tray.commands.send(TrayCommand::Quit);
                 }),
                 ..Default::default()

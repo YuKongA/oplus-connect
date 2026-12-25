@@ -1,12 +1,12 @@
-//! Global Wayland capture through the InputCapture v2 portal and its EIS transport.
-//!
-//! Only the configured left/right outer desktop boundary is armed. Dropping the
-//! consumer or overflowing its bounded queue terminates capture; callers release
-//! remote held input when this task ends as well as on `Deactivated`.
+use super::{CaptureEvent, ReturnRequest, capture_idle_release};
+use crate::kms_settings::ExitDirection;
+use anyhow::Result;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
-use std::{collections::HashSet, os::unix::net::UnixStream, time::Duration};
+use std::{collections::HashSet, os::unix::net::UnixStream};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use ashpd::desktop::{
     Session,
     input_capture::{
@@ -19,69 +19,10 @@ use reis::{
     ei::{self, button::ButtonState, keyboard::KeyState},
     event::{Device, DeviceCapability, EiEvent},
 };
-use tokio::{
-    sync::{mpsc, watch},
-    time::{Instant, timeout},
-};
-
-use crate::kms_settings::ExitDirection;
+use tokio::time::{Instant, timeout};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// KWin 6.8 has been observed to keep a pointer-barrier capture active while it
-/// stops delivering motion and key events, leaving the desktop unusable until
-/// the session ends. Hand the activation back after this much EIS silence so the
-/// host always recovers. `OPLUS_CONNECT_KMS_IDLE_RELEASE_SECS=0` disables it.
-fn capture_idle_release() -> Option<Duration> {
-    let seconds = std::env::var("OPLUS_CONNECT_KMS_IDLE_RELEASE_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(10);
-    (seconds > 0).then(|| Duration::from_secs(seconds))
-}
-
-#[derive(Debug)]
-pub enum CaptureEvent {
-    Ready {
-        width: u32,
-        height: u32,
-    },
-    /// Target device entry edge, with Y normalized over the host desktop rectangle.
-    Activated {
-        activation: u64,
-        pct_x: f64,
-        pct_y: f64,
-    },
-    Motion {
-        dx: f64,
-        dy: f64,
-    },
-    /// Linux evdev button code, not an Android button mask.
-    Button {
-        code: u32,
-        pressed: bool,
-    },
-    /// Linux evdev key code. All keys, including Escape, belong to the device.
-    Key {
-        code: u32,
-        pressed: bool,
-    },
-    /// Fractional wheel steps, positive right/down. EIS discrete units / 120;
-    /// continuous logical pixels / 15. Discrete axes supersede continuous axes.
-    Scroll {
-        dx: f64,
-        dy: f64,
-    },
-    Deactivated,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReturnRequest {
-    pub activation: u64,
-    pub pct_x: f64,
-    pub pct_y: f64,
-}
 
 /// Prepare global capture, publish geometry, then wait for the device connection gate.
 /// Callers cancel and await this task rather than aborting its portal cleanup.
@@ -110,7 +51,10 @@ pub async fn run(
             _ = cancelled(&mut cancel) => return Ok(()),
             portal = InputCapture::with_connection(connection.clone()) => portal?,
         };
-        ensure!(portal.version() >= 2, "Global keyboard/mouse sharing requires InputCapture portal version 2");
+        ensure!(
+            portal.version() >= 2,
+            "Global keyboard/mouse sharing requires InputCapture portal version 2"
+        );
         let session = tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => return Ok(()),
@@ -123,12 +67,18 @@ pub async fn run(
         };
         // Force an immediate release of any active capture so KWin/Wayland immediately
         // restores the pointer to the local desktop without waiting on session teardown.
-        let _ = timeout(Duration::from_millis(200), portal.release(&session, ReleaseOptions::default())).await;
-        let closed = timeout(CLOSE_TIMEOUT, session.close()).await
+        let _ = timeout(
+            Duration::from_millis(200),
+            portal.release(&session, ReleaseOptions::default()),
+        )
+        .await;
+        let closed = timeout(CLOSE_TIMEOUT, session.close())
+            .await
             .context("Input capture session close timed out")?
             .context("Closing input capture session");
         result.and(closed)
-    }.await;
+    }
+    .await;
     let disconnected = timeout(CLOSE_TIMEOUT, connection.close())
         .await
         .context("Input capture bus disconnect timed out")?

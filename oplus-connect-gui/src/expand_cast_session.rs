@@ -1,10 +1,16 @@
 //! Lifecycle management for tablet secondary display session.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::client::DaemonClient;
-use crate::diagnostic::{self, LocalizedContext};
-use crate::expand_cast_media::{self, SenderConfig, SignalingMessage, TouchAction, TouchEvent};
+use crate::diagnostic;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::diagnostic::LocalizedContext;
+use crate::expand_cast_media::{self, TouchAction};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::expand_cast_media::{SenderConfig, SignalingMessage, TouchEvent};
 use crate::i18n::Message;
 use crate::persisted::ExpandCastSettings;
 use anyhow::Result;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     sync::{
@@ -161,6 +167,385 @@ pub fn start(
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+async fn run_session(
+    _device_id: &str,
+    _events: &mpsc::Sender<ExpandCastEvent>,
+    _cancel: watch::Receiver<bool>,
+    _settings: ExpandCastSettings,
+    _mode: Option<u8>,
+) -> Result<()> {
+    Err(diagnostic::error("diagnostics.expand.platform_unsupported"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_letterbox_dimensions(src: (u32, u32), tablet: (u32, u32)) -> (u32, u32, u32, u32) {
+    let out_w = (tablet.0 & !1).max(2);
+    let out_h = (tablet.1 & !1).max(2);
+    if src.0 == 0 || src.1 == 0 {
+        return (out_w, out_h, out_w, out_h);
+    }
+    let scale = (f64::from(out_w) / f64::from(src.0)).min(f64::from(out_h) / f64::from(src.1));
+    let render_w = ((f64::from(src.0) * scale).round() as u32 & !1).clamp(2, out_w);
+    let render_h = ((f64::from(src.1) * scale).round() as u32 & !1).clamp(2, out_h);
+    (render_w, render_h, out_w, out_h)
+}
+
+#[cfg(target_os = "macos")]
+struct MacTouchInjector {
+    display_id: objc2_core_graphics::CGDirectDisplayID,
+    last_point: Option<objc2_core_foundation::CGPoint>,
+    warned_no_accessibility: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl MacTouchInjector {
+    fn new(display_id: objc2_core_graphics::CGDirectDisplayID) -> Self {
+        Self {
+            display_id,
+            last_point: None,
+            warned_no_accessibility: false,
+        }
+    }
+
+    fn post_mouse(
+        event_type: objc2_core_graphics::CGEventType,
+        point: objc2_core_foundation::CGPoint,
+    ) {
+        use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGMouseButton};
+        if let Some(ev) = CGEvent::new_mouse_event(None, event_type, point, CGMouseButton::Left) {
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(point) = self.last_point.take() {
+            Self::post_mouse(objc2_core_graphics::CGEventType::LeftMouseUp, point);
+        }
+    }
+
+    fn inject(
+        &mut self,
+        touch: TouchEvent,
+        pressed: &mut bool,
+        tablet_width: u32,
+        tablet_height: u32,
+        geometry: Option<expand_cast_media::MediaGeometry>,
+    ) {
+        use objc2_core_foundation::CGPoint;
+        use objc2_core_graphics::{CGDisplayBounds, CGEventType, CGPreflightPostEventAccess};
+
+        if touch.action == TouchAction::Up {
+            if *pressed {
+                self.release();
+                *pressed = false;
+            }
+            return;
+        }
+        if !accept_contact_event(*pressed, touch.action) {
+            return;
+        }
+        if !CGPreflightPostEventAccess() {
+            if !self.warned_no_accessibility {
+                tracing::warn!(
+                    "Accessibility permission not granted; tablet touch reverse-control disabled while screen mirroring continues"
+                );
+                self.warned_no_accessibility = true;
+            }
+            return;
+        }
+        let Some(geometry) = geometry else {
+            return;
+        };
+        let bounds = CGDisplayBounds(self.display_id);
+        let logical_w = bounds.size.width.round().max(1.0) as u32;
+        let logical_h = bounds.size.height.round().max(1.0) as u32;
+        let Some((x, y)) = map_touch(
+            touch.x,
+            touch.y,
+            (tablet_width, tablet_height),
+            geometry,
+            (logical_w, logical_h),
+        ) else {
+            return;
+        };
+        let point = CGPoint::new(bounds.origin.x + x, bounds.origin.y + y);
+        self.last_point = Some(point);
+        match touch.action {
+            TouchAction::Down => {
+                *pressed = true;
+                Self::post_mouse(CGEventType::LeftMouseDown, point);
+            }
+            TouchAction::Move => {
+                Self::post_mouse(CGEventType::LeftMouseDragged, point);
+            }
+            TouchAction::Up => {}
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_session(
+    device_id: &str,
+    events: &mpsc::Sender<ExpandCastEvent>,
+    mut cancel: watch::Receiver<bool>,
+    settings: ExpandCastSettings,
+    mode: Option<u8>,
+) -> Result<()> {
+    use objc2_core_graphics::{
+        CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+        CGRequestScreenCaptureAccess,
+    };
+
+    if mode == Some(1) {
+        return Err(diagnostic::error(
+            "diagnostics.expand.virtual_display_unsupported_macos",
+        ));
+    }
+
+    if !CGPreflightScreenCaptureAccess() {
+        let _ = CGRequestScreenCaptureAccess();
+        if !CGPreflightScreenCaptureAccess() {
+            return Err(diagnostic::error(
+                "diagnostics.expand.screen_recording_permission_denied",
+            ));
+        }
+    }
+
+    let client = DaemonClient::new();
+    let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::Preparing));
+
+    let mirror_mode = Some(2u8);
+    let _start_status = client
+        .expand_cast_start(device_id, mirror_mode)
+        .await
+        .localized("diagnostics.expand.start_failed")?;
+
+    let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::WaitingForTablet));
+
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
+    let mut connection_id = None;
+    let mut tablet_width = 2016;
+    let mut tablet_height = 1344;
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if *cancel.borrow() {
+                return Ok::<(), anyhow::Error>(());
+            }
+            poll_interval.tick().await;
+            match client.expand_cast_status(device_id).await {
+                Ok(status) => {
+                    if let (Some(w), Some(h)) = (status.tablet_width, status.tablet_height) {
+                        tablet_width = w;
+                        tablet_height = h;
+                    }
+                    if let Some(id) = status.connection_id {
+                        connection_id = Some(id);
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("ExpandCast status not ready yet: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = client.expand_cast_stop(device_id).await;
+            return Err(error).localized("diagnostics.expand.wait_for_tablet_failed");
+        }
+        Err(_) => {
+            let _ = client.expand_cast_stop(device_id).await;
+            return Err(diagnostic::error(
+                "diagnostics.expand.wait_for_tablet_timeout",
+            ));
+        }
+    }
+
+    let Some(conn_id) = connection_id else {
+        let _ = client.expand_cast_stop(device_id).await;
+        return Ok(());
+    };
+    if tablet_width == 0 || tablet_height == 0 {
+        let _ = client.expand_cast_stop(device_id).await;
+        return Err(diagnostic::error("diagnostics.expand.tablet_size_invalid"));
+    }
+
+    let _ = events.try_send(ExpandCastEvent::Resolution(tablet_width, tablet_height));
+
+    let display_id = CGMainDisplayID();
+    let bounds = CGDisplayBounds(display_id);
+    let src_w = bounds.size.width.round().max(2.0) as u32;
+    let src_h = bounds.size.height.round().max(2.0) as u32;
+    let (render_width, render_height, out_width, out_height) =
+        macos_letterbox_dimensions((src_w, src_h), (tablet_width, tablet_height));
+
+    tracing::info!(
+        "macOS ExpandCast: mirroring {src_w}x{src_h} display into {out_width}x{out_height} (content {render_width}x{render_height})"
+    );
+
+    let sender_config = SenderConfig {
+        width: out_width,
+        height: out_height,
+        render_width,
+        render_height,
+        capture_width: None,
+        capture_height: None,
+        fps: settings.fps,
+        bitrate_kbps: settings.bitrate_kbps,
+        adaptive_bitrate: settings.adaptive_bitrate,
+        pipewire_fd: None,
+        pipewire_node: None,
+    };
+
+    let mut media = match expand_cast_media::spawn_sender(sender_config) {
+        Ok(media) => media,
+        Err(error) => {
+            let _ = client.expand_cast_stop(device_id).await;
+            return Err(error).localized("diagnostics.expand.stream_start_failed");
+        }
+    };
+    let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::Streaming));
+
+    let sub_mode_cmd = serde_json::json!({
+        "cmd": "customBroadcast",
+        "data": {
+            "COMMAND": "SUB_MODE",
+            "subMode": 1
+        }
+    });
+    let _ = client
+        .expand_cast_send(device_id, conn_id, &sub_mode_cmd)
+        .await;
+    let res_cmd = serde_json::json!({
+        "cmd": "customBroadcast",
+        "data": {
+            "COMMAND": "DISPLAY_RESOLUTION",
+            "width": tablet_width,
+            "height": tablet_height,
+            "rotation": 0
+        }
+    });
+    let _ = client.expand_cast_send(device_id, conn_id, &res_cmd).await;
+
+    let mut poll_receive = tokio::time::interval(Duration::from_millis(100));
+    let mut poll_status = tokio::time::interval(Duration::from_millis(1000));
+    let mut result = Ok(());
+    let mut sender_finished = false;
+    let mut pressed = false;
+    let mut injector = MacTouchInjector::new(display_id);
+
+    while !*cancel.borrow() {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => break,
+            finished = &mut media.finished => {
+                sender_finished = true;
+                result = match finished {
+                    Ok(Ok(())) => Err(diagnostic::error("diagnostics.expand.stream_stopped")),
+                    Ok(Err(error)) => Err(diagnostic::context("diagnostics.expand.stream_failed", error)),
+                    Err(_) => Err(diagnostic::error("diagnostics.expand.stream_thread_failed")),
+                };
+                break;
+            }
+            touch = media.touch.recv() => {
+                match touch {
+                    Some(touch) => {
+                        let geometry = *media.geometry.borrow();
+                        injector.inject(touch, &mut pressed, tablet_width, tablet_height, geometry);
+                    }
+                    None => {
+                        result = Err(diagnostic::error("diagnostics.expand.touch_channel_closed"));
+                        break;
+                    }
+                }
+            }
+            Some(msg) = media.outgoing.recv() => {
+                match msg {
+                    SignalingMessage::Sdp { sdp, .. } => {
+                        let payload = serde_json::json!({ "type": "offer", "sdp": sdp });
+                        let _ = client.expand_cast_send(device_id, conn_id, &payload).await;
+                    }
+                    SignalingMessage::Ice { candidate, sdp_mline_index, .. } => {
+                        let payload = serde_json::json!({
+                            "type": "candidate",
+                            "label": sdp_mline_index,
+                            "id": format!("{sdp_mline_index}"),
+                            "candidate": candidate,
+                        });
+                        let _ = client.expand_cast_send(device_id, conn_id, &payload).await;
+                    }
+                }
+            }
+            _ = poll_receive.tick() => {
+                if let Ok(msgs) = client.expand_cast_receive(device_id, conn_id, 8).await {
+                    for val in msgs {
+                        let inner_obj = if let Some(payload) = val.get("payload") {
+                            payload.clone()
+                        } else if let Some(msg_str) = val.get("msg").and_then(|v| v.as_str()) {
+                            serde_json::from_str::<serde_json::Value>(msg_str).unwrap_or(val)
+                        } else {
+                            val
+                        };
+                        if inner_obj.get("type").and_then(|v| v.as_str()) == Some("answer") {
+                            if let Some(sdp) = inner_obj.get("sdp").and_then(|v| v.as_str()) {
+                                let _ = media.incoming.try_send(SignalingMessage::Sdp {
+                                    type_: "answer".into(),
+                                    sdp: sdp.to_string(),
+                                });
+                            }
+                        } else if inner_obj.get("type").and_then(|v| v.as_str()) == Some("candidate")
+                            && let Some(candidate) = inner_obj.get("candidate").and_then(|v| v.as_str())
+                        {
+                            let label = inner_obj.get("label").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            let _ = media.incoming.try_send(SignalingMessage::Ice {
+                                candidate: candidate.to_string(),
+                                sdp_mline_index: label,
+                                mid: Some("0".into()),
+                            });
+                        }
+                    }
+                }
+            }
+            _ = poll_status.tick() => {
+                let status = match client.expand_cast_status(device_id).await {
+                    Ok(status) => status,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                };
+                if status.connection_id != Some(conn_id) || status.status != "connected" {
+                    tracing::info!("ExpandCast connection disconnected by peer");
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = events.try_send(ExpandCastEvent::Phase(ExpandCastPhase::Stopping));
+    if pressed {
+        injector.release();
+    }
+    media.stop.store(true, Ordering::Release);
+    let _ = client.expand_cast_stop(device_id).await;
+    if !sender_finished
+        && tokio::time::timeout(Duration::from_secs(5), &mut media.finished)
+            .await
+            .is_err()
+    {
+        tracing::warn!("ExpandCast sender did not stop within 5 seconds");
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
 async fn run_session(
     device_id: &str,
     events: &mpsc::Sender<ExpandCastEvent>,
@@ -479,6 +864,7 @@ async fn run_session(
 }
 
 /// Portal-granted capture and its explicitly closed portal session.
+#[cfg(target_os = "linux")]
 pub struct ScreencastSession {
     fd: Arc<OwnedFd>,
     node: u32,
@@ -489,10 +875,12 @@ pub struct ScreencastSession {
     session: PortalSession,
 }
 
+#[cfg(target_os = "linux")]
 struct PortalSession(
     Option<ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>>,
 );
 
+#[cfg(target_os = "linux")]
 impl PortalSession {
     async fn close(&mut self) {
         if let Some(session) = self.0.as_ref() {
@@ -505,6 +893,7 @@ impl PortalSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for PortalSession {
     fn drop(&mut self) {
         if let Some(session) = self.0.take() {
@@ -517,6 +906,7 @@ impl Drop for PortalSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ScreencastSession {
     fn fd(&self) -> i32 {
         self.fd.as_raw_fd()
@@ -661,6 +1051,7 @@ fn accept_contact_event(pressed: bool, action: TouchAction) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn virtual_source_for_request(
     mode: Option<u8>,
     source: Option<ashpd::desktop::screencast::SourceType>,
@@ -683,6 +1074,7 @@ fn virtual_source_for_request(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn try_acquire_screencast(
     cancel: &mut watch::Receiver<bool>,
     mode: Option<u8>,
@@ -865,6 +1257,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn legacy_portal_uses_the_single_requested_source_type() {
         use ashpd::desktop::screencast::SourceType;
@@ -939,5 +1332,25 @@ mod tests {
 
         assert!(*cancel_rx.borrow());
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_letterbox_preserves_aspect_ratio_inside_tablet_panel() {
+        // 16:9 desktop on 3:2 tablet -> full width, vertical letterboxing.
+        assert_eq!(
+            macos_letterbox_dimensions((1920, 1080), (2016, 1344)),
+            (2016, 1134, 2016, 1344)
+        );
+        // 16:10 desktop on 16:9 tablet -> full height, horizontal letterboxing.
+        assert_eq!(
+            macos_letterbox_dimensions((1440, 900), (1920, 1080)),
+            (1728, 1080, 1920, 1080)
+        );
+        // Matching aspect ratio -> no letterboxing.
+        assert_eq!(
+            macos_letterbox_dimensions((3024, 2016), (2016, 1344)),
+            (2016, 1344, 2016, 1344)
+        );
     }
 }

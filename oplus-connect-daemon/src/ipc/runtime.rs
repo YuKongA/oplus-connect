@@ -13,6 +13,27 @@ pub struct RuntimeDir {
     _temporary: Option<tempfile::TempDir>,
 }
 
+/// Default private IPC directory shared by the daemon and GUI.
+pub fn default_runtime_dir() -> Option<PathBuf> {
+    if let Some(path) =
+        std::env::var_os("OPLUS_CONNECT_RUNTIME_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(root) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(root).join("oppo-connect"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+        Some(PathBuf::from(home).join("Library/Caches/oppo-connect"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 impl RuntimeDir {
     pub fn new() -> io::Result<Arc<Self>> {
         if let Some(path) =
@@ -22,10 +43,27 @@ impl RuntimeDir {
             validate_directory(&path)?;
             return Self::lock(path, None);
         }
-        match std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
-            Some(root) => Self::in_runtime_root(Path::new(&root)),
-            None => Self::temporary(),
+        if let Some(root) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+            return Self::in_runtime_root(Path::new(&root));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            let caches = PathBuf::from(home).join("Library").join("Caches");
+            fs::create_dir_all(&caches)?;
+            return Self::create_owner_only_dir(caches.join("oppo-connect"));
+        }
+        Self::temporary()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_owner_only_dir(path: PathBuf) -> io::Result<Arc<Self>> {
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        validate_directory(&path)?;
+        Self::lock(path, None)
     }
 
     fn in_runtime_root(root: &Path) -> io::Result<Arc<Self>> {
@@ -41,10 +79,11 @@ impl RuntimeDir {
     }
 
     pub(super) fn temporary() -> io::Result<Arc<Self>> {
+        let base = fs::canonicalize(std::env::temp_dir())?;
         let directory = tempfile::Builder::new()
             .prefix("oppo-connect-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(base)?;
         validate_directory(directory.path())?;
         Self::lock(directory.path().to_owned(), Some(directory))
     }
@@ -177,9 +216,26 @@ pub(crate) fn verify_peer(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `getpeereid` writes into the two local variables we own.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if euid != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC peer runs as a different user",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn verify_peer(_stream: &UnixStream) -> io::Result<()> {
-    // No SO_PEERCRED equivalent; the `0700` directory stays the only gate.
+    // No SO_PEERCRED / getpeereid equivalent; the `0700` directory stays the only gate.
     Ok(())
 }
 
@@ -239,9 +295,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    fn canonical_tempdir() -> tempfile::TempDir {
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
     #[tokio::test]
     async fn refuses_existing_files_symlinks_and_live_sockets() {
-        let root = tempfile::tempdir().unwrap();
+        let root = canonical_tempdir();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let runtime = RuntimeDir::in_runtime_root(root.path()).unwrap();
         let file = runtime.path().join("file");
@@ -300,7 +361,7 @@ mod tests {
 
     #[test]
     fn rejects_insecure_and_symlinked_directories() {
-        let root = tempfile::tempdir().unwrap();
+        let root = canonical_tempdir();
         let target = root.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
