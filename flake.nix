@@ -24,6 +24,7 @@
 
       nativeDeps =
         pkgs: with pkgs; [
+          aws-lc
           ffmpeg
           fontconfig
           freetype
@@ -157,6 +158,7 @@
           nixos-module =
             assert lib.elem 7239 tcpPorts;
             assert lib.elem 10150 tcpPorts;
+            assert lib.elem 46890 tcpPorts;
             assert lib.elem 10150 udpPorts;
             assert lib.elem 10151 udpPorts;
             assert nixosEval.config.services.pipewire.enable;
