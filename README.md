@@ -82,7 +82,7 @@ LICENSE                 # MIT 许可证
 
 ## 开发
 
-GitHub Actions 在 Arch Linux 容器中检查格式、运行后端与 GUI 测试并构建 pacman 软件包，同时执行 Nix flake 检查，并在 `macos-15` runner 上检查格式、Clippy、运行测试并验证 macOS `.app` 打包。
+GitHub Actions 在 Arch Linux 容器中检查格式、运行后端与 GUI 测试并构建 pacman 软件包，同时执行 Nix flake 格式、模块与构建检查。
 
 ```bash
 # GUI 测试
