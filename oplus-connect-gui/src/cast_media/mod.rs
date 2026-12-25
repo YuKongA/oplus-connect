@@ -1,7 +1,7 @@
 //! GUI-owned WebRTC video/audio receiver with bounded signaling.
 //!
 //! The daemon adapter owns signaling transport; no frames cross that boundary.
-//! Linux decodes via GStreamer VA-API; macOS will use a native/pure-Rust stack.
+//! Linux decodes via GStreamer VA-API; macOS uses VideoToolbox/AudioToolbox + str0m.
 use crate::cast_input::InputFrame;
 use anyhow::{Context, Result, bail};
 use std::{

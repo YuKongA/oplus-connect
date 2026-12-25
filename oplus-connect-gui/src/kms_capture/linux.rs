@@ -41,35 +41,44 @@ pub async fn run(
     // Keep a private owner: disconnect also destroys a session if cancellation
     // interrupts CreateSession2 before its handle has reached us.
     let result = async {
-    tokio::select! {
-        biased;
-        _ = cancelled(&mut cancel) => return Ok(()),
-        result = register_host_app(&connection) => result?,
+        tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Ok(()),
+            result = register_host_app(&connection) => result?,
+        }
+        let portal = tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Ok(()),
+            portal = InputCapture::with_connection(connection.clone()) => portal?,
+        };
+        ensure!(
+            portal.version() >= 2,
+            "Global keyboard/mouse sharing requires InputCapture portal version 2"
+        );
+        let session = tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => return Ok(()),
+            session = portal.create_session2(Default::default()) => session.context("Creating input capture session")?,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancelled(&mut cancel) => Ok(()),
+            result = capture(&portal, &session, &events, enabled, direction, return_rx) => result,
+        };
+        // Force an immediate release of any active capture so KWin/Wayland immediately
+        // restores the pointer to the local desktop without waiting on session teardown.
+        let _ = timeout(
+            Duration::from_millis(200),
+            portal.release(&session, ReleaseOptions::default()),
+        )
+        .await;
+        let closed = timeout(CLOSE_TIMEOUT, session.close())
+            .await
+            .context("Input capture session close timed out")?
+            .context("Closing input capture session");
+        result.and(closed)
     }
-    let portal = tokio::select! {
-        biased;
-        _ = cancelled(&mut cancel) => return Ok(()),
-        portal = InputCapture::with_connection(connection.clone()) => portal?,
-    };
-    ensure!(portal.version() >= 2, "Global keyboard/mouse sharing requires InputCapture portal version 2");
-    let session = tokio::select! {
-        biased;
-        _ = cancelled(&mut cancel) => return Ok(()),
-        session = portal.create_session2(Default::default()) => session.context("Creating input capture session")?,
-    };
-    let result = tokio::select! {
-        biased;
-        _ = cancelled(&mut cancel) => Ok(()),
-        result = capture(&portal, &session, &events, enabled, direction, return_rx) => result,
-    };
-    // Force an immediate release of any active capture so KWin/Wayland immediately
-    // restores the pointer to the local desktop without waiting on session teardown.
-    let _ = timeout(Duration::from_millis(200), portal.release(&session, ReleaseOptions::default())).await;
-    let closed = timeout(CLOSE_TIMEOUT, session.close()).await
-        .context("Input capture session close timed out")?
-        .context("Closing input capture session");
-    result.and(closed)
-}.await;
+    .await;
     let disconnected = timeout(CLOSE_TIMEOUT, connection.close())
         .await
         .context("Input capture bus disconnect timed out")?

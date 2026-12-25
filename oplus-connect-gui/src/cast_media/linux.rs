@@ -3,7 +3,7 @@ use super::{
     ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage, VideoFrame, display_size,
     flush_pending_ice, normalize_offer, offer_mids, packed_bgra,
 };
-use crate::cast_input::{KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
+use crate::cast_input::{InputFrame, KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer_sdp as gst_sdp;
