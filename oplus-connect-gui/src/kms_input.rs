@@ -1,7 +1,7 @@
 //! Linux evdev inputs translated to the captured Windows KMS wire vocabulary.
 use crate::kms_capture::CaptureEvent;
 use oplus_connect_daemon::kms::input::InputEvent;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 #[derive(Default)]
 pub struct InputMapper {
@@ -15,11 +15,11 @@ impl InputMapper {
         self.scroll = [0.0; 2];
     }
 
-    pub fn translate(&mut self, event: &CaptureEvent) -> SmallVec<[InputEvent; 2]> {
+    pub fn translate(&mut self, event: &CaptureEvent) -> SmallVec<InputEvent, 2> {
         match *event {
             CaptureEvent::Activated { pct_x, pct_y, .. } => {
                 self.reset();
-                smallvec![InputEvent::Enter { pct_x, pct_y }]
+                SmallVec::from([InputEvent::Enter { pct_x, pct_y }])
             }
             CaptureEvent::Motion { dx, dy } => {
                 let delta_x = accumulate(&mut self.motion[0], dx);
@@ -27,7 +27,7 @@ impl InputMapper {
                 if delta_x == 0 && delta_y == 0 {
                     return SmallVec::new();
                 }
-                smallvec![InputEvent::Move { delta_x, delta_y }]
+                SmallVec::from([InputEvent::Move { delta_x, delta_y }])
             }
             CaptureEvent::Scroll { dx, dy } => {
                 // libei positive Y is down; Windows wheel positive Y is up.
@@ -36,41 +36,41 @@ impl InputMapper {
                 if delta_x == 0 && delta_y == 0 {
                     return SmallVec::new();
                 }
-                smallvec![InputEvent::Scroll { delta_x, delta_y }]
+                SmallVec::from([InputEvent::Scroll { delta_x, delta_y }])
             }
             CaptureEvent::Button { code, pressed } => {
                 match code {
-                    0x110 => smallvec![InputEvent::Button {
+                    0x110 => SmallVec::from([InputEvent::Button {
                         button_type: 0,
-                        pressed
-                    }],
-                    0x111 => smallvec![InputEvent::Button {
+                        pressed,
+                    }]),
+                    0x111 => SmallVec::from([InputEvent::Button {
                         button_type: 1,
-                        pressed
-                    }],
-                    0x112 => smallvec![InputEvent::Button {
+                        pressed,
+                    }]),
+                    0x112 => SmallVec::from([InputEvent::Button {
                         button_type: 2,
-                        pressed
-                    }],
+                        pressed,
+                    }]),
                     0x113 | 0x116 => {
                         // Send mouse button 6 AND VK_ESCAPE (Android system Back key)
                         // so both browser history and all Android apps/settings respond to Back.
-                        smallvec![
+                        SmallVec::from([
                             InputEvent::Button {
                                 button_type: 6,
-                                pressed
+                                pressed,
                             },
                             InputEvent::Key {
                                 key_code: 0x1b,
                                 modifier: 0,
-                                pressed
+                                pressed,
                             },
-                        ]
+                        ])
                     }
-                    0x114 | 0x115 => smallvec![InputEvent::Button {
+                    0x114 | 0x115 => SmallVec::from([InputEvent::Button {
                         button_type: 8,
-                        pressed
-                    }],
+                        pressed,
+                    }]),
                     other => {
                         tracing::debug!(code = other, pressed, "unmapped mouse button code");
                         SmallVec::new()
@@ -82,11 +82,11 @@ impl InputMapper {
                     return SmallVec::new();
                 };
                 // Official captures send modifier keys as VK events, modifier=0.
-                smallvec![InputEvent::Key {
+                SmallVec::from([InputEvent::Key {
                     key_code,
                     modifier: 0,
                     pressed,
-                }]
+                }])
             }
             _ => SmallVec::new(),
         }

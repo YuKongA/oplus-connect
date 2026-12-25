@@ -82,7 +82,7 @@ impl AsRef<[u8]> for InputFrame {
 /// its down event was forwarded. A release without a forwarded down is dropped.
 #[derive(Default)]
 pub(crate) struct InputRouter {
-    keys: smallvec::SmallVec<[(u32, u32); 8]>,
+    keys: smallvec::SmallVec<(u32, u32), 8>,
     touch_display: Option<u32>,
 }
 
