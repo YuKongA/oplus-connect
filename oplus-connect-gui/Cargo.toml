@@ -62,6 +62,7 @@ objc2-core-audio-types = { version = "0.3", features = [
     "CoreAudioBaseTypes",
 ] }
 objc2-core-foundation = { version = "0.3", features = [
+    "CFArray",
     "CFBase",
     "CFCGTypes",
     "CFDictionary",
@@ -71,11 +72,13 @@ objc2-core-foundation = { version = "0.3", features = [
     "CFString",
 ] }
 objc2-core-graphics = { version = "0.3", features = [
+    "CGColor",
     "CGDirectDisplay",
     "CGError",
     "CGEvent",
     "CGEventTypes",
     "CGRemoteOperation",
+    "CGWindow",
     "libc",
 ] }
 objc2-core-media = { version = "0.3", features = [
@@ -94,7 +97,9 @@ objc2-core-video = { version = "0.3", features = [
     "CVReturn",
 ] }
 objc2-foundation = { version = "0.3", features = [
+    "NSArray",
     "NSData",
+    "NSError",
     "NSGeometry",
     "NSObject",
     "NSString",
@@ -112,10 +117,22 @@ objc2-app-kit = { version = "0.3", features = [
     "NSView",
     "objc2-core-foundation",
 ] }
+objc2-screen-capture-kit = { version = "0.3", features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
 objc2-video-toolbox = { version = "0.3", features = [
+    "VTCompressionProperties",
+    "VTCompressionSession",
     "VTDecompressionSession",
     "VTErrors",
     "VTPixelTransferSession",
+    "VTSession",
     "objc2-core-media",
     "objc2-core-video",
 ] }

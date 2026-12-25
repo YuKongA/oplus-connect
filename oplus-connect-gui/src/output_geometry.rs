@@ -222,7 +222,63 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::track;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
+    use std::time::Duration;
+
+    fn main_display_logical_size() -> Option<(u32, u32)> {
+        let bounds = CGDisplayBounds(CGMainDisplayID());
+        let w = bounds.size.width.round() as i64;
+        let h = bounds.size.height.round() as i64;
+        u32::try_from(w)
+            .ok()
+            .zip(u32::try_from(h).ok())
+            .filter(|(w, h)| *w > 0 && *h > 0)
+    }
+
+    pub fn track(_name: String) -> watch::Receiver<Option<(u32, u32)>> {
+        let (tx, rx) = watch::channel(main_display_logical_size());
+        std::thread::Builder::new()
+            .name("oplus-macos-display-geometry".into())
+            .spawn(move || {
+                while !tx.is_closed() {
+                    let size = main_display_logical_size();
+                    tx.send_if_modified(|current| {
+                        if *current != size {
+                            *current = size;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .ok();
+        rx
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use macos::track;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos::track;
+
+    #[test]
+    fn tracks_live_macos_main_display_logical_size() {
+        let rx = track("main".into());
+        let size = *rx.borrow();
+        let (w, h) = size.expect("expected active macOS main display size");
+        assert!(w > 0 && h > 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn track(_name: String) -> watch::Receiver<Option<(u32, u32)>> {
     watch::channel(None).1
 }

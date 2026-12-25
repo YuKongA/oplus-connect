@@ -225,6 +225,12 @@ diagnostics:
     capture_permission_missing:
       en: "Screen capture requires system screen sharing permission"
       zh-CN: "未获得系统屏幕共享授权，无法采集屏幕画面"
+    screen_recording_permission_denied:
+      en: "Screen Recording permission is required for tablet screen sharing. Enable OPLUS Connect in System Settings → Privacy & Security → Screen & System Audio Recording and reopen the app."
+      zh-CN: "平板屏幕共享需要屏幕录制权限。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中启用 OPLUS Connect 并重新打开应用。"
+    virtual_display_unsupported_macos:
+      en: "Virtual extended display mode is not yet supported on macOS; use Mirror mode instead."
+      zh-CN: "macOS 暂不支持虚拟扩展屏模式，请使用镜像模式。"
   client:
     runtime_dir_unavailable:
       en: "No private daemon IPC directory is available. Set XDG_RUNTIME_DIR or OPLUS_CONNECT_RUNTIME_DIR to a directory owned by this user with mode 0700."
