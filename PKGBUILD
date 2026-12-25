@@ -2,7 +2,7 @@
 pkgname=oplus-connect
 pkgver=1.0.0.r0.g0000000
 pkgrel=1
-pkgdesc='Linux client for OPPO and OnePlus device connectivity'
+pkgdesc='Linux client for OPPO, OnePlus, and realme device connectivity'
 arch=('x86_64')
 url='https://github.com/YuKongA/oplus-connect'
 license=('MIT')
@@ -11,12 +11,10 @@ options=('!lto' '!debug')
 depends=(
   'glibc' 'gcc-libs' 'glib2' 'fontconfig' 'freetype2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
   'vulkan-icd-loader'
-  'gstreamer' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad'
-  'gst-plugin-va' 'gst-plugin-pipewire' 'libnice' 'xdg-desktop-portal' 'iproute2'
+  'ffmpeg' 'libpipewire' 'opus' 'xdg-desktop-portal' 'iproute2'
 )
 makedepends=('git' 'cargo' 'pkgconf')
 optdepends=(
-  'gst-plugins-ugly: software H.264 encoder for tablet screen sharing'
   'libva-driver: GPU-specific VA-API driver'
   'networkmanager: determine the current Wi-Fi network'
 )

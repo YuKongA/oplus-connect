@@ -17,7 +17,7 @@ impl ClipboardSync {
     }
 
     pub async fn run(mut self) {
-        info!("Starting Linux Wayland/X11 clipboard sync loop");
+        info!("Starting clipboard sync loop");
         loop {
             if let Some(mut read) = clipboard::request_read()
                 && let Some(text) = read.finish().await
@@ -29,7 +29,7 @@ impl ClipboardSync {
                 };
                 if !is_remote {
                     info!(
-                        "Linux clipboard changed (len: {}), notifying frontend",
+                        "Local clipboard changed (len: {}), notifying frontend",
                         text.len()
                     );
                     let event = serde_json::json!({

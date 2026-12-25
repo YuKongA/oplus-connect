@@ -316,7 +316,7 @@ async fn connect_inner(
         read_until_business_accept(&mut sock, &channel),
     )
     .await
-    .unwrap_or_else(|_| Err(APPROVAL_TIMED_OUT));
+    .unwrap_or(Err(APPROVAL_TIMED_OUT));
     if let Err(error) = accepted {
         state.remove_device(device_id).await;
         return Err(error);

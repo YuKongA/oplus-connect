@@ -1,9 +1,12 @@
 //! GUI-owned WebRTC video/audio receiver with bounded signaling.
 //!
 //! The daemon adapter owns signaling transport; no frames cross that boundary.
-//! Linux decodes via GStreamer VA-API; macOS uses VideoToolbox/AudioToolbox + str0m.
+//! Both Linux and macOS use `str0m` for WebRTC; Linux decodes via FFmpeg VA-API/SW + PipeWire/Opus,
+//! and macOS uses VideoToolbox + AudioToolbox.
 use crate::cast_input::InputFrame;
-use anyhow::{Context, Result, bail};
+#[cfg(any(target_os = "macos", test))]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use std::{
     collections::VecDeque,
     sync::{
@@ -14,15 +17,15 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine;
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(not(target_os = "linux"))]
+pub(crate) mod linux;
+#[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(target_os = "linux")]
-pub use linux::{MediaReceiver, probe_config, spawn_receiver};
-#[cfg(not(target_os = "linux"))]
-pub use macos::{MediaReceiver, probe_config, spawn_receiver};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use engine::{MediaReceiver, probe_config, spawn_receiver};
 
 pub(crate) const MAX_PENDING_ICE: usize = 64;
 pub(crate) const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,6 +90,7 @@ pub struct ReceiverStatus {
 }
 
 /// Square-pixel display size, bounded on both portrait and landscape long sides.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn display_size(width: u32, height: u32, par: (i32, i32)) -> (u32, u32) {
     const MAX_SIDE: f64 = 1560.0;
     let ratio = if par.0 > 0 && par.1 > 0 {
@@ -103,6 +107,7 @@ pub(crate) fn display_size(width: u32, height: u32, par: (i32, i32)) -> (u32, u3
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn packed_bgra(plane: &[u8], stride: i32, width: u32, height: u32) -> Result<Vec<u8>> {
     let row_bytes = (width as usize)
         .checked_mul(4)
@@ -223,8 +228,6 @@ pub(crate) struct SharedStatus {
     pub(crate) frames_received: AtomicU64,
     pub(crate) frames_decoded: AtomicU64,
     pub(crate) frames_presented: AtomicU64,
-    pub(crate) display_width: AtomicU32,
-    pub(crate) display_height: AtomicU32,
     pub(crate) input_ready: AtomicBool,
     pub(crate) remote_sends_video: AtomicBool,
     pub(crate) video_pad_seen: AtomicBool,

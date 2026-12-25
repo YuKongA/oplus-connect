@@ -61,6 +61,7 @@ impl InputFrame {
         self.bytes[self.len - 4..self.len].copy_from_slice(&display.to_be_bytes());
     }
 
+    #[cfg(test)]
     pub(crate) fn display(&self) -> u32 {
         u32::from_be_bytes(self.bytes[self.len - 4..self.len].try_into().unwrap())
     }

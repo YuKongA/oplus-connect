@@ -8,8 +8,7 @@ pub mod window_frame;
 
 use crate::i18n::LanguagePreference;
 use crate::kms_settings::ExitDirection;
-use crate::models::NavTab;
-use crate::state::{AppState, DeviceKind};
+use crate::state::{AppState, DeviceKind, NavTab};
 use crate::theme::Theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;

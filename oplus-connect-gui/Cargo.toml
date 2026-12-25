@@ -26,15 +26,18 @@ anyhow = "1.0"
 base64 = "0.23"
 sha2 = "0.11"
 oplus-connect-daemon = { path = "../oplus-connect-daemon" }
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = [
+    "gif",
+    "jpeg",
+    "png",
+    "webp",
+] }
 smallvec = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gstreamer = { version = "0.25", features = ["v1_24"] }
-gstreamer-sdp = { version = "0.25", features = ["v1_24"] }
-gstreamer-webrtc = { version = "0.25", features = ["v1_24"] }
-gstreamer-app = { version = "0.25", features = ["v1_24"] }
-gstreamer-video = { version = "0.25", features = ["v1_24"] }
+str0m = { version = "0.26", default-features = false, features = [
+    "rust-crypto",
+] }
 ashpd = { version = "0.14", default-features = false, features = [
     "async-io",
     "input_capture",
@@ -58,9 +61,7 @@ objc2-audio-toolbox = { version = "0.3", features = [
     "dispatch2",
     "objc2-core-audio-types",
 ] }
-objc2-core-audio-types = { version = "0.3", features = [
-    "CoreAudioBaseTypes",
-] }
+objc2-core-audio-types = { version = "0.3", features = ["CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "0.3", features = [
     "CFArray",
     "CFBase",
@@ -136,10 +137,16 @@ objc2-video-toolbox = { version = "0.3", features = [
     "objc2-core-media",
     "objc2-core-video",
 ] }
-str0m = { version = "0.26", default-features = false, features = ["apple-crypto"] }
+str0m = { version = "0.26", default-features = false, features = [
+    "apple-crypto",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
 
 [profile.release]
 opt-level = "s"

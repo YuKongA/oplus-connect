@@ -1,6 +1,6 @@
 # OPLUS 互联：跨端协议与实现状态
 
-最后更新：2026-11-02  
+最后更新：2026-12-25  
 目标设备：一加 15T / PLZ110（ColorOS 17）、OPPO Pad Mini / OPD2515（Android 17）  
 官方客户端：OPPO 互联 17.20.3  
 本文是协议、逆向结论和当前实现状态的唯一入口。原始 pcapng、logcat、二进制和一次性实验输出保留在 `analysis/` 与 `windows-protocol-evidence/`，不复制进本文。
@@ -1068,33 +1068,35 @@ P-256/AES-GCM 对端验证双连接认证、双向加密信令、控制消息、
 拒绝、重连旧 token 拒绝、启动公钥轮换、两种停止顺序的 topic 保留、Stop/EOF
 关闭连接及端口。这些为信令层验证；当天手机视频、音频和输入验收见下一节。
 
-#### 投屏：视频、音频与反控（2026-11-03）
+#### 投屏：视频、音频与反控（2026-11-03；2026-12-25 更新为 `str0m` 原生媒体栈）
 
 GUI 已连接设备卡片提供“开始投屏／停止投屏”。桌面进程负责媒体管线，daemon
-只传认证及信令，**不通过 JSON IPC 传视频帧**。启动前检查 GStreamer WebRTC、
-libnice、DTLS/SRTP/SCTP、VA 解码与 `appsink`，缺失时报错，不静默退回软件解码；
-音频与 H.265 的元素只在对应开关启用时检查。构建最低 GStreamer 1.24；
-本机实测 1.28.7/core、1.28.6/plugins-bad 和 RX 9070 XT。
+只传认证及信令，**不通过 JSON IPC 传视频帧**。Linux 与 macOS 现已统一使用纯 Rust
+`str0m` WebRTC 引擎（不再依赖 GStreamer 或 `libnice`）：启动前通过 `probe_config`
+校验对应编解码器与（音频开启时的）音频输出后端可用性。
 
 每条认证 TCP token 对应独立 WebRTC peer，手机用两条：视频总线与音频总线。
 GUI 先发送 `pc_codec`（H264/H265）和 SET_PARAMETER（请求 width=1080、fps=60、
 height=0），再转发实际生成的 offer/ICE。请求值不等于实际画面参数，窗口尺寸来自
-解码 CAPS。
+实际解码帧尺寸。
 
 **offer 形状**（两条连接相同）：`m=video recvonly`（H.264 PT 100 或 H.265 PT 35）、
 `m=audio recvonly`（Opus PT 111）、`m=application`（OdmfDataChannel）。
 手机按连接分别作答：视频总线回 `video sendonly`、`audio inactive`；音频总线回
-`video inactive`、`audio sendonly`。BUNDLE 顺序与 mid（`video0`/`audio1`/`application2`）
-保持 webrtcbin 生成值。
+`video inactive`、`audio sendonly`。BUNDLE 顺序与 `a=mid` 保持 `str0m` 生成值，
+外发前按协议要求归一化端口（`9`）与音频 extmap/fmtp。
 
 **媒体路径**（进程内，无独立输出窗口）：
-`webrtcbin → rtph264depay/rtph265depay → h264parse/h265parse → vah264dec/vah265dec
-→ vapostproc（显存内缩放）→ capsfilter → appsink`，帧以 BGRA 交给 GPUI 投屏窗口，
-用应用自己的标题栏绘制。音频：`rtpopusdepay → opusdec → audioconvert → audioresample
-→ autoaudiosink`。抖动缓冲初始 30 ms；丢包请求关键帧并等待恢复。
+- **Linux**：`str0m`（`rust-crypto`）收包 → FFmpeg `libavcodec`（优先 VA-API 硬件解码，
+  不可用时自动回退单切片低延迟软件解码）→ `libswscale` 缩放并转为 BGRA 交给 GPUI
+  投屏窗口；音频由 `libopus` 解码后经原生 PipeWire `pw_stream` 播放（上限 150 ms
+  环形缓冲）。
+- **macOS 14+**：`str0m`（`apple-crypto`）收包 → Apple `VideoToolbox` 硬件解码与
+  BGRA 缩放；音频经 Apple `AudioToolbox`（`AudioQueue`）原生解码播放 Opus。
+- 丢包或不连续帧触发节流后的 RTCP PLI 关键帧请求（最小间隔 500 ms）。
 
 **窗口与尺寸**：投屏窗口是普通 GPUI 窗口，尺寸 = 视频区（长边上限 1560，按手机
-实际分辨率等比换算）+ 标题栏高度；旋转或分辨率变化时重新计算 capsfilter 并
+实际分辨率等比换算）+ 标题栏高度；旋转或分辨率变化时自动调整输出缩放尺寸并
 `resize` 窗口。关闭窗口等同于停止投屏（`on_window_closed` 在下一轮 effect 里处理，
 避免重入更新 `RootView`）。具体数值：720×1560 是示例手机的实际结果，不再是常量。
 
@@ -1127,8 +1129,8 @@ Ctrl/Shift/Alt 的按下事件）。节流规则：`MOVE`/`HOVER` 位置未变�
 - H.264 使用 **PT 100、profile-level-id=42e01f、packetization-mode=1、
   level-asymmetry-allowed=1**；H.265 使用 **PT 35、profile-id=1、level-id=120、
   tier-flag=0、tx-mode=SRST**，并声明 nack/nack pli/ccm fir/transport-cc。
-- 保留 webrtcbin 生成的 `a=mid`，**不要**改写成数字：`set-local-description` 按 mid
-  匹配 transceiver，改写会报“mid 0 not found”。
+- 保留 WebRTC 引擎生成的 `a=mid`，**不要**在手机投屏 offer 中改写成数字：本地 SDP
+  状态机按原始 mid 匹配媒体轨道，改写会导致应答解析失败。
 - 每个 ICE candidate 的内层 JSON 必须带 `id`（= 该 m-line 的实际 mid）和 `label`（= 索引）。
   手机 `OdmfSignalingClient` 缺 `id` 会抛 `JSONException: No value for id` 并丢弃该帧。
 - **offer 必须先入队**。`set-local-description` 期间就开始产生候选，若不缓冲，
@@ -1138,8 +1140,8 @@ Ctrl/Shift/Alt 的按下事件）。节流规则：`MOVE`/`HOVER` 位置未变�
   回显请求或改字段名会让手机算出 epoch 级 offset。
 - SCTP 与 DTLS 错误必须按实际失败路径处理，不能根据元素名称一概忽略；
   DTLS 也承载媒体的安全协商。音频 peer 缺少 application 段并非已证实结论。
-- `connect_local` 回调有创建线程限制；从 GStreamer 工作线程触发会触发 glib
-  线程守卫并导致进程 abort。跨线程回调需满足线程安全约束，输入发送集中在管线线程。
+- `str0m` 状态机严格遵守单线程驱动与单次变更排空不变量（每次变更后循环 `poll_output`
+  直至 `Output::Timeout`），信令处理与 DataChannel 反控输入发送均集中在媒体工作线程内串行执行。
 
 **启动时延**：一次真机会话从 start 请求到解码链建立约 0.74 秒，此前约 11 秒。
 Panta 主循环直接等待各控制器的命令队列，避免跨设备共享唤醒和空闲读超时造成延迟。
@@ -1307,7 +1309,9 @@ GUI 仍以 60 ms 轮询跨回且 `/kms/status` 持续 connected，但共享期�
 2. **WebRTC 媒体与推流**：
    - 平板连接 PC 7239 端口完成基于 ECDH 的身份认证，建立 WebRTC PeerConnection。
    - PC 作为 Offerer，发送 Offer SDP（包含 H.264 PT100 视频轨道与 SCTP DataChannel 5000）；平板回复 Answer SDP。
-   - Linux 端通过 PipeWire / Screencast Portal 捕获画面，使用 VA-API 硬件编码器（`vah264enc`）向平板实时推流，目标码率 10 Mbps。
+   - 传输层统一使用 `str0m` WebRTC（Linux 用 `rust-crypto`，macOS 用 `apple-crypto`），外发 offer 将 `a=mid` 映射为平板 ODMF 预期的 `0`/`1`，收到 answer 后再映射回 `str0m` 内部 mid。
+   - Linux 端通过 `libpipewire` 直连 ScreenCast Portal 捕获画面（三缓冲无锁交接），经 FFmpeg（优先 `h264_vaapi` 硬件编码，不可用时回退 `libx264` / `libopenh264`）实时推流，并基于 `str0m` 的 `MediaEgressStats` 丢包率动态调整码率（VA-API 通过复用 `hw_frames_ctx` 重建编码器上下文并强发 IDR 生效）。
+   - macOS 端通过 `ScreenCaptureKit` 采集主屏并经 `VideoToolbox` 硬件编码推流（当前仅支持镜像模式）。
    - ScreenCast 版本低于 3 时不会返回 `source_type`；对于平板主动请求，GUI 按
      本次唯一请求的 Monitor 或 Virtual 类型识别采集源。
    - 单指触控通过 DataChannel 反传，电脑以 RemoteDesktop portal 的指针和左键注入；

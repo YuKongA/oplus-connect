@@ -58,7 +58,6 @@ pub enum ExpandCastEvent {
 
 pub struct ExpandCastSessionHandle {
     cancel_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -131,7 +130,7 @@ pub fn start(
     let previous = ACTIVE_SESSION
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .replace((cancel_tx.clone(), done_rx.clone()));
+        .replace((cancel_tx.clone(), done_rx));
     if let Some((cancel, _)) = &previous {
         let _ = cancel.send(true);
     }
@@ -160,11 +159,7 @@ pub fn start(
         clear_current_session(&ACTIVE_SESSION, &worker_identity);
     });
 
-    ExpandCastSessionHandle {
-        cancel_tx,
-        done_rx,
-        stopped,
-    }
+    ExpandCastSessionHandle { cancel_tx, stopped }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -400,8 +395,6 @@ async fn run_session(
         fps: settings.fps,
         bitrate_kbps: settings.bitrate_kbps,
         adaptive_bitrate: settings.adaptive_bitrate,
-        pipewire_fd: None,
-        pipewire_node: None,
     };
 
     let mut media = match expand_cast_media::spawn_sender(sender_config) {
@@ -1316,12 +1309,10 @@ mod tests {
     #[tokio::test]
     async fn handle_cancels_cleanly_on_stop() {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (_done_tx, done_rx) = watch::channel(false);
         let stopped = Arc::new(AtomicBool::new(false));
 
         let handle = ExpandCastSessionHandle {
             cancel_tx,
-            done_rx,
             stopped: stopped.clone(),
         };
 

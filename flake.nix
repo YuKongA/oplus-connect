@@ -1,5 +1,5 @@
 {
-  description = "Linux client for OPPO and OnePlus device connectivity";
+  description = "Linux client for OPPO, OnePlus, and realme device connectivity";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -25,13 +25,13 @@
 
       nativeDeps =
         pkgs: with pkgs; [
+          ffmpeg
           fontconfig
           freetype
-          gst_all_1.gstreamer
-          gst_all_1.gst-plugins-base
-          gst_all_1.gst-plugins-bad
+          libopus
           libxcb
           libxkbcommon
+          pipewire
           vulkan-loader
           wayland
         ];
@@ -42,23 +42,6 @@
           rustPlatform.bindgenHook
           wayland-scanner
         ];
-
-      # Elements for PipeWire capture, WebRTC/ICE transport, and H.264/H.265 codecs.
-      # `libnice` provides `nicesrc`/`nicesink`; `pipewire` provides `pipewiresrc`.
-      gstRuntimePlugins =
-        pkgs:
-        with pkgs.gst_all_1;
-        [
-          gstreamer.out
-          gst-plugins-base
-          gst-plugins-good
-          gst-plugins-bad
-          gst-plugins-ugly
-        ]
-        ++ (with pkgs; [
-          libnice.out
-          pipewire
-        ]);
 
       # GPUI uses std::mem::DropGuard, stabilized in Rust 1.100.
       rustToolchain = pkgs: pkgs.rustPackages_1_100;
@@ -97,12 +80,11 @@
 
             wrapProgram $out/bin/oplus-connect \
               --prefix PATH : ${lib.makeBinPath [ pkgs.iproute2 ]} \
-              --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (dlopenDeps pkgs)} \
-              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPath "lib/gstreamer-1.0" (gstRuntimePlugins pkgs)}
+              --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (dlopenDeps pkgs)}
           '';
 
           meta = {
-            description = "Linux client for OPPO and OnePlus device connectivity";
+            description = "Linux client for OPPO, OnePlus, and realme device connectivity";
             homepage = "https://github.com/YuKongA/oplus-connect";
             license = lib.licenses.mit;
             mainProgram = "oplus-connect";
@@ -141,7 +123,6 @@
             packages =
               buildDeps pkgs
               ++ nativeDeps pkgs
-              ++ gstRuntimePlugins pkgs
               ++ [ pkgs.iproute2 ]
               ++ (with rustToolchain pkgs; [
                 cargo
@@ -186,26 +167,6 @@
             pkgs.runCommand "oplus-connect-nixos-module-check" { } ''
               touch "$out"
             '';
-
-          gst-plugins =
-            pkgs.runCommand "oplus-connect-gst-plugins-check"
-              {
-                nativeBuildInputs = [ pkgs.gst_all_1.gstreamer.bin ];
-              }
-              ''
-                export GST_PLUGIN_SYSTEM_PATH_1_0="${lib.makeSearchPath "lib/gstreamer-1.0" (gstRuntimePlugins pkgs)}"
-                export HOME="$TMPDIR"
-                for element in \
-                  webrtcbin appsink appsrc queue capsfilter \
-                  nicesrc nicesink dtlsenc dtlsdec srtpenc srtpdec sctpenc sctpdec \
-                  rtpopusdepay opusdec audioconvert audioresample autoaudiosink \
-                  rtph264depay h264parse rtph265depay h265parse \
-                  pipewiresrc videorate videoconvert videoscale videobox \
-                  x264enc rtph264pay; do
-                  gst-inspect-1.0 "$element" >/dev/null
-                done
-                touch "$out"
-              '';
         }
       );
 

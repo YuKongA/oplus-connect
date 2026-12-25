@@ -183,7 +183,6 @@ struct ZoneBounds {
 }
 
 struct Desktop {
-    left: i64,
     top: i64,
     width: u32,
     height: u32,
@@ -270,7 +269,6 @@ impl Desktop {
             "No configured outer desktop edge is available"
         );
         Ok(Self {
-            left,
             top,
             width,
             height,

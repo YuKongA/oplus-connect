@@ -29,7 +29,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OPLUS Connect uses your local network to discover and connect to nearby OPPO and OnePlus phones and tablets.</string>
+	<string>Discover and connect to OPPO, OnePlus, and realme devices on the local network.</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>OPLUS Connect needs Screen Recording access to mirror your Mac display to your connected tablet.</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

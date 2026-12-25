@@ -30,7 +30,7 @@ let
 in
 {
   options.programs.oplus-connect = {
-    enable = lib.mkEnableOption "OPLUS Connect, a native Linux client for OPPO and OnePlus devices";
+    enable = lib.mkEnableOption "OPLUS Connect, a native Linux client for OPPO, OnePlus, and realme devices";
 
     package = lib.mkOption {
       type = lib.types.package;

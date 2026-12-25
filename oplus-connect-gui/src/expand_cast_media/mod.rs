@@ -1,6 +1,7 @@
 //! WebRTC desktop streaming sender for tablet secondary display.
 use crate::persisted::{BITRATE_MAX, BITRATE_MIN};
 use anyhow::{Context, Result, anyhow};
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::{
     Arc, Mutex,
@@ -9,15 +10,15 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(target_os = "linux")]
-pub use linux::spawn_sender;
-#[cfg(not(target_os = "linux"))]
-pub use macos::spawn_sender;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use engine::spawn_sender;
 
 pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -137,7 +138,9 @@ pub struct SenderConfig {
     /// itself has the tablet's aspect ratio instead of being letterboxed.
     pub capture_width: Option<u32>,
     pub capture_height: Option<u32>,
+    #[cfg(target_os = "linux")]
     pub pipewire_fd: Option<Arc<OwnedFd>>,
+    #[cfg(target_os = "linux")]
     pub pipewire_node: Option<u32>,
 }
 
@@ -153,7 +156,9 @@ impl Default for SenderConfig {
             adaptive_bitrate: true,
             capture_width: None,
             capture_height: None,
+            #[cfg(target_os = "linux")]
             pipewire_fd: None,
+            #[cfg(target_os = "linux")]
             pipewire_node: None,
         }
     }

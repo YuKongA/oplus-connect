@@ -1,6 +1,5 @@
 use crate::i18n::Locale;
-use crate::models::*;
-use crate::state::AppState;
+use crate::state::*;
 use crate::theme::Theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar as KitTitleBar;

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod assets;
 pub mod cast_input;
 pub mod cast_media;
@@ -15,7 +13,6 @@ pub mod kms_capture;
 pub mod kms_input;
 pub mod kms_session;
 pub mod kms_settings;
-pub mod models;
 mod output_geometry;
 mod persisted;
 mod settings;
@@ -23,6 +20,8 @@ pub mod state;
 pub mod theme;
 pub mod tray;
 pub mod views;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod webrtc_net;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -33,8 +32,7 @@ use client::DaemonClient;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use i18n::{Locale, Message};
-use models::*;
-use state::{AppState, CastEvent, CastPhase, CastViewState, DeviceKind};
+use state::*;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1314,8 +1312,7 @@ mod polling_tests {
     use super::{
         DAEMON_MAX_CONSECUTIVE_FAILURES, PollGuard, current_device_snapshot, device_missing,
     };
-    use crate::models::DeviceInfo;
-    use crate::state::AppState;
+    use crate::state::{AppState, DeviceInfo};
     use std::time::{Duration, Instant};
 
     fn device(id: &str, device_type: &str, connected: bool) -> DeviceInfo {
