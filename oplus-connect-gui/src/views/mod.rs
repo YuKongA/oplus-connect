@@ -132,13 +132,22 @@ impl MainContainer {
                         window,
                     )),
             )
-            .when(state.settings_open, |el| {
-                el.children(controls.map(|ctrl| {
-                    settings_view::SettingsView::render(state, ctrl, palette, window, cx)
-                }))
-            })
+            .when(
+                state.ui_transitions.progress("modal:settings") > 0.01,
+                |el| {
+                    let modal_t = state.ui_transitions.progress("modal:settings");
+                    el.children(controls.map(|ctrl| {
+                        settings_view::SettingsView::render(
+                            state, ctrl, modal_t, palette, window, cx,
+                        )
+                    }))
+                },
+            )
             .when_some(toast, |el, msg| {
-                el.child(components::render_feedback_toast(msg, palette))
+                let toast_t = state.ui_transitions.progress("popover:toast");
+                el.when(toast_t > 0.01, |el| {
+                    el.child(components::render_feedback_toast(msg, toast_t, palette))
+                })
             });
 
         #[cfg(not(target_os = "macos"))]

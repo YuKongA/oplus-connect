@@ -18,6 +18,18 @@ use gpui_kit::*;
 const PAGE_SIZE: usize = 4;
 const NODE_WIDTH: f32 = 224.0;
 const HOST_DIAMETER: f32 = 152.0;
+const SCAN_FAB_HOVER_KEY: &str = "hover:scan-fab";
+
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+fn lerp_shadow(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    Hsla {
+        a: lerp(from.a, to.a, t),
+        ..from
+    }
+}
 
 pub struct DeviceDetailView;
 
@@ -40,26 +52,9 @@ impl DeviceDetailView {
         let pager =
             selected_idx.and_then(|idx| Self::render_pager(&hub_devices, idx, locale, palette, cx));
 
-        let scan_button = ui_icon_button(
-            "devices-scan",
-            IconName::RefreshCw,
-            palette.text_secondary,
-            locale.text("devices.scan"),
-            state.discovery_refreshing,
-            palette,
-        )
-        .when(!state.discovery_refreshing, |btn| {
-            btn.on_click(cx.listener(|this, _, _, cx| {
-                this.trigger_device_discovery(cx);
-            }))
+        let tools = div().when_some(pager, |row, pager| {
+            row.child(PageLayout::actions().ml_auto().child(pager))
         });
-
-        let tools = div().child(
-            PageLayout::actions()
-                .ml_auto()
-                .when_some(pager, |row, pager| row.child(pager))
-                .child(scan_button),
-        );
 
         let page = layout
             .page(locale.text("devices.title"), palette, tools)
@@ -128,6 +123,85 @@ impl DeviceDetailView {
                 )
             })
             .child(page)
+            .child(Self::render_scan_fab(state, locale, palette, cx))
+    }
+
+    fn render_scan_fab(
+        state: &AppState,
+        locale: Locale,
+        palette: ThemePalette,
+        cx: &mut Context<crate::RootView>,
+    ) -> Stateful<Div> {
+        let refreshing = state.discovery_refreshing;
+        let hover_t = state.ui_transitions.progress(SCAN_FAB_HOVER_KEY);
+        let label = SharedString::from(locale.text(if refreshing {
+            "devices.scanning"
+        } else {
+            "devices.scan"
+        }));
+        let icon_color = if refreshing {
+            palette.accent
+        } else {
+            palette.text_secondary
+        };
+
+        div()
+            .id("devices-scan-fab")
+            .occlude()
+            .absolute()
+            .right(px(20.0))
+            .bottom(px(20.0))
+            .size(px(40.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.elevated_bg.opacity(lerp(0.95, 1.0, hover_t)))
+            .shadow(vec![
+                BoxShadow {
+                    color: lerp_shadow(palette.shadow_sm, palette.shadow_md, hover_t * 0.5),
+                    blur_radius: px(lerp(4.0, 6.0, hover_t)),
+                    spread_radius: px(0.0),
+                    offset: point(px(0.0), px(lerp(1.0, 2.0, hover_t))),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: lerp_shadow(palette.shadow_md, palette.shadow_lg, hover_t),
+                    blur_radius: px(lerp(16.0, 22.0, hover_t)),
+                    spread_radius: px(lerp(-2.0, -1.0, hover_t)),
+                    offset: point(px(0.0), px(lerp(6.0, 9.0, hover_t))),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: palette.accent.opacity(if refreshing { 0.18 } else { 0.0 }),
+                    blur_radius: px(14.0),
+                    spread_radius: px(0.0),
+                    offset: point(px(0.0), px(0.0)),
+                    inset: false,
+                },
+            ])
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.state.ui_transitions.set_hovered(
+                    SCAN_FAB_HOVER_KEY,
+                    *hovered,
+                    std::time::Instant::now(),
+                ) {
+                    cx.notify();
+                }
+            }))
+            .when(refreshing, |el| el.opacity(0.75))
+            .when(!refreshing, |el| {
+                el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_device_discovery(cx);
+                }))
+            })
+            .child(
+                Icon::new(IconName::RefreshCw)
+                    .size(px(17.0))
+                    .text_color(icon_color),
+            )
     }
 
     fn resolve_selected_index(state: &AppState, devices: &[HubDevice]) -> Option<usize> {
@@ -261,17 +335,22 @@ impl DeviceDetailView {
                 let (cx_rel, cy_rel, toolbar_above) = Self::peer_position(slot, page_devices.len());
                 let click_id = device.device_id.clone();
 
-                let picture = Self::bubble(diameter, is_selected, palette)
+                let upper_id = device.device_id.to_ascii_uppercase();
+                let hover_key = format!("hover:orb-{upper_id}");
+                let hover_t = state.ui_transitions.progress(&hover_key);
+                let picture = Self::bubble(diameter, is_selected, hover_t, palette)
                     .id(SharedString::from(format!("hub-peer-{}", device.device_id)))
                     .occlude()
                     .cursor_pointer()
-                    .hover(move |s| {
-                        s.border_color(palette.accent.opacity(if is_selected {
-                            0.92
-                        } else {
-                            0.45
-                        }))
-                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if this.state.ui_transitions.set_hovered(
+                            &hover_key,
+                            *hovered,
+                            std::time::Instant::now(),
+                        ) {
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let same = this
                             .state
@@ -327,13 +406,17 @@ impl DeviceDetailView {
                 };
                 let status_color = status_dot.unwrap_or(palette.text_secondary);
 
-                let toolbar = expanded.then(|| {
+                let toolbar_key = format!("toolbar:{upper_id}");
+                let toolbar_t = state.ui_transitions.progress(&toolbar_key);
+                let toolbar = (toolbar_t > 0.01).then(|| {
                     Self::render_device_toolbar(
                         hub,
                         state,
                         kms,
                         expand_cast,
                         waiting,
+                        expanded,
+                        toolbar_t,
                         locale,
                         palette,
                         cx,
@@ -375,9 +458,11 @@ impl DeviceDetailView {
                             .child(div().truncate().child(status_label)),
                     )
                     .when_some(toolbar, |node, bar| {
-                        node.child(
-                            bar.when(toolbar_above, |b| b.absolute().top(px(-72.0)).mt(px(0.0))),
-                        )
+                        node.child(bar.when(toolbar_above, |b| {
+                            b.absolute()
+                                .top(px(lerp(-64.0, -72.0, toolbar_t)))
+                                .mt(px(0.0))
+                        }))
                     })
             }))
     }
@@ -395,9 +480,40 @@ impl DeviceDetailView {
             .items_center()
     }
 
-    fn bubble(diameter: f32, active: bool, palette: ThemePalette) -> Div {
-        let base = palette.elevated_bg;
+    fn bubble_shadows(active: bool, hover_t: f32, palette: ThemePalette) -> Vec<BoxShadow> {
         let rim = white().opacity(if palette.is_dark { 0.16 } else { 0.88 });
+        let glow_alpha = if active {
+            lerp(0.22, 0.30, hover_t)
+        } else {
+            lerp(0.0, 0.14, hover_t)
+        };
+        vec![
+            BoxShadow {
+                color: rim.opacity(0.75),
+                blur_radius: px(14.0),
+                spread_radius: px(1.0),
+                offset: point(px(0.0), px(-4.0)),
+                inset: true,
+            },
+            BoxShadow {
+                color: lerp_shadow(palette.shadow_sm, palette.shadow_md, hover_t),
+                blur_radius: px(lerp(24.0, 29.0, hover_t)),
+                spread_radius: px(-4.0),
+                offset: point(px(0.0), px(lerp(9.0, 11.5, hover_t))),
+                inset: false,
+            },
+            BoxShadow {
+                color: palette.accent.opacity(glow_alpha),
+                blur_radius: px(20.0),
+                spread_radius: px(1.0),
+                offset: point(px(0.0), px(0.0)),
+                inset: false,
+            },
+        ]
+    }
+
+    fn bubble(diameter: f32, active: bool, hover_t: f32, palette: ThemePalette) -> Div {
+        let base = palette.elevated_bg;
         div()
             .size(px(diameter))
             .flex_shrink_0()
@@ -405,46 +521,18 @@ impl DeviceDetailView {
             .items_center()
             .justify_center()
             .rounded_full()
-            .border_1()
-            .border_color(if active {
-                palette.accent.opacity(0.80)
-            } else {
-                rim
-            })
             .bg(linear_gradient(
                 145.0,
                 linear_color_stop(base.opacity(0.96), 0.0),
                 linear_color_stop(base.opacity(if active { 0.78 } else { 0.44 }), 0.85),
             ))
-            .shadow(vec![
-                BoxShadow {
-                    color: rim.opacity(0.75),
-                    blur_radius: px(14.0),
-                    spread_radius: px(1.0),
-                    offset: point(px(0.0), px(-4.0)),
-                    inset: true,
-                },
-                BoxShadow {
-                    color: palette.shadow_sm,
-                    blur_radius: px(24.0),
-                    spread_radius: px(-4.0),
-                    offset: point(px(0.0), px(9.0)),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: palette.accent.opacity(if active { 0.20 } else { 0.0 }),
-                    blur_radius: px(18.0),
-                    spread_radius: px(1.0),
-                    offset: point(px(0.0), px(0.0)),
-                    inset: false,
-                },
-            ])
+            .shadow(Self::bubble_shadows(active, hover_t, palette))
     }
 
     fn render_host_node(locale: Locale, palette: ThemePalette) -> Div {
         Self::positioned(0.5, 0.5, HOST_DIAMETER + 40.0, HOST_DIAMETER)
             .child(
-                Self::bubble(HOST_DIAMETER, false, palette)
+                Self::bubble(HOST_DIAMETER, false, 0.0, palette)
                     .child(super::device_artwork("devices/pc.svg", px(78.0))),
             )
             .child(
@@ -468,6 +556,8 @@ impl DeviceDetailView {
         kms: &KmsViewState,
         expand_cast: &ExpandCastViewState,
         waiting: bool,
+        interactive: bool,
+        progress: f32,
         locale: Locale,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
@@ -551,7 +641,7 @@ impl DeviceDetailView {
                         disabled,
                         compact,
                     )
-                    .when(!disabled, |el| {
+                    .when(interactive && !disabled, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.cast.active() {
                                 this.stop_cast(cx);
@@ -596,7 +686,7 @@ impl DeviceDetailView {
                         disabled,
                         compact,
                     )
-                    .when(!disabled, |el| {
+                    .when(interactive && !disabled, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             if this.kms.active() {
                                 this.stop_kms(cx);
@@ -632,7 +722,7 @@ impl DeviceDetailView {
                             disabled,
                             compact,
                         )
-                        .when(!disabled, |el| {
+                        .when(interactive && !disabled, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_expand_cast(cx);
                             }))
@@ -653,7 +743,7 @@ impl DeviceDetailView {
                                 disabled,
                                 compact,
                             )
-                            .when(!disabled, |el| {
+                            .when(interactive && !disabled, |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_expand_cast(ext_id.clone(), 1, cx);
                                 }))
@@ -671,7 +761,7 @@ impl DeviceDetailView {
                             disabled,
                             compact,
                         )
-                        .when(!disabled, |el| {
+                        .when(interactive && !disabled, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_expand_cast(mirror_id.clone(), 2, cx);
                             }))
@@ -693,7 +783,7 @@ impl DeviceDetailView {
                     !send_ready,
                     compact,
                 )
-                .when(send_ready, |el| {
+                .when(interactive && send_ready, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         this.state.file_transfer_target = Some(send_id.clone());
                         this.pick_and_send_files(send_id.clone(), false, cx);
@@ -713,34 +803,36 @@ impl DeviceDetailView {
                     false,
                     compact,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.state.cast.device_id == disconnect_id {
-                        this.stop_cast(cx);
-                    }
-                    if this.kms.device_id == disconnect_id {
-                        this.stop_kms(cx);
-                    }
-                    if this.expand_cast.device_id == disconnect_id {
-                        this.stop_expand_cast(cx);
-                    }
-                    let device_id = disconnect_id.clone();
-                    cx.spawn(async move |this, app| {
-                        let client = DaemonClient::new();
-                        let result = app
-                            .background_executor()
-                            .spawn(async move { client.disconnect_device(&device_id).await })
-                            .await;
-                        let _ = this.update(app, |view, cx| {
-                            view.state.set_toast(if result.is_ok() {
-                                "devices.disconnecting"
-                            } else {
-                                "devices.disconnect_failed"
+                .when(interactive, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.cast.device_id == disconnect_id {
+                            this.stop_cast(cx);
+                        }
+                        if this.kms.device_id == disconnect_id {
+                            this.stop_kms(cx);
+                        }
+                        if this.expand_cast.device_id == disconnect_id {
+                            this.stop_expand_cast(cx);
+                        }
+                        let device_id = disconnect_id.clone();
+                        cx.spawn(async move |this, app| {
+                            let client = DaemonClient::new();
+                            let result = app
+                                .background_executor()
+                                .spawn(async move { client.disconnect_device(&device_id).await })
+                                .await;
+                            let _ = this.update(app, |view, cx| {
+                                view.state.set_toast(if result.is_ok() {
+                                    "devices.disconnecting"
+                                } else {
+                                    "devices.disconnect_failed"
+                                });
+                                cx.notify();
                             });
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }))
+                        })
+                        .detach();
+                    }))
+                })
                 .into_any_element(),
             );
         } else {
@@ -780,7 +872,7 @@ impl DeviceDetailView {
                 .when_some(missing_hint, |el, hint| {
                     el.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 })
-                .when(!connect_disabled, |el| {
+                .when(interactive && !connect_disabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         let Some(addr) = address_owned.clone() else {
                             return;
@@ -824,29 +916,34 @@ impl DeviceDetailView {
                         false,
                         false,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.forget_device(forget_id.clone(), cx);
-                    }))
+                    .when(interactive, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.forget_device(forget_id.clone(), cx);
+                        }))
+                    })
                     .into_any_element(),
                 );
             }
         }
 
         div()
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .flex_shrink_0()
-            .mt(px(10.0))
+            .mt(px(lerp(2.0, 10.0, progress)))
             .p(px(6.0))
+            .opacity(progress)
             .bg(palette.elevated_bg.opacity(0.96))
             .rounded(px(RADIUS_DIALOG))
             .shadow(vec![BoxShadow {
-                color: palette.shadow_md,
+                color: palette.shadow_md.opacity(progress),
                 blur_radius: px(18.0),
                 spread_radius: px(-2.0),
                 offset: point(px(0.0), px(6.0)),
                 inset: false,
             }])
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |el| {
+                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .flex()
             .items_center()
             .children(items)

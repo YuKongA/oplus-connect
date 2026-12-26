@@ -341,6 +341,23 @@ impl AppState {
         items
     }
 
+    /// Resolves the active device ID in the Devices hub (matching
+    /// `DeviceDetailView::resolve_selected_index`).
+    pub(crate) fn resolved_hub_device_id(&self) -> Option<String> {
+        let hub = self.hub_devices();
+        if let Some(selected_id) = self.selected_device_id.as_deref()
+            && let Some(found) = hub
+                .iter()
+                .find(|d| d.device.device_id.eq_ignore_ascii_case(selected_id))
+        {
+            return Some(found.device.device_id.to_ascii_uppercase());
+        }
+        hub.iter()
+            .find(|d| d.device.is_connected)
+            .or_else(|| hub.first())
+            .map(|d| d.device.device_id.to_ascii_uppercase())
+    }
+
     fn sort_known_devices(&mut self) {
         self.known_devices.sort_by(|left, right| {
             right

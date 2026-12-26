@@ -124,6 +124,7 @@ pub struct RootView {
     focus_handle: FocusHandle,
     approval_modal: views::confirm_modal::ConfirmModal,
     active_toast: Option<(u64, Message)>,
+    last_toast: Option<Message>,
     toast_generation: u64,
     toast_task: Option<Task<()>>,
     pub kms: kms_session::KmsViewState,
@@ -234,6 +235,7 @@ impl RootView {
             focus_handle: cx.focus_handle(),
             approval_modal: Default::default(),
             active_toast: None,
+            last_toast: None,
             toast_generation: 0,
             toast_task: None,
             kms: kms_session::KmsViewState::default(),
@@ -1664,6 +1666,7 @@ impl Render for RootView {
         if let Some(message) = self.state.toast_message.take() {
             self.toast_generation = self.toast_generation.wrapping_add(1);
             let generation = self.toast_generation;
+            self.last_toast = Some(message.clone());
             self.active_toast = Some((generation, message));
             let executor = cx.background_executor().clone();
             self.toast_task = Some(cx.spawn(async move |this, app| {
@@ -1680,10 +1683,89 @@ impl Render for RootView {
                 });
             }));
         }
+
+        let now = Instant::now();
+        let active_toolbar = if self.state.active_tab == NavTab::DeviceDetail
+            && !self.state.device_actions_collapsed
+        {
+            self.state
+                .resolved_hub_device_id()
+                .map(|id| format!("toolbar:{id}"))
+        } else {
+            None
+        };
+        self.state.ui_transitions.sync_exclusive_prefix(
+            "toolbar:",
+            active_toolbar.as_deref(),
+            TransitionSpeed::Popover,
+            now,
+        );
+        self.state.ui_transitions.set_target(
+            "modal:settings",
+            self.state.settings_open,
+            TransitionSpeed::Modal,
+            now,
+        );
+        let lang_open = self.state.settings_open
+            && self.state.language_menu_open
+            && self.state.settings_tab == SettingsTab::General;
+        self.state.ui_transitions.set_target(
+            "popover:settings-lang",
+            lang_open,
+            TransitionSpeed::Popover,
+            now,
+        );
+        self.state.ui_transitions.set_target(
+            "modal:approval",
+            self.state.connection_request.is_some()
+                && !gpui_kit::component::WindowExt::has_active_dialog(window, cx),
+            TransitionSpeed::Modal,
+            now,
+        );
+        self.state.ui_transitions.set_target(
+            "popover:toast",
+            self.active_toast.is_some(),
+            TransitionSpeed::Popover,
+            now,
+        );
+        if self.state.active_tab != NavTab::DeviceDetail || self.state.settings_open {
+            self.state.ui_transitions.clear_prefix("hover:");
+        }
+        let adaptive = self
+            .settings_writer
+            .desired_tablet(self.state.expand_cast_settings)
+            .adaptive_bitrate;
+        self.state
+            .switch_springs
+            .sync_checked("toggle-cast-input", self.state.cast_input, now);
+        self.state
+            .switch_springs
+            .sync_checked("toggle-cast-audio", self.state.cast_audio, now);
+        self.state
+            .switch_springs
+            .sync_checked("toggle-expand-cast-adaptive", adaptive, now);
+        if !self.state.settings_open {
+            self.state.switch_springs.release_interactions(now);
+        }
+        let animating = self.state.ui_transitions.step(now) | self.state.switch_springs.step(now);
+        if animating {
+            window.request_animation_frame();
+        }
+        if self.active_toast.is_none()
+            && self.state.ui_transitions.progress("popover:toast") <= 0.01
+        {
+            self.last_toast = None;
+        }
+
         self.prepare_settings_controls(window, cx);
-        let approval =
-            self.approval_modal
-                .render(self.state.connection_request.as_ref(), palette, window, cx);
+        let approval_t = self.state.ui_transitions.progress("modal:approval");
+        let approval = self.approval_modal.render(
+            self.state.connection_request.as_ref(),
+            approval_t,
+            palette,
+            window,
+            cx,
+        );
         let direction = self.desired_direction();
         let language = self.desired_language(cx);
         let controls = self.settings_window.as_ref().map(|s| {
@@ -1698,7 +1780,9 @@ impl Render for RootView {
         let toast = self
             .active_toast
             .as_ref()
-            .map(|(_, msg)| msg.render(locale))
+            .map(|(_, msg)| msg)
+            .or(self.last_toast.as_ref())
+            .map(|msg| msg.render(locale))
             .filter(|s| !s.is_empty());
 
         div()

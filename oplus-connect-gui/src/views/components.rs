@@ -635,25 +635,45 @@ pub fn ui_section_label(title: impl Into<SharedString>, palette: ThemePalette) -
         .child(title.into())
 }
 
-pub fn ui_switch_track(checked: bool, palette: ThemePalette) -> Div {
+fn blend_srgb(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let a: Rgba = from.into();
+    let b: Rgba = to.into();
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+    .into()
+}
+
+pub fn ui_switch_track(visual: crate::state::SwitchVisual, palette: ThemePalette) -> Div {
+    const TRACK_W: f32 = 40.0;
+    const TRACK_H: f32 = 22.0;
+    const THUMB_BASE: f32 = 16.0;
+    const THUMB_START: f32 = 3.0;
+    const THUMB_TRAVEL: f32 = TRACK_W - THUMB_BASE - THUMB_START * 2.0;
+
+    let thumb_size = (THUMB_BASE * visual.scale).clamp(12.0, TRACK_H - 1.5);
+    let thumb_left = THUMB_START + visual.position * THUMB_TRAVEL - (thumb_size - THUMB_BASE) * 0.5;
+    let thumb_top = (TRACK_H - thumb_size) * 0.5;
+    let track_bg = blend_srgb(palette.switch_off_bg, palette.accent_solid, visual.color_t);
+
     div()
-        .w(px(38.0))
-        .h(px(22.0))
+        .relative()
+        .w(px(TRACK_W))
+        .h(px(TRACK_H))
         .flex_shrink_0()
-        .p(px(2.5))
         .rounded_full()
-        .bg(if checked {
-            palette.accent_solid
-        } else {
-            palette.switch_off_bg
-        })
-        .flex()
-        .items_center()
-        .when(checked, |s| s.justify_end())
-        .when(!checked, |s| s.justify_start())
+        .overflow_hidden()
+        .bg(track_bg)
         .child(
             div()
-                .size(px(17.0))
+                .absolute()
+                .left(px(thumb_left))
+                .top(px(thumb_top))
+                .size(px(thumb_size))
                 .rounded_full()
                 .bg(white())
                 .shadow(vec![BoxShadow {
@@ -666,18 +686,21 @@ pub fn ui_switch_track(checked: bool, palette: ThemePalette) -> Div {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ui_switch_row(
-    id: impl Into<ElementId>,
+    id: &'static str,
     title: impl Into<SharedString>,
     subtitle: Option<&'static str>,
     checked: bool,
+    visual: crate::state::SwitchVisual,
     last: bool,
     palette: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &mut Context<crate::RootView>,
+    on_click: impl Fn(&mut crate::RootView, &ClickEvent, &mut Window, &mut Context<crate::RootView>)
+    + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .group("settings-switch")
         .w_full()
         .py(px(10.0))
         .min_h(px(46.0))
@@ -685,7 +708,48 @@ pub fn ui_switch_row(
             row.border_b_1().border_color(palette.surface_hover)
         })
         .cursor_pointer()
-        .on_click(on_click)
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if this.state.switch_springs.set_hovered(
+                id,
+                checked,
+                *hovered,
+                std::time::Instant::now(),
+            ) {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                if this.state.switch_springs.set_pressed(
+                    id,
+                    checked,
+                    true,
+                    std::time::Instant::now(),
+                ) {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                if this.state.switch_springs.set_pressed(
+                    id,
+                    checked,
+                    false,
+                    std::time::Instant::now(),
+                ) {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_click(cx.listener(move |this, event, window, cx| {
+            this.state
+                .switch_springs
+                .set_pressed(id, checked, false, std::time::Instant::now());
+            on_click(this, event, window, cx);
+        }))
         .flex()
         .items_center()
         .justify_between()
@@ -712,15 +776,7 @@ pub fn ui_switch_row(
                     )
                 }),
         )
-        .child(
-            ui_switch_track(checked, palette).group_hover("settings-switch", move |s| {
-                s.bg(if checked {
-                    palette.accent_hover
-                } else {
-                    palette.switch_off_bg.blend(palette.selection_overlay)
-                })
-            }),
-        )
+        .child(ui_switch_track(visual, palette))
 }
 
 pub fn ui_control_row(
@@ -1071,14 +1127,19 @@ pub fn ui_popover_menu_row(
 
 // ── Floating feedback toast pill ────────────────────────────────────────────
 
-pub fn render_feedback_toast(msg: SharedString, palette: ThemePalette) -> Stateful<Div> {
+pub fn render_feedback_toast(
+    msg: SharedString,
+    progress: f32,
+    palette: ThemePalette,
+) -> Stateful<Div> {
     div()
         .id("workspace-feedback-toast")
         .absolute()
-        .bottom(px(22.0))
+        .bottom(px(14.0 + 8.0 * progress))
         .left_0()
         .right_0()
         .px(px(24.0))
+        .opacity(progress)
         .flex()
         .justify_center()
         .child(
@@ -1089,7 +1150,7 @@ pub fn render_feedback_toast(msg: SharedString, palette: ThemePalette) -> Statef
                 .rounded_full()
                 .bg(palette.toast_bg)
                 .shadow(vec![BoxShadow {
-                    color: palette.shadow_lg,
+                    color: palette.shadow_lg.opacity(progress),
                     blur_radius: px(14.0),
                     spread_radius: px(0.0),
                     offset: point(px(0.0), px(4.0)),

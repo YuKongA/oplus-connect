@@ -24,13 +24,24 @@ impl SettingsView {
     pub fn render(
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
+        progress: f32,
         palette: ThemePalette,
         window: &mut Window,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
         let active_tab = state.settings_tab;
-        let panel = Self::render_panel(state, controls, active_tab, locale, palette, cx);
+        let interactive = state.settings_open;
+        let panel = Self::render_panel(
+            state,
+            controls,
+            active_tab,
+            progress,
+            interactive,
+            locale,
+            palette,
+            cx,
+        );
 
         let top_strip = {
             let strip = div()
@@ -42,9 +53,11 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .justify_end()
-                .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                    cx.stop_propagation();
-                    window.show_window_menu(e.position);
+                .when(interactive, |el| {
+                    el.on_mouse_down(MouseButton::Right, |e, window, cx| {
+                        cx.stop_propagation();
+                        window.show_window_menu(e.position);
+                    })
                 });
             #[cfg(target_os = "macos")]
             let strip = strip.pl(px(88.0));
@@ -53,17 +66,20 @@ impl SettingsView {
                 .child(ui_window_controls("settings-win", palette, window))
         };
 
-        let language_menu_open = state.language_menu_open && active_tab == SettingsTab::General;
+        let language_menu_open =
+            interactive && state.language_menu_open && active_tab == SettingsTab::General;
 
         div()
             .id("settings-modal-backdrop")
-            .occlude()
+            .when(interactive, |el| el.occlude())
             .absolute()
             .inset_0()
-            .bg(palette.scrim_light)
+            .bg(palette.scrim_light.opacity(progress))
             .flex()
             .flex_col()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .when(interactive, |el| {
+                el.on_scroll(|_, _, cx| cx.stop_propagation())
+            })
             .child(top_strip)
             .child(
                 div()
@@ -77,12 +93,14 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.close_settings(window, cx);
-                        }),
-                    )
+                    .when(interactive, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_settings(window, cx);
+                            }),
+                        )
+                    })
                     .child(panel),
             )
             .when(language_menu_open, |root| {
@@ -99,10 +117,13 @@ impl SettingsView {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_panel(
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         active_tab: SettingsTab,
+        progress: f32,
+        interactive: bool,
         locale: Locale,
         palette: ThemePalette,
         cx: &mut Context<RootView>,
@@ -147,7 +168,9 @@ impl SettingsView {
 
         div()
             .id("settings-modal-card")
-            .occlude()
+            .when(interactive, |el| el.occlude())
+            .mt(px((1.0 - progress) * 12.0))
+            .opacity(progress)
             .w(px(664.0))
             .max_w_full()
             .h(px(472.0))
@@ -159,15 +182,17 @@ impl SettingsView {
                 palette.card_bg
             })
             .shadow(vec![BoxShadow {
-                color: palette.shadow_lg,
+                color: palette.shadow_lg.opacity(progress),
                 blur_radius: px(24.0),
                 spread_radius: px(0.0),
                 offset: point(px(0.0), px(6.0)),
                 inset: false,
             }])
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |el| {
+                el.on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            })
             .flex()
             .overflow_hidden()
             .child(Self::render_sidebar(active_tab, locale, palette, cx))
@@ -333,6 +358,7 @@ impl SettingsView {
             .map(|(_, key)| locale.text(key))
             .unwrap_or_else(|| locale.text("settings.language.system"));
         let open = state.language_menu_open;
+        let lang_t = state.ui_transitions.progress("popover:settings-lang");
 
         let language_dropdown = div()
             .relative()
@@ -369,12 +395,13 @@ impl SettingsView {
                         .text_color(palette.text_secondary),
                     ),
             )
-            .when(open, |el| {
+            .when(lang_t > 0.01, |el| {
                 let mut menu = ui_popover_surface("settings-lang-menu", palette)
                     .absolute()
-                    .top(px(36.0))
+                    .top(px(30.0 + 6.0 * lang_t))
                     .right_0()
-                    .w(px(148.0));
+                    .w(px(148.0))
+                    .opacity(lang_t);
                 for (idx, (pref, key)) in lang_options.into_iter().enumerate() {
                     menu = menu.child(ui_popover_menu_row(
                         ("settings-lang-opt", idx),
@@ -382,6 +409,9 @@ impl SettingsView {
                         current_lang == pref,
                         palette,
                         cx.listener(move |this, _, _, cx| {
+                            if !this.state.language_menu_open {
+                                return;
+                            }
                             this.state.language_menu_open = false;
                             this.set_language_preference(pref, cx);
                             cx.notify();
@@ -474,9 +504,13 @@ impl SettingsView {
                                 locale.text("settings.cast.input"),
                                 Some(locale.text("settings.cast.input_description")),
                                 state.cast_input,
+                                state
+                                    .switch_springs
+                                    .visual("toggle-cast-input", state.cast_input),
                                 false,
                                 palette,
-                                cx.listener(|this, _, _, cx| {
+                                cx,
+                                |this, _, _, cx| {
                                     let next = !this.state.cast_input;
                                     this.set_cast_input(next, cx);
                                     this.state.set_toast(if next {
@@ -485,16 +519,20 @@ impl SettingsView {
                                         "settings.feedback.input_off"
                                     });
                                     cx.notify();
-                                }),
+                                },
                             ))
                             .child(ui_switch_row(
                                 "toggle-cast-audio",
                                 locale.text("settings.cast.audio"),
                                 Some(locale.text("settings.cast.audio_description")),
                                 state.cast_audio,
+                                state
+                                    .switch_springs
+                                    .visual("toggle-cast-audio", state.cast_audio),
                                 false,
                                 palette,
-                                cx.listener(|this, _, _, cx| {
+                                cx,
+                                |this, _, _, cx| {
                                     let next = !this.state.cast_audio;
                                     this.set_cast_audio(next);
                                     this.state.set_toast(if next {
@@ -503,7 +541,7 @@ impl SettingsView {
                                         "settings.feedback.audio_off"
                                     });
                                     cx.notify();
-                                }),
+                                },
                             ))
                             .child(ui_control_row(
                                 locale.text("settings.cast.codec"),
@@ -574,15 +612,19 @@ impl SettingsView {
                                 locale.text("settings.tablet.adaptive"),
                                 Some(locale.text("settings.tablet.adaptive_description")),
                                 controls.adaptive,
+                                state
+                                    .switch_springs
+                                    .visual("toggle-expand-cast-adaptive", controls.adaptive),
                                 true,
                                 palette,
-                                cx.listener(|this, _, _, cx| {
+                                cx,
+                                |this, _, _, cx| {
                                     let current = this
                                         .settings_writer
                                         .desired_tablet(this.state.expand_cast_settings)
                                         .adaptive_bitrate;
                                     this.update_expand_cast_adaptive(!current, cx);
-                                }),
+                                },
                             ))
                             .children(controls.validation.into_iter().flatten().map(|message| {
                                 div()
