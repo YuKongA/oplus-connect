@@ -18,7 +18,14 @@ pub enum NavTab {
     FileTransfer,
     Clipboard,
     Notifications,
-    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Sharing,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +338,16 @@ pub struct AppState {
     notification_list: HistoryList,
     pub connection_request: Option<PendingApproval>,
     pub active_tab: NavTab,
-    // Consumed once by RootView for the Kit notification stack.
+    /// Orthogonal modal overlay state — opening Settings never overwrites `active_tab`.
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub language_menu_open: bool,
+    /// Selected device bubble in the Devices hub.
+    pub selected_device_id: Option<String>,
+    pub device_actions_collapsed: bool,
+    /// Inline two-step confirmation key (e.g. clear clipboard/notifications).
+    pub confirm_action: Option<&'static str>,
+    // Consumed once by RootView for the floating pill toast.
     pub toast_message: Option<Message>,
 
     pub daemon_running: bool,
@@ -377,6 +393,12 @@ impl AppState {
             notification_list: HistoryList::default(),
             connection_request: None,
             active_tab: NavTab::DeviceDetail,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            language_menu_open: false,
+            selected_device_id: None,
+            device_actions_collapsed: false,
+            confirm_action: None,
             toast_message: None,
             daemon_running: false,
             daemon_starting: false,
@@ -395,6 +417,26 @@ impl AppState {
 
     pub fn set_toast(&mut self, message: impl Into<Message>) {
         self.toast_message = Some(message.into());
+    }
+
+    /// Two-step inline confirmation: first click arms the key and returns
+    /// `false`; a second click on the same key disarms and returns `true`.
+    pub fn request_confirm(&mut self, key: &'static str) -> bool {
+        if self.confirm_action == Some(key) {
+            self.confirm_action = None;
+            true
+        } else {
+            self.confirm_action = Some(key);
+            false
+        }
+    }
+
+    pub fn is_confirming(&self, key: &'static str) -> bool {
+        self.confirm_action == Some(key)
+    }
+
+    pub fn clear_confirm(&mut self) {
+        self.confirm_action = None;
     }
 
     pub(crate) fn take_pending_connect(&mut self, device_id: &str) -> bool {

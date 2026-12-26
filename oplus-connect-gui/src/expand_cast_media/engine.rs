@@ -34,7 +34,7 @@ const IDLE_REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) struct EncodedFrame {
     pub(crate) annex_b: Vec<u8>,
     pub(crate) pts_90khz: i64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) is_keyframe: bool,
 }
 

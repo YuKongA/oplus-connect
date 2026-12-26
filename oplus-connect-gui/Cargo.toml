@@ -107,7 +107,9 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
 ] }
 objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
     "NSButton",
+    "NSColor",
     "NSControl",
     "NSImage",
     "NSMenu",
@@ -117,6 +119,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSWindow",
     "objc2-core-foundation",
 ] }
 objc2-screen-capture-kit = { version = "0.3", features = [

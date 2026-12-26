@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120" viewBox="0 0 1200 900">
+  <defs>
+    <radialGradient id="sky-primary" cx="44%" cy="52%" r="65%">
+      <stop offset="0%" stop-color="#6ba3ff" stop-opacity="0.38"/>
+      <stop offset="60%" stop-color="#87bfff" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#9ed5ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sky-secondary" cx="92%" cy="74%" r="58%">
+      <stop offset="0%" stop-color="#a297ff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#bcadff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sky-accent" cx="8%" cy="94%" r="60%">
+      <stop offset="0%" stop-color="#5adbf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8de9ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="900" fill="url(#sky-primary)"/>
+  <rect width="1200" height="900" fill="url(#sky-secondary)"/>
+  <rect width="1200" height="900" fill="url(#sky-accent)"/>
+</svg>

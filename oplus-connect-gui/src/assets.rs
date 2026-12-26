@@ -19,12 +19,14 @@ icon_assets!(
         FolderUp,
         Image,
         ImageUp,
+        Keyboard,
         Monitor,
         QrCode,
         Smartphone,
         Tablet,
         Trash,
         Upload,
+        Wifi,
         X
     ]
 );
@@ -105,6 +107,7 @@ impl AssetSource for LocalAssets {
             "devices/phone.svg" => include_bytes!("../assets/devices/phone.svg"),
             "devices/pad.svg" => include_bytes!("../assets/devices/pad.svg"),
             "devices/pc.svg" => include_bytes!("../assets/devices/pc.svg"),
+            "devices/ambient_glow.svg" => include_bytes!("../assets/devices/ambient_glow.svg"),
             _ => &[],
         };
         if !device_icon.is_empty() {
@@ -227,6 +230,16 @@ mod tests {
             "icons/folder-up.svg",
             "icons/image.svg",
             "icons/image-up.svg",
+            "icons/keyboard.svg",
+            "icons/wifi.svg",
+            "icons/chevron-left.svg",
+            "icons/chevron-right.svg",
+            "icons/chevron-down.svg",
+            "icons/chevron-up.svg",
+            "icons/check.svg",
+            "icons/minus.svg",
+            "icons/maximize.svg",
+            "devices/ambient_glow.svg",
         ] {
             let loaded = assets.load(path).expect("asset load");
             assert!(loaded.is_some(), "missing kit icon {path}");

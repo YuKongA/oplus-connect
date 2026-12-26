@@ -3,6 +3,26 @@ settings:
   title:
     en: "Settings"
     zh-CN: "设置"
+  tab:
+    general:
+      en: "General"
+      zh-CN: "通用"
+    sharing:
+      en: "Sharing"
+      zh-CN: "投屏与共享"
+  theme:
+    title:
+      en: "Appearance"
+      zh-CN: "外观"
+    system:
+      en: "System"
+      zh-CN: "跟随系统"
+    light:
+      en: "Light"
+      zh-CN: "浅色"
+    dark:
+      en: "Dark"
+      zh-CN: "深色"
   options:
     en: "Options"
     zh-CN: "选项"

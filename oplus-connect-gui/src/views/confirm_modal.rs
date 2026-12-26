@@ -3,10 +3,15 @@ use crate::client::DaemonClient;
 use crate::diagnostic;
 use crate::i18n::Locale;
 use crate::state::{ConnectionRequest, PendingApproval};
-use crate::theme::Theme;
+use crate::theme::ThemePalette;
+use crate::views::components::{
+    FONT_BODY_COMPACT, RADIUS_DIALOG, UiButtonSize, UiButtonVariant, ui_button, ui_grouped_card,
+    ui_icon_button, ui_kv_row,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Dialog, DialogPopup};
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, WindowExt};
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::rc::Rc;
 
@@ -35,6 +40,7 @@ impl ConfirmModal {
     pub(crate) fn render(
         &mut self,
         pending: Option<&PendingApproval>,
+        palette: ThemePalette,
         window: &mut Window,
         cx: &mut Context<RootView>,
     ) -> Option<AnyElement> {
@@ -84,90 +90,137 @@ impl ConfirmModal {
         let popup = DialogPopup::new()
             .w(px(420.).min(viewport.width))
             .max_h(viewport.height)
-            .rounded_lg()
-            .bg(Theme::bg_modal())
-            .border_1()
-            .border_color(Theme::border_card())
+            .rounded(px(RADIUS_DIALOG))
+            .bg(if palette.is_dark {
+                palette.bg_canvas
+            } else {
+                palette.card_bg
+            })
+            .shadow(vec![BoxShadow {
+                color: palette.shadow_lg,
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(8.0)),
+                inset: false,
+            }])
             .child(
                 div()
                     .id("approval-content")
                     .max_h(viewport.height)
                     .overflow_y_scroll()
-                    .p_5()
+                    .p(px(20.0))
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(px(14.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_lg()
-                                    .text_color(Theme::text_primary())
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
                                     .child(title),
                             )
                             .child(
-                                Button::new("dismiss-connection")
-                                    .ghost()
-                                    .label(locale.text("approval.close"))
-                                    .disabled(pending.responding)
-                                    .on_click(respond(Decision::Dismiss)),
+                                ui_icon_button(
+                                    "dismiss-connection",
+                                    IconName::X,
+                                    palette.text_secondary,
+                                    locale.text("approval.close"),
+                                    pending.responding,
+                                    palette,
+                                )
+                                .when(!pending.responding, |el| {
+                                    el.on_click(respond(Decision::Dismiss))
+                                }),
                             ),
                     )
-                    .child(Self::row(locale.text("approval.name"), device_name))
-                    .child(Self::row(
-                        locale.text("approval.device_type"),
-                        crate::state::DeviceKind::from(req.device_type.as_str()).label(locale),
-                    ))
-                    .child(Self::row(
-                        locale.text("approval.connection"),
-                        if req.connect_type == "usb" {
-                            "USB"
-                        } else {
-                            "Wi-Fi"
-                        },
-                    ))
-                    .child(Self::row(
-                        locale.text("approval.address"),
-                        req.device_lan_address
-                            .as_deref()
-                            .unwrap_or(&req.device_address),
-                    ))
-                    .child(Self::row(
-                        locale.text("approval.connection_id"),
-                        &req.connection_id,
-                    ))
+                    .child(
+                        ui_grouped_card(palette)
+                            .child(ui_kv_row(
+                                locale.text("approval.name"),
+                                device_name.to_owned(),
+                                false,
+                                palette,
+                            ))
+                            .child(ui_kv_row(
+                                locale.text("approval.device_type"),
+                                crate::state::DeviceKind::from(req.device_type.as_str())
+                                    .label(locale),
+                                false,
+                                palette,
+                            ))
+                            .child(ui_kv_row(
+                                locale.text("approval.connection"),
+                                if req.connect_type == "usb" {
+                                    "USB"
+                                } else {
+                                    "Wi-Fi"
+                                },
+                                false,
+                                palette,
+                            ))
+                            .child(ui_kv_row(
+                                locale.text("approval.address"),
+                                req.device_lan_address
+                                    .as_deref()
+                                    .unwrap_or(&req.device_address)
+                                    .to_owned(),
+                                false,
+                                palette,
+                            ))
+                            .child(ui_kv_row(
+                                locale.text("approval.connection_id"),
+                                req.connection_id.clone(),
+                                true,
+                                palette,
+                            )),
+                    )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(Theme::text_secondary())
+                            .text_size(px(FONT_BODY_COMPACT))
+                            .text_color(palette.text_secondary)
                             .child(locale.text("approval.sync_notice")),
                     )
                     .child(
                         div()
                             .flex()
                             .justify_end()
-                            .gap_2()
+                            .gap(px(8.0))
                             .child(
-                                Button::new("reject-connection")
-                                    .label(locale.text("approval.reject"))
-                                    .disabled(pending.responding)
-                                    .on_click(respond(Decision::Reject)),
+                                ui_button(
+                                    "reject-connection",
+                                    locale.text("approval.reject"),
+                                    UiButtonVariant::Subtle,
+                                    UiButtonSize::Md,
+                                    pending.responding,
+                                    palette,
+                                )
+                                .when(!pending.responding, |el| {
+                                    el.on_click(respond(Decision::Reject))
+                                }),
                             )
                             .child(
-                                Button::new("accept-connection")
-                                    .primary()
-                                    .label(locale.text(if pending.responding {
+                                ui_button(
+                                    "accept-connection",
+                                    locale.text(if pending.responding {
                                         "approval.responding"
                                     } else {
                                         "approval.allow"
-                                    }))
-                                    .disabled(pending.responding)
-                                    .on_click(respond(Decision::Accept)),
+                                    }),
+                                    UiButtonVariant::Primary,
+                                    UiButtonSize::Md,
+                                    pending.responding,
+                                    palette,
+                                )
+                                .when(!pending.responding, |el| {
+                                    el.on_click(respond(Decision::Accept))
+                                }),
                             ),
                     ),
             );
@@ -176,7 +229,7 @@ impl ConfirmModal {
             .focus_handle(shown.focus.clone())
             .close_on_backdrop_press(false)
             .close_on_escape(false)
-            .backdrop(div().size_full().occlude().bg(black().opacity(0.4)))
+            .backdrop(div().size_full().occlude().bg(palette.scrim_light))
             .popup(popup);
         Some(
             div()
@@ -239,24 +292,5 @@ impl ConfirmModal {
             });
         })
         .detach();
-    }
-
-    fn row(label: &'static str, value: &str) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(Theme::text_secondary())
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(Theme::text_primary())
-                    .child(value.to_owned()),
-            )
     }
 }

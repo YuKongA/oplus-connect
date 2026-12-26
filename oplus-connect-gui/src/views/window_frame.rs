@@ -1,180 +1,369 @@
 use crate::i18n::Locale;
 use crate::state::*;
-use crate::theme::Theme;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::TitleBar as KitTitleBar;
-use gpui_kit::component::sidebar::{
-    Sidebar as KitSidebar, SidebarGroup, SidebarMenu, SidebarMenuItem,
+use crate::theme::ThemePalette;
+use crate::views::components::{
+    FONT_BODY_COMPACT, FONT_CAPTION_COMPACT, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM,
+    SIDEBAR_ITEM_HEIGHT_PX, SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX, WindowDragExt,
 };
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub struct WindowFrame;
+
 impl WindowFrame {
-    pub fn render_titlebar(
-        _state: &AppState,
-        _window: &mut Window,
-        cx: &mut Context<crate::RootView>,
-    ) -> impl IntoElement {
-        let locale = Locale::current(cx);
-        let title_content = div()
-            .id("titlebar-content")
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .min_w_0()
-            .child(img("logo.png").size(px(18.0)).rounded(px(3.0)))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(Theme::text_primary())
-                    .child(locale.text("app.title")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(Theme::text_muted())
-                    .child(crate::APP_VERSION),
-            );
-
-        KitTitleBar::new().child(title_content)
-    }
-
+    /// Full-height seamless left sidebar (174px, white in light mode / dark slate
+    /// in dark mode). Top drag area centers native traffic lights on macOS; bottom
+    /// footer opens Settings and shows a subtle status dot when attention is needed.
     pub fn render_sidebar(
         state: &AppState,
-        _window: &mut Window,
+        palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let online = state
-            .known_devices
-            .iter()
-            .filter(|device| device.is_connected)
-            .count();
-        KitSidebar::new("app-sidebar")
-            .w_full()
-            .border_0()
-            .collapsible(false)
-            .child(
-                SidebarGroup::new(locale.text("sidebar.navigation")).child(
-                    SidebarMenu::new()
-                        .child(Self::nav_item(
-                            NavTab::DeviceDetail,
-                            IconName::Monitor,
-                            locale.text("devices.title"),
-                            Some(online),
-                            state.active_tab == NavTab::DeviceDetail,
-                            cx,
-                        ))
-                        .child(Self::nav_item(
-                            NavTab::FileTransfer,
-                            IconName::ArrowLeftRight,
-                            locale.text("file_share.section_title"),
-                            Some(state.file_transfers.len()),
-                            state.active_tab == NavTab::FileTransfer,
-                            cx,
-                        ))
-                        .child(Self::nav_item(
-                            NavTab::Clipboard,
-                            IconName::Clipboard,
-                            locale.text("clipboard.title"),
-                            Some(state.clipboard_history.len()),
-                            state.active_tab == NavTab::Clipboard,
-                            cx,
-                        ))
-                        .child(Self::nav_item(
-                            NavTab::Notifications,
-                            IconName::Bell,
-                            locale.text("notification.title"),
-                            Some(state.notification_history.len()),
-                            state.active_tab == NavTab::Notifications,
-                            cx,
-                        ))
-                        .child(Self::nav_item(
-                            NavTab::Settings,
-                            IconName::Settings,
-                            locale.text("sidebar.settings"),
-                            None,
-                            state.active_tab == NavTab::Settings,
-                            cx,
-                        )),
-                ),
-            )
-            .footer(Self::render_daemon_status(state, locale))
-    }
-
-    fn render_daemon_status(state: &AppState, locale: Locale) -> impl IntoElement {
-        let (status_color, status_label) = if state.daemon_running {
-            (Theme::success(), "sidebar.daemon_running")
-        } else if state.daemon_starting {
-            (Theme::warning(), "sidebar.daemon_starting")
+        let drag_height = if cfg!(target_os = "macos") {
+            PAGE_HEADER_HEIGHT_PX
         } else {
-            (Theme::danger(), "sidebar.daemon_stopped")
+            (PAGE_HEADER_HEIGHT_PX - SIDEBAR_ITEM_HEIGHT_PX) / 2.0
         };
+        let notif_count = state.notification_history.len();
 
         div()
-            .id("sidebar-daemon-status")
-            .w_full()
+            .id("left-sidebar-pane")
+            .relative()
+            .w(px(SIDEBAR_WIDTH_PX))
+            .flex_shrink_0()
+            .h_full()
+            .bg(palette.sidebar_surface())
+            .pb(px(12.0))
             .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded_lg()
-            .bg(Theme::bg_card_hover())
+            .flex_col()
+            .justify_between()
+            .on_mouse_down(MouseButton::Right, |e, window, _| {
+                window.show_window_menu(e.position);
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(Theme::text_secondary())
-                    .child(locale.text("sidebar.daemon")),
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("left-sidebar-drag-area")
+                            .w_full()
+                            .h(px(drag_height))
+                            .flex_shrink_0()
+                            .window_drag_area(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(SIDEBAR_PADDING_X_PX))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(Self::nav_item(
+                                "sb-devices",
+                                NavTab::DeviceDetail,
+                                IconName::Monitor,
+                                locale.text("devices.title"),
+                                None,
+                                state.active_tab == NavTab::DeviceDetail,
+                                palette,
+                                cx,
+                            ))
+                            .child(Self::nav_item(
+                                "sb-notifications",
+                                NavTab::Notifications,
+                                IconName::Bell,
+                                locale.text("notification.title"),
+                                (notif_count > 0).then_some(notif_count),
+                                state.active_tab == NavTab::Notifications,
+                                palette,
+                                cx,
+                            ))
+                            .child(Self::nav_item(
+                                "sb-clipboard",
+                                NavTab::Clipboard,
+                                IconName::Clipboard,
+                                locale.text("clipboard.title"),
+                                None,
+                                state.active_tab == NavTab::Clipboard,
+                                palette,
+                                cx,
+                            ))
+                            .child(Self::nav_item(
+                                "sb-file-transfer",
+                                NavTab::FileTransfer,
+                                IconName::ArrowLeftRight,
+                                locale.text("file_share.section_title"),
+                                None,
+                                state.active_tab == NavTab::FileTransfer,
+                                palette,
+                                cx,
+                            )),
+                    ),
             )
             .child(
-                // The dot alone carries the state; the label stays for a11y.
                 div()
-                    .id("sidebar-daemon-status-dot")
-                    .size(px(8.0))
-                    .rounded_full()
-                    .bg(status_color)
-                    .flex_shrink_0()
-                    .aria_label(locale.text(status_label)),
+                    .w_full()
+                    .px(px(SIDEBAR_PADDING_X_PX))
+                    .child(Self::render_footer(state, locale, palette, cx)),
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn nav_item(
+        id: &'static str,
         tab: NavTab,
         icon: IconName,
         label: &'static str,
         badge_count: Option<usize>,
-        is_active: bool,
+        selected: bool,
+        palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
-    ) -> SidebarMenuItem {
-        let item = SidebarMenuItem::new(label)
-            .icon(icon)
-            .active(is_active)
-            .accessibility_label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.active_tab = tab;
-                cx.notify();
-            }));
-
-        if let Some(count) = badge_count.filter(|count| *count > 0 || tab == NavTab::DeviceDetail) {
-            item.suffix(move |_, _| {
-                div()
-                    .px(px(6.0))
-                    .rounded_full()
-                    .text_xs()
-                    .text_color(Theme::text_muted())
-                    .child(if count > 99 {
-                        "99+".to_string()
-                    } else {
-                        count.to_string()
-                    })
-            })
+    ) -> impl IntoElement {
+        let active_bg = palette.selection_overlay;
+        let hover_bg = palette.sidebar_item_hover_bg;
+        let text_col = if selected {
+            palette.text_primary
         } else {
-            item
-        }
+            palette.sidebar_item_fg
+        };
+        let icon_col = if selected {
+            palette.text_primary
+        } else {
+            palette.sidebar_item_icon_fg
+        };
+
+        div()
+            .id(id)
+            .w_full()
+            .h(px(SIDEBAR_ITEM_HEIGHT_PX))
+            .px(px(SIDEBAR_PADDING_X_PX))
+            .rounded(px(RADIUS_CARD_SM))
+            .bg(if selected {
+                active_bg
+            } else {
+                transparent_black()
+            })
+            .cursor_pointer()
+            .aria_label(label)
+            .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.state.active_tab = tab;
+                this.state.clear_confirm();
+                this.focus_root(window, cx);
+                cx.notify();
+            }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(icon).size(px(17.0)).text_color(icon_col)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FONT_BODY_COMPACT))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(text_col)
+                            .child(label),
+                    ),
+            )
+            .when_some(badge_count, |el, count| {
+                el.child(
+                    div()
+                        .pr(px(2.0))
+                        .text_size(px(FONT_CAPTION_COMPACT))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(if count > 99 {
+                            "99+".to_string()
+                        } else {
+                            count.to_string()
+                        }),
+                )
+            })
+    }
+
+    /// Minimal bottom Settings entry aligned with the primary navigation items.
+    /// Surfaces a subtle indicator dot only when the daemon is not yet running;
+    /// full daemon status lives in Settings -> About.
+    fn render_footer(
+        state: &AppState,
+        locale: Locale,
+        palette: ThemePalette,
+        cx: &mut Context<crate::RootView>,
+    ) -> impl IntoElement {
+        let hover_bg = palette.sidebar_item_hover_bg;
+        let active_bg = palette.selection_overlay;
+        let is_open = state.settings_open;
+        let text_col = if is_open {
+            palette.text_primary
+        } else {
+            palette.sidebar_item_fg
+        };
+        let icon_col = if is_open {
+            palette.text_primary
+        } else {
+            palette.sidebar_item_icon_fg
+        };
+        let alert_dot = if state.daemon_running {
+            None
+        } else if state.daemon_starting {
+            Some((palette.warning, "sidebar.daemon_starting"))
+        } else {
+            Some((palette.danger, "sidebar.daemon_stopped"))
+        };
+
+        div()
+            .id("sidebar-settings-footer")
+            .w_full()
+            .h(px(SIDEBAR_ITEM_HEIGHT_PX))
+            .px(px(SIDEBAR_PADDING_X_PX))
+            .rounded(px(RADIUS_CARD_SM))
+            .bg(if is_open {
+                active_bg
+            } else {
+                transparent_black()
+            })
+            .cursor_pointer()
+            .aria_label(locale.text("sidebar.settings"))
+            .hover(move |s| if is_open { s } else { s.bg(hover_bg) })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_settings(window, cx);
+            }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .size(px(17.0))
+                                    .text_color(icon_col),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FONT_BODY_COMPACT))
+                            .font_weight(if is_open {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(text_col)
+                            .child(locale.text("sidebar.settings")),
+                    ),
+            )
+            .when_some(alert_dot, |el, (color, label_key)| {
+                el.child(
+                    div()
+                        .id("sidebar-daemon-status-dot")
+                        .size(px(7.0))
+                        .rounded_full()
+                        .bg(color)
+                        .flex_shrink_0()
+                        .aria_label(locale.text(label_key)),
+                )
+            })
+    }
+
+    /// 8-way resize hit zones for client-decorated windows on Linux / Windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn render_resize_handles() -> [Stateful<Div>; 8] {
+        let edge_strip = |id: &'static str,
+                          edge: ResizeEdge,
+                          cursor: CursorStyle,
+                          builder: fn(Stateful<Div>) -> Stateful<Div>| {
+            builder(div().id(id).absolute().cursor(cursor).on_mouse_down(
+                MouseButton::Left,
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(edge);
+                },
+            ))
+        };
+        [
+            edge_strip("resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown, |d| {
+                d.top_0().left(px(10.0)).right(px(10.0)).h(px(5.0))
+            }),
+            edge_strip(
+                "resize-bottom",
+                ResizeEdge::Bottom,
+                CursorStyle::ResizeUpDown,
+                |d| d.bottom_0().left(px(10.0)).right(px(10.0)).h(px(5.0)),
+            ),
+            edge_strip(
+                "resize-left",
+                ResizeEdge::Left,
+                CursorStyle::ResizeLeftRight,
+                |d| d.left_0().top(px(10.0)).bottom(px(10.0)).w(px(5.0)),
+            ),
+            edge_strip(
+                "resize-right",
+                ResizeEdge::Right,
+                CursorStyle::ResizeLeftRight,
+                |d| d.right_0().top(px(10.0)).bottom(px(10.0)).w(px(5.0)),
+            ),
+            edge_strip(
+                "resize-tl",
+                ResizeEdge::TopLeft,
+                CursorStyle::ResizeUpLeftDownRight,
+                |d| d.top_0().left_0().w(px(10.0)).h(px(10.0)),
+            ),
+            edge_strip(
+                "resize-tr",
+                ResizeEdge::TopRight,
+                CursorStyle::ResizeUpRightDownLeft,
+                |d| d.top_0().right_0().w(px(10.0)).h(px(10.0)),
+            ),
+            edge_strip(
+                "resize-bl",
+                ResizeEdge::BottomLeft,
+                CursorStyle::ResizeUpRightDownLeft,
+                |d| d.bottom_0().left_0().w(px(10.0)).h(px(10.0)),
+            ),
+            edge_strip(
+                "resize-br",
+                ResizeEdge::BottomRight,
+                CursorStyle::ResizeUpLeftDownRight,
+                |d| d.bottom_0().right_0().w(px(10.0)).h(px(10.0)),
+            ),
+        ]
     }
 }

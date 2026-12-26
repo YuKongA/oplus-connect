@@ -1,6 +1,7 @@
 //! Track the compositor's current logical size for the portal-selected output.
 #[cfg(target_os = "linux")]
 use std::{collections::HashMap, os::fd::AsFd, time::Duration};
+#[cfg(any(test, not(target_os = "macos")))]
 use tokio::sync::watch;
 #[cfg(target_os = "linux")]
 use wayland_client::{
@@ -222,7 +223,7 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::track;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 mod macos {
     use super::*;
     use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
@@ -260,10 +261,6 @@ mod macos {
         rx
     }
 }
-
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)]
-pub use macos::track;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

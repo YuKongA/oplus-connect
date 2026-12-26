@@ -86,8 +86,6 @@ impl MediaPipeline {
         self.encoder.try_recv().map(|f| EncodedFrame {
             annex_b: f.annex_b,
             pts_90khz: f.pts_90khz,
-            #[cfg(test)]
-            is_keyframe: f.is_keyframe,
         })
     }
 

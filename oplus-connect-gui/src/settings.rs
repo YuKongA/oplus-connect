@@ -1,11 +1,10 @@
-use crate::i18n::{Language, LanguagePreference, Locale, Message};
+use crate::RootView;
+use crate::i18n::{Language, LanguagePreference, Message};
 use crate::kms_settings::{self, ExitDirection};
 use crate::persisted::{self, ExpandCastSettings};
-use crate::views::{SettingChoice, SettingsControls, SettingsSelect};
-use crate::{NavTab, RootView};
+use crate::theme::{Theme, ThemeMode};
+use crate::views::SettingsControls;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
-use gpui_kit::component::select::SelectEvent;
 use gpui_kit::*;
 use std::{io, sync::mpsc, thread};
 use tokio::sync::mpsc as async_mpsc;
@@ -15,6 +14,7 @@ enum Save {
     Tablet(ExpandCastSettings),
     Direction(ExitDirection),
     Language(LanguagePreference),
+    Theme(ThemeMode),
     Cast {
         audio: bool,
         input: bool,
@@ -28,6 +28,7 @@ impl Save {
             Self::Tablet(settings) => persisted::save_expand_cast_settings(settings),
             Self::Direction(direction) => persisted::save_kms_direction(direction),
             Self::Language(preference) => persisted::save_language_preference(preference),
+            Self::Theme(mode) => persisted::save_theme_mode(mode),
             Self::Cast { audio, input, h265 } => persisted::save_cast_settings(audio, input, h265),
         }
     }
@@ -126,6 +127,7 @@ impl SettingsWriter {
             Save::Tablet(value) => self.tablet.enqueue(value),
             Save::Direction(value) => self.direction.enqueue(value),
             Save::Language(value) => self.language.enqueue(value),
+            Save::Theme(_) => {}
             Save::Cast { .. } => self.cast_outstanding += 1,
         }
     }
@@ -241,67 +243,24 @@ impl NumberDraft {
     }
 }
 
-fn new_select<T: SearchableListItem + 'static>(
-    items: SearchableVec<T>,
-    selected: &T::Value,
-    window: &mut Window,
-    cx: &mut Context<RootView>,
-) -> Entity<SettingsSelect<T>> {
-    use gpui_kit::component::searchable_list::SearchableListDelegate;
-
-    let index = items.position(selected);
-    cx.new(|cx| SettingsSelect::new(items, index, window, cx))
-}
-
-fn direction_choices(locale: Locale) -> SearchableVec<SettingChoice<ExitDirection>> {
-    SearchableVec::new(
-        [ExitDirection::Left, ExitDirection::Right]
-            .into_iter()
-            .map(|value| SettingChoice {
-                value,
-                label: locale.text(value.label_key()),
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn language_choices(locale: Locale) -> SearchableVec<SettingChoice<LanguagePreference>> {
-    SearchableVec::new(
-        [
-            (LanguagePreference::System, "settings.language.system"),
-            (LanguagePreference::English, "settings.language.english"),
-            (
-                LanguagePreference::SimplifiedChinese,
-                "settings.language.simplified_chinese",
-            ),
-        ]
-        .into_iter()
-        .map(|(value, key)| SettingChoice {
-            value,
-            label: locale.text(key),
-        })
-        .collect::<Vec<_>>(),
-    )
-}
-
 pub(super) struct SettingsWindow {
     pub(super) id: WindowId,
     visible: bool,
-    codec: Entity<SettingsSelect<&'static str>>,
-    direction: Entity<SettingsSelect<SettingChoice<ExitDirection>>>,
-    language: Entity<SettingsSelect<SettingChoice<LanguagePreference>>>,
-    locale: Locale,
     numbers: [Entity<InputState>; 2],
     drafts: [NumberDraft; 2],
-    _events: [Subscription; 5],
+    _events: [Subscription; 2],
 }
 
 impl SettingsWindow {
-    pub(super) fn controls(&self, adaptive: bool) -> SettingsControls<'_> {
+    pub(super) fn controls(
+        &self,
+        adaptive: bool,
+        direction: ExitDirection,
+        language: LanguagePreference,
+    ) -> SettingsControls<'_> {
         SettingsControls {
-            codec: &self.codec,
-            kms_direction: &self.direction,
-            language: &self.language,
+            kms_direction: direction,
+            language,
             expand_cast_fps: &self.numbers[0],
             expand_cast_bitrate: &self.numbers[1],
             adaptive,
@@ -311,52 +270,6 @@ impl SettingsWindow {
 
     fn new(view: &RootView, window: &mut Window, cx: &mut Context<RootView>) -> Self {
         let id = window.window_handle().window_id();
-        let locale = Locale::current(cx);
-        let codec = new_select(
-            SearchableVec::new(vec!["H.264", "H.265"]),
-            &if view.state.cast_h265 {
-                "H.265"
-            } else {
-                "H.264"
-            },
-            window,
-            cx,
-        );
-        let direction = new_select(
-            direction_choices(locale),
-            &view.desired_direction(),
-            window,
-            cx,
-        );
-        let language = new_select(
-            language_choices(locale),
-            &view.desired_language(cx),
-            window,
-            cx,
-        );
-        let codec_events = cx.subscribe(&codec, |view, _, event: &SelectEvent<_>, cx| {
-            let SelectEvent::Confirm(Some(codec)) = event else {
-                return;
-            };
-            view.set_cast_h265(*codec == "H.265");
-            cx.notify();
-        });
-        let direction_events = cx.subscribe(&direction, |view, _, event: &SelectEvent<_>, cx| {
-            if let SelectEvent::Confirm(Some(value)) = event
-                && *value != view.desired_direction()
-            {
-                view.settings_writer.submit(Save::Direction(*value));
-                cx.notify();
-            }
-        });
-        let language_events = cx.subscribe(&language, |view, _, event: &SelectEvent<_>, cx| {
-            if let SelectEvent::Confirm(Some(value)) = event
-                && *value != view.desired_language(cx)
-            {
-                view.settings_writer.submit(Save::Language(*value));
-                cx.notify();
-            }
-        });
         let settings = view
             .settings_writer
             .desired_tablet(view.state.expand_cast_settings);
@@ -384,19 +297,9 @@ impl SettingsWindow {
         Self {
             id,
             visible: true,
-            codec,
-            direction,
-            language,
-            locale,
             numbers: [fps, bitrate],
             drafts: [fps_draft, bitrate_draft],
-            _events: [
-                codec_events,
-                direction_events,
-                language_events,
-                fps_events,
-                bitrate_events,
-            ],
+            _events: [fps_events, bitrate_events],
         }
     }
 }
@@ -410,18 +313,44 @@ impl RootView {
         });
     }
 
-    fn desired_direction(&self) -> ExitDirection {
+    pub(crate) fn desired_direction(&self) -> ExitDirection {
         self.settings_writer
             .direction
             .latest
             .unwrap_or_else(kms_settings::direction)
     }
 
-    fn desired_language(&self, cx: &App) -> LanguagePreference {
+    pub fn set_kms_direction(&mut self, value: ExitDirection, cx: &mut Context<Self>) {
+        if value != self.desired_direction() {
+            self.settings_writer.submit(Save::Direction(value));
+            cx.notify();
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &Window, cx: &mut Context<Self>) {
+        if Theme::mode() != mode {
+            Theme::set_mode(mode, window, cx);
+            self.settings_writer.submit(Save::Theme(mode));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn desired_language(&self, cx: &App) -> LanguagePreference {
         self.settings_writer
             .language
             .latest
             .unwrap_or_else(|| Language::preference(cx))
+    }
+
+    pub(crate) fn set_language_preference(
+        &mut self,
+        preference: LanguagePreference,
+        cx: &mut Context<Self>,
+    ) {
+        if preference != self.desired_language(cx) {
+            self.settings_writer.submit(Save::Language(preference));
+            cx.notify();
+        }
     }
 
     fn settings_saved(&mut self, save: Save, result: io::Result<()>, cx: &mut Context<Self>) {
@@ -460,6 +389,11 @@ impl RootView {
                     Err(_) => {}
                 }
             }
+            Save::Theme(_) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Cannot persist theme preference");
+                }
+            }
             Save::Cast { .. } => {
                 self.settings_writer.cast_outstanding -= 1;
                 if self.settings_writer.cast_outstanding == 0
@@ -483,7 +417,7 @@ impl RootView {
         if self.settings_window.as_ref().is_some_and(|s| s.id != id) {
             self.close_settings_controls(cx);
         }
-        if self.state.active_tab != NavTab::Settings {
+        if !self.state.settings_open {
             if self.settings_window.as_ref().is_some_and(|s| s.visible) {
                 self.blur_settings_controls(cx);
             }
@@ -492,32 +426,8 @@ impl RootView {
         if self.settings_window.is_none() {
             self.settings_window = Some(SettingsWindow::new(self, window, cx));
         }
-        let direction = self.desired_direction();
-        let language = self.desired_language(cx);
-        let locale = Locale::current(cx);
         let controls = self.settings_window.as_mut().unwrap();
         controls.visible = true;
-        if controls.locale != locale {
-            controls.locale = locale;
-            controls.direction.update(cx, |select, cx| {
-                select.set_items(direction_choices(locale), window, cx);
-            });
-            controls.language.update(cx, |select, cx| {
-                select.set_items(language_choices(locale), window, cx);
-            });
-        }
-        // Restore the confirmed selection on failure without replacing a text
-        // editor, stealing focus, or emitting another selection event.
-        if controls.direction.read(cx).selected_value() != Some(&direction) {
-            controls.direction.update(cx, |select, cx| {
-                select.set_selected_value(&direction, window, cx)
-            });
-        }
-        if controls.language.read(cx).selected_value() != Some(&language) {
-            controls.language.update(cx, |select, cx| {
-                select.set_selected_value(&language, window, cx)
-            });
-        }
     }
 
     fn blur_settings_controls(&mut self, cx: &mut Context<Self>) {

@@ -1,5 +1,6 @@
 pub mod cast_window;
 pub mod clipboard_view;
+pub mod components;
 pub mod confirm_modal;
 pub mod device_detail_view;
 pub mod file_transfer_view;
@@ -10,12 +11,10 @@ pub mod window_frame;
 use crate::i18n::LanguagePreference;
 use crate::kms_settings::ExitDirection;
 use crate::state::{AppState, DeviceKind, NavTab};
-use crate::theme::Theme;
+use crate::theme::ThemePalette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
-use gpui_kit::component::select::SelectState;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 fn device_icon(kind: DeviceKind, size: Pixels, fallback_color: Hsla) -> AnyElement {
@@ -36,103 +35,112 @@ fn device_artwork(path: &'static str, size: Pixels) -> impl IntoElement {
     img(path).size(size).object_fit(ObjectFit::Contain)
 }
 
-#[derive(Clone)]
-pub(crate) struct SettingChoice<T> {
-    pub(crate) value: T,
-    pub(crate) label: &'static str,
-}
-
-impl<T: Clone + PartialEq> SearchableListItem for SettingChoice<T> {
-    type Value = T;
-
-    fn title(&self) -> SharedString {
-        self.label.into()
-    }
-
-    fn value(&self) -> &T {
-        &self.value
-    }
-}
-
-pub(crate) type SettingsSelect<T> = SelectState<SearchableVec<T>>;
-
-/// Widgets the root view owns so the settings page can drive them.
+/// Widgets the root view owns so the settings modal can drive them.
 #[derive(Clone, Copy)]
 pub struct SettingsControls<'a> {
-    pub(crate) codec: &'a Entity<SettingsSelect<&'static str>>,
-    pub(crate) kms_direction: &'a Entity<SettingsSelect<SettingChoice<ExitDirection>>>,
-    pub(crate) language: &'a Entity<SettingsSelect<SettingChoice<LanguagePreference>>>,
+    pub(crate) kms_direction: ExitDirection,
+    pub(crate) language: LanguagePreference,
     pub expand_cast_fps: &'a Entity<gpui_kit::component::input::InputState>,
     pub expand_cast_bitrate: &'a Entity<gpui_kit::component::input::InputState>,
     pub adaptive: bool,
     pub validation: [Option<&'static str>; 2],
 }
 
+pub struct MainViewProps<'a> {
+    pub state: &'a AppState,
+    pub kms: &'a crate::kms_session::KmsViewState,
+    pub expand_cast: &'a crate::expand_cast_session::ExpandCastViewState,
+    pub controls: Option<SettingsControls<'a>>,
+    pub palette: ThemePalette,
+    pub toast: Option<SharedString>,
+}
+
 pub struct MainContainer;
 
 impl MainContainer {
     pub fn render(
-        state: &AppState,
-        kms: &crate::kms_session::KmsViewState,
-        expand_cast: &crate::expand_cast_session::ExpandCastViewState,
-        controls: Option<SettingsControls<'_>>,
+        props: MainViewProps<'_>,
         window: &mut Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
+        let MainViewProps {
+            state,
+            kms,
+            expand_cast,
+            controls,
+            palette,
+            toast,
+        } = props;
+
         let active_view: AnyElement = match state.active_tab {
-            NavTab::Clipboard => {
-                clipboard_view::ClipboardView::render(state, window, cx).into_any_element()
-            }
-            NavTab::Notifications => {
-                notification_view::NotificationView::render(state, window, cx).into_any_element()
-            }
-            NavTab::DeviceDetail => {
-                device_detail_view::DeviceDetailView::render(state, kms, expand_cast, window, cx)
-                    .into_any_element()
-            }
-            NavTab::FileTransfer => {
-                file_transfer_view::FileTransferView::render(state, window, cx).into_any_element()
-            }
-            NavTab::Settings => settings_view::SettingsView::render(
+            NavTab::DeviceDetail => device_detail_view::DeviceDetailView::render(
                 state,
-                controls.expect("settings controls"),
+                kms,
+                expand_cast,
+                palette,
                 window,
                 cx,
             )
             .into_any_element(),
+            NavTab::Clipboard => {
+                clipboard_view::ClipboardView::render(state, palette, window, cx).into_any_element()
+            }
+            NavTab::FileTransfer => {
+                file_transfer_view::FileTransferView::render(state, palette, window, cx)
+                    .into_any_element()
+            }
+            NavTab::Notifications => {
+                notification_view::NotificationView::render(state, palette, window, cx)
+                    .into_any_element()
+            }
         };
 
-        div()
+        let root = div()
+            .relative()
             .size_full()
-            .bg(Theme::bg_base())
+            .bg(palette.bg_canvas)
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.border_1().border_color(palette.border)
+            })
             .flex()
-            .flex_col()
+            .flex_row()
             .overflow_hidden()
-            .child(window_frame::WindowFrame::render_titlebar(
-                state, window, cx,
-            ))
+            .child(window_frame::WindowFrame::render_sidebar(state, palette, cx))
             .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    h_resizable("main-sidebar-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(230.0))
-                                .size_range(px(200.0)..px(360.0))
-                                .fixed()
-                                .child(window_frame::WindowFrame::render_sidebar(
-                                    state, window, cx,
-                                )),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(active_view),
-                            ),
-                        ),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(palette.bg_canvas)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(active_view),
+                    )
+                    .child(components::ui_floating_window_controls(
+                        "float-win",
+                        palette,
+                    )),
             )
+            .when(state.settings_open, |el| {
+                el.children(controls.map(|ctrl| {
+                    settings_view::SettingsView::render(state, ctrl, palette, window, cx)
+                }))
+            })
+            .when_some(toast, |el, msg| {
+                el.child(components::render_feedback_toast(msg, palette))
+            });
+
+        #[cfg(not(target_os = "macos"))]
+        let root = root.children(window_frame::WindowFrame::render_resize_handles());
+
+        root
     }
 }

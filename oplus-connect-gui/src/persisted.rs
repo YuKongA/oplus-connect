@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use crate::i18n::LanguagePreference;
 use crate::state::DeviceInfo;
+use crate::theme::ThemeMode;
 
 fn path() -> PathBuf {
     oplus_connect_daemon::net_utils::config_dir()
@@ -269,6 +270,32 @@ pub fn save_language_preference(preference: LanguagePreference) -> io::Result<()
     save_language_preference_at(&language_settings_path(), preference)
 }
 
+fn theme_settings_path() -> PathBuf {
+    oplus_connect_daemon::net_utils::config_dir()
+        .join("oppo-connect")
+        .join("theme-settings.json")
+}
+
+fn load_theme_mode_at(path: &Path) -> ThemeMode {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_theme_mode() -> ThemeMode {
+    load_theme_mode_at(&theme_settings_path())
+}
+
+fn save_theme_mode_at(path: &Path, mode: ThemeMode) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&mode).map_err(io::Error::other)?;
+    save_bytes(path, &bytes)
+}
+
+pub fn save_theme_mode(mode: ThemeMode) -> io::Result<()> {
+    save_theme_mode_at(&theme_settings_path(), mode)
+}
+
 fn normalize(devices: &mut Vec<DeviceInfo>) {
     let local = crate::state::LocalDeviceInfo::discover();
     devices.retain_mut(|device| local.sanitize_device(device));
@@ -377,6 +404,24 @@ mod tests {
             load_language_preference_at(&path),
             LanguagePreference::System
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn theme_mode_replaces_saved_value_and_defaults_to_system() {
+        let path = temp_path();
+        assert_eq!(load_theme_mode_at(&path), ThemeMode::System);
+        for (mode, serialized) in [
+            (ThemeMode::Light, "\"light\""),
+            (ThemeMode::Dark, "\"dark\""),
+            (ThemeMode::System, "\"system\""),
+        ] {
+            save_theme_mode_at(&path, mode).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), serialized);
+            assert_eq!(load_theme_mode_at(&path), mode);
+        }
+        fs::write(&path, b"\"unknown\"").unwrap();
+        assert_eq!(load_theme_mode_at(&path), ThemeMode::System);
         fs::remove_file(path).unwrap();
     }
 

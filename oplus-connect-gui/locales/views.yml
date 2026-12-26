@@ -38,6 +38,18 @@ cast:
   title:
     en: Phone mirroring
     zh-CN: 投屏
+  pin:
+    en: Always on top
+    zh-CN: 窗口置顶
+  unpin:
+    en: Disable always on top
+    zh-CN: 取消置顶
+  input_on:
+    en: Pause keyboard & mouse control
+    zh-CN: 暂停键鼠反控
+  input_off:
+    en: Resume keyboard & mouse control
+    zh-CN: 开启键鼠反控
   nav:
     recent_apps:
       en: Recent apps
@@ -252,9 +264,21 @@ devices:
   input_share:
     en: Share keyboard and mouse
     zh-CN: 键鼠共享
+  input_share_short:
+    en: Input
+    zh-CN: 键鼠
   input_share_stop:
     en: Stop keyboard and mouse sharing
     zh-CN: 停止键鼠共享
+  input_share_stop_short:
+    en: Stop input
+    zh-CN: 停止键鼠
+  prev_page:
+    en: Previous devices
+    zh-CN: 上一组设备
+  next_page:
+    en: Next devices
+    zh-CN: 下一组设备
   forget:
     en: Forget
     zh-CN: 删除
@@ -297,6 +321,18 @@ file_share:
   section_title:
     en: File Transfers
     zh-CN: 文件传输
+  history_title:
+    en: Transfer History
+    zh-CN: 传输记录
+  send_short:
+    en: Files
+    zh-CN: 传文件
+  send_action:
+    en: Send
+    zh-CN: 发送
+  drop_to_send:
+    en: Drop to send
+    zh-CN: 松开发送
   empty:
     en: No file transfers
     zh-CN: 暂无传输记录

@@ -30,7 +30,6 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub const APP_VERSION: &str = "v1.0.0";
 
 use client::DaemonClient;
-use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use i18n::{Locale, Message, tr};
 use state::*;
@@ -74,28 +73,59 @@ pub fn open_main_window(
     cx: &mut App,
     root: Option<Entity<RootView>>,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<RootView>)>> {
-    let bounds = Bounds::centered(None, size(px(1020.0), px(680.0)), cx);
+    let bounds = Bounds::centered(None, size(px(920.0), px(600.0)), cx);
+    let traffic_light_position = {
+        #[cfg(target_os = "macos")]
+        {
+            use views::components::{PAGE_HEADER_HEIGHT_PX, SIDEBAR_PADDING_X_PX};
+            const MACOS_TRAFFIC_LIGHT_HEIGHT_PX: f32 = 14.0;
+            Some(point(
+                px(SIDEBAR_PADDING_X_PX * 2.0),
+                px((PAGE_HEADER_HEIGHT_PX - MACOS_TRAFFIC_LIGHT_HEIGHT_PX) / 2.0),
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    };
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+        window_min_size: Some(size(px(820.0), px(560.0))),
+        window_decorations: (!cfg!(target_os = "macos")).then_some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Opaque,
         app_id: Some("oplus-connect".into()),
         titlebar: Some(TitlebarOptions {
             title: Some(Locale::current(cx).text("app.title").into()),
-            ..gpui_kit::component::TitleBar::title_bar_options()
+            appears_transparent: true,
+            traffic_light_position,
         }),
         focus: true,
         show: true,
-        ..gpui_kit::component::TitleBar::window_options()
+        ..Default::default()
     };
-    gpui_kit::open_window(window_options, cx, move |_, cx| {
-        root.unwrap_or_else(|| cx.new(RootView::new))
+    gpui_kit::open_window(window_options, cx, move |window, cx| {
+        let entity = root.unwrap_or_else(|| cx.new(RootView::new));
+        entity.update(cx, |view, cx| {
+            window.focus(&view.focus_handle, cx);
+            cx.observe_window_appearance(window, |_, window, cx| {
+                theme::Theme::sync_for_window(window, cx);
+                window.refresh();
+            })
+            .detach();
+        });
+        entity
     })
 }
 
 pub struct RootView {
     pub state: AppState,
     title_locale: Locale,
+    focus_handle: FocusHandle,
     approval_modal: views::confirm_modal::ConfirmModal,
+    active_toast: Option<(u64, Message)>,
+    toast_generation: u64,
+    toast_task: Option<Task<()>>,
     pub kms: kms_session::KmsViewState,
     kms_session: Option<kms_session::KmsSessionHandle>,
     pub expand_cast: expand_cast_session::ExpandCastViewState,
@@ -201,7 +231,11 @@ impl RootView {
         let mut view = Self {
             state,
             title_locale: Locale::current(cx),
+            focus_handle: cx.focus_handle(),
             approval_modal: Default::default(),
+            active_toast: None,
+            toast_generation: 0,
+            toast_task: None,
             kms: kms_session::KmsViewState::default(),
             kms_session: None,
             expand_cast: expand_cast_session::ExpandCastViewState::default(),
@@ -292,6 +326,25 @@ impl RootView {
         Self::start_event_stream_listener(tx);
 
         view
+    }
+
+    pub fn focus_root(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.language_menu_open = false;
+        self.state.settings_open = false;
+        self.focus_root(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.settings_open = !self.state.settings_open;
+        self.state.language_menu_open = false;
+        self.state.clear_confirm();
+        self.focus_root(window, cx);
+        cx.notify();
     }
 
     pub fn start_kms(&mut self, device_id: String, cx: &mut Context<Self>) {
@@ -631,17 +684,33 @@ impl RootView {
             .primary_display()
             .map(|display| display.visible_bounds().size);
         let bounds = Bounds::centered(None, cast_window_size(width, height, visible), cx);
+        let traffic_light_position = {
+            #[cfg(target_os = "macos")]
+            {
+                const MACOS_TRAFFIC_LIGHT_HEIGHT_PX: f32 = 14.0;
+                Some(point(
+                    px(14.0),
+                    px((views::cast_window::CAST_TOP_BAR_HEIGHT - MACOS_TRAFFIC_LIGHT_HEIGHT_PX) / 2.0),
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        };
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+            window_decorations: (!cfg!(target_os = "macos")).then_some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some("oplus-connect-cast".into()),
             titlebar: Some(TitlebarOptions {
                 title: Some(Locale::current(cx).text("app.cast_title").into()),
-                ..gpui_kit::component::TitleBar::title_bar_options()
+                appears_transparent: true,
+                traffic_light_position,
             }),
             focus: true,
             show: true,
-            ..gpui_kit::component::TitleBar::window_options()
+            ..Default::default()
         }
     }
 
@@ -1505,40 +1574,90 @@ impl Drop for RootView {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = Locale::current(cx);
+        let palette = theme::Theme::sync_for_window(window, cx);
         if self.title_locale != locale {
             self.title_locale = locale;
             window.set_window_title(locale.text("app.title"));
         }
         if let Some(message) = self.state.toast_message.take() {
-            window.push_notification(message.render(locale), cx);
+            self.toast_generation = self.toast_generation.wrapping_add(1);
+            let generation = self.toast_generation;
+            self.active_toast = Some((generation, message));
+            let executor = cx.background_executor().clone();
+            self.toast_task = Some(cx.spawn(async move |this, app| {
+                executor.timer(Duration::from_millis(2800)).await;
+                let _ = this.update(app, |view, cx| {
+                    if view
+                        .active_toast
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == generation)
+                    {
+                        view.active_toast = None;
+                        cx.notify();
+                    }
+                });
+            }));
         }
         self.prepare_settings_controls(window, cx);
-        let approval =
-            self.approval_modal
-                .render(self.state.connection_request.as_ref(), window, cx);
+        let approval = self.approval_modal.render(
+            self.state.connection_request.as_ref(),
+            palette,
+            window,
+            cx,
+        );
+        let direction = self.desired_direction();
+        let language = self.desired_language(cx);
         let controls = self.settings_window.as_ref().map(|s| {
             s.controls(
                 self.settings_writer
                     .desired_tablet(self.state.expand_cast_settings)
                     .adaptive_bitrate,
+                direction,
+                language,
             )
         });
+        let toast = self
+            .active_toast
+            .as_ref()
+            .map(|(_, msg)| msg.render(locale))
+            .filter(|s| !s.is_empty());
+
         div()
             .id("root-drop-zone")
+            .track_focus(&self.focus_handle)
             .size_full()
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style
-                    .border_2()
-                    .border_color(crate::theme::Theme::brand_blue())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.state.confirm_action.take().is_some() {
+                        cx.notify();
+                    } else if this.state.language_menu_open {
+                        this.state.language_menu_open = false;
+                        cx.notify();
+                    } else if this.state.settings_open {
+                        this.close_settings(window, cx);
+                    } else if !this.state.device_actions_collapsed
+                        && this.state.selected_device_id.is_some()
+                    {
+                        this.state.device_actions_collapsed = true;
+                        cx.notify();
+                    }
+                }
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(palette.accent)
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_dropped_paths(paths.paths().to_vec(), cx);
             }))
             .child(views::MainContainer::render(
-                &self.state,
-                &self.kms,
-                &self.expand_cast,
-                controls,
+                views::MainViewProps {
+                    state: &self.state,
+                    kms: &self.kms,
+                    expand_cast: &self.expand_cast,
+                    controls,
+                    palette,
+                    toast,
+                },
                 window,
                 cx,
             ))
@@ -1553,11 +1672,11 @@ fn cast_window_size(width: u32, height: u32, visible: Option<Size<Pixels>>) -> S
     const MAX_VIDEO_HEIGHT: f32 = 900.0;
     const MIN_VIDEO_EDGE: f32 = 240.0;
     const SCREEN_MARGIN: f32 = 24.0;
-    let chrome_height =
-        f32::from(gpui_kit::component::TITLE_BAR_HEIGHT) + crate::cast_input::NAV_BAR_HEIGHT;
+    let chrome_width = views::cast_window::CAST_BEZEL_PAD_X * 2.0;
+    let chrome_height = views::cast_window::CAST_TOP_BAR_HEIGHT + crate::cast_input::NAV_BAR_HEIGHT;
     let (max_video_w, max_video_h) = match visible {
         Some(area) => (
-            (f32::from(area.width) - SCREEN_MARGIN).max(MIN_VIDEO_EDGE),
+            (f32::from(area.width) - chrome_width - SCREEN_MARGIN).max(MIN_VIDEO_EDGE),
             (f32::from(area.height) - chrome_height - SCREEN_MARGIN)
                 .clamp(MIN_VIDEO_EDGE, MAX_VIDEO_HEIGHT),
         ),
@@ -1568,7 +1687,7 @@ fn cast_window_size(width: u32, height: u32, visible: Option<Size<Pixels>>) -> S
     let scale = (max_video_h / h).min(max_video_w / w).min(1.0);
     let video_w = (w * scale).round().max(1.0);
     let video_h = (h * scale).round().max(1.0);
-    size(px(video_w), px(video_h + chrome_height))
+    size(px(video_w + chrome_width), px(video_h + chrome_height))
 }
 
 pub(crate) fn summarize_transfer_files(files: &[String], locale: Locale) -> String {
@@ -1671,22 +1790,23 @@ mod polling_tests {
 
     #[test]
     fn cast_window_size_fits_visible_display_without_sidebars() {
-        let chrome =
-            f32::from(gpui_kit::component::TITLE_BAR_HEIGHT) + crate::cast_input::NAV_BAR_HEIGHT;
+        let chrome_w = super::views::cast_window::CAST_BEZEL_PAD_X * 2.0;
+        let chrome_h =
+            super::views::cast_window::CAST_TOP_BAR_HEIGHT + crate::cast_input::NAV_BAR_HEIGHT;
         // Typical MacBook visible frame (excluding menu bar + Dock): 1512x860.
         let visible = super::size(super::px(1512.0), super::px(860.0));
         let portrait = super::cast_window_size(718, 1560, Some(visible));
         assert!(f32::from(portrait.height) <= 860.0);
-        let video_h = f32::from(portrait.height) - chrome;
-        let expected_w = (video_h * 718.0 / 1560.0).round();
+        let video_h = f32::from(portrait.height) - chrome_h;
+        let expected_w = (video_h * 718.0 / 1560.0).round() + chrome_w;
         assert!((f32::from(portrait.width) - expected_w).abs() <= 1.0);
 
         // Landscape phone rotated on the same display must also fit width and preserve aspect.
         let landscape = super::cast_window_size(1560, 718, Some(visible));
         assert!(f32::from(landscape.width) <= 1512.0);
         assert!(f32::from(landscape.height) <= 860.0);
-        let land_video_h = f32::from(landscape.height) - chrome;
-        let expected_land_w = (land_video_h * 1560.0 / 718.0).round();
+        let land_video_h = f32::from(landscape.height) - chrome_h;
+        let expected_land_w = (land_video_h * 1560.0 / 718.0).round() + chrome_w;
         assert!((f32::from(landscape.width) - expected_land_w).abs() <= 1.0);
     }
 }

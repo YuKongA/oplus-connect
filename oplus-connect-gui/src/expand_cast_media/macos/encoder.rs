@@ -6,9 +6,11 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, kCFBooleanFalse,
     kCFBooleanTrue, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
 };
+#[cfg(test)]
+use objc2_core_media::kCMTimeInvalid;
 use objc2_core_media::{
     CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
-    kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_H264,
+    kCMSampleAttachmentKey_NotSync, kCMVideoCodecType_H264,
 };
 use objc2_core_video::CVImageBuffer;
 use objc2_video_toolbox::{
@@ -26,6 +28,7 @@ const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 pub(crate) struct EncodedFrame {
     pub(crate) annex_b: Vec<u8>,
     pub(crate) pts_90khz: i64,
+    #[cfg(test)]
     pub(crate) is_keyframe: bool,
 }
 
@@ -209,9 +212,12 @@ unsafe extern "C-unwind" fn compression_output_callback(
     let pts_90khz = source_frame_ref_con as usize as i64;
     match unsafe { extract_h264_annex_b(sample) } {
         Ok((annex_b, is_keyframe)) if !annex_b.is_empty() => {
+            #[cfg(not(test))]
+            let _ = is_keyframe;
             let _ = ctx.tx.try_send(EncodedFrame {
                 annex_b,
                 pts_90khz,
+                #[cfg(test)]
                 is_keyframe,
             });
         }
@@ -418,6 +424,7 @@ impl VideoToolboxH264Encoder {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_frames(&mut self) {
         // SAFETY: flushes all in-flight asynchronous encode jobs synchronously.
         unsafe {
