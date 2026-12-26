@@ -37,21 +37,23 @@ impl NotificationView {
                 )
             })
             .when(total_count > 0, |row| {
-                row.child(PageLayout::actions().ml_auto().child(
-                    ui_clear_history_button(
-                        "btn-clear-notifications",
-                        locale.text("notification.clear_all"),
-                        locale.text("clipboard.clear_confirm"),
-                        confirming_clear,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            if this.state.request_confirm("clear_notifications") {
-                                this.state.clear_notifications();
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                ))
+                row.child(
+                    PageLayout::actions()
+                        .ml_auto()
+                        .child(ui_clear_history_button(
+                            "btn-clear-notifications",
+                            locale.text("notification.clear_all"),
+                            locale.text("clipboard.clear_confirm"),
+                            confirming_clear,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                if this.state.request_confirm("clear_notifications") {
+                                    this.state.clear_notifications();
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
             });
 
         layout
@@ -204,15 +206,15 @@ impl NotificationView {
                                     palette,
                                 )
                                 .size(px(24.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.clear_confirm();
-                                    this.state.delete_notification_record(&id_for_del);
-                                    cx.notify();
-                                })),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.clear_confirm();
+                                        this.state.delete_notification_record(&id_for_del);
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 record_meta(palette)

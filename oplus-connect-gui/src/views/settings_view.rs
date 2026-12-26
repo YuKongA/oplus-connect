@@ -130,11 +130,7 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(
-                Self::heading(tab_title, palette)
-                    .ml(px(16.0))
-                    .flex_1(),
-            )
+            .child(Self::heading(tab_title, palette).ml(px(16.0)).flex_1())
             .child(
                 ui_icon_button(
                     "settings-modal-close",
@@ -395,35 +391,30 @@ impl SettingsView {
                 el.child(deferred(menu).with_priority(1))
             });
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(ui_section_label(locale.text("settings.options"), palette))
-                    .child(
-                        ui_grouped_card(palette)
-                            .child(ui_control_row(
-                                locale.text("settings.theme.title"),
-                                None,
-                                false,
-                                palette,
-                                ui_segmented_control(SegmentedSize::Md, palette, theme_options),
-                            ))
-                            .child(ui_control_row(
-                                locale.text("settings.language.title"),
-                                Some(locale.text("settings.language.description")),
-                                true,
-                                palette,
-                                language_dropdown,
-                            )),
-                    ),
-            )
+        div().w_full().flex().flex_col().gap(px(14.0)).child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(ui_section_label(locale.text("settings.options"), palette))
+                .child(
+                    ui_grouped_card(palette)
+                        .child(ui_control_row(
+                            locale.text("settings.theme.title"),
+                            None,
+                            false,
+                            palette,
+                            ui_segmented_control(SegmentedSize::Md, palette, theme_options),
+                        ))
+                        .child(ui_control_row(
+                            locale.text("settings.language.title"),
+                            Some(locale.text("settings.language.description")),
+                            true,
+                            palette,
+                            language_dropdown,
+                        )),
+                ),
+        )
     }
 
     fn render_sharing_tab(
@@ -472,7 +463,10 @@ impl SettingsView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(ui_section_label(locale.text("settings.cast.title"), palette))
+                    .child(ui_section_label(
+                        locale.text("settings.cast.title"),
+                        palette,
+                    ))
                     .child(
                         ui_grouped_card(palette)
                             .child(ui_switch_row(

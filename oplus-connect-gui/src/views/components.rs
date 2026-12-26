@@ -163,12 +163,18 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
 }
 
 #[cfg(target_os = "macos")]
-pub fn ui_floating_window_controls(id_prefix: &'static str, _palette: ThemePalette) -> Stateful<Div> {
+pub fn ui_floating_window_controls(
+    id_prefix: &'static str,
+    _palette: ThemePalette,
+) -> Stateful<Div> {
     div().id((id_prefix, 0usize))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ui_floating_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Stateful<Div> {
+pub fn ui_floating_window_controls(
+    id_prefix: &'static str,
+    palette: ThemePalette,
+) -> Stateful<Div> {
     div()
         .id((id_prefix, 0usize))
         .absolute()
@@ -220,14 +226,7 @@ impl PageLayout {
             .child(
                 self.bar()
                     .child(self.title(title, palette).flex_shrink_0())
-                    .child(
-                        tools
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0)),
-                    ),
+                    .child(tools.flex_1().min_w_0().flex().items_center().gap(px(12.0))),
             )
     }
 
@@ -707,16 +706,15 @@ pub fn ui_switch_row(
                     )
                 }),
         )
-        .child(ui_switch_track(checked, palette).group_hover(
-            "settings-switch",
-            move |s| {
+        .child(
+            ui_switch_track(checked, palette).group_hover("settings-switch", move |s| {
                 s.bg(if checked {
                     palette.accent_hover
                 } else {
                     palette.switch_off_bg.blend(palette.selection_overlay)
                 })
-            },
-        ))
+            }),
+        )
 }
 
 pub fn ui_control_row(

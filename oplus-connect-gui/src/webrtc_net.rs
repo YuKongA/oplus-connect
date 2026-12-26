@@ -6,6 +6,42 @@ use std::{
 };
 use str0m::Candidate;
 
+#[cfg(unix)]
+const UDP_RECV_BUF_CANDIDATES: [libc::c_int; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+#[cfg(unix)]
+const UDP_SEND_BUF_CANDIDATES: [libc::c_int; 2] = [2 * 1024 * 1024, 1024 * 1024];
+
+#[cfg(unix)]
+fn set_socket_buffer(socket: &UdpSocket, opt: libc::c_int, candidates: &[libc::c_int]) {
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_raw_fd();
+    for &size in candidates {
+        // SAFETY: `size` is a valid `c_int` buffer size passed to `setsockopt`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                std::ptr::from_ref(&size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn configure_udp_buffers(socket: &UdpSocket) {
+    set_socket_buffer(socket, libc::SO_RCVBUF, &UDP_RECV_BUF_CANDIDATES);
+    set_socket_buffer(socket, libc::SO_SNDBUF, &UDP_SEND_BUF_CANDIDATES);
+}
+
+#[cfg(not(unix))]
+fn configure_udp_buffers(_socket: &UdpSocket) {}
+
 pub(crate) struct BoundSocket {
     pub(crate) socket: UdpSocket,
     pub(crate) local_addr: SocketAddr,
@@ -22,6 +58,7 @@ pub(crate) fn bind_udp_sockets() -> Result<Vec<BoundSocket>> {
             && socket.set_nonblocking(true).is_ok()
             && let Ok(local_addr) = socket.local_addr()
         {
+            configure_udp_buffers(&socket);
             bound.push(BoundSocket { socket, local_addr });
         }
     }
@@ -29,6 +66,7 @@ pub(crate) fn bind_udp_sockets() -> Result<Vec<BoundSocket>> {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .context("binding fallback loopback WebRTC UDP socket")?;
         socket.set_nonblocking(true)?;
+        configure_udp_buffers(&socket);
         let local_addr = socket.local_addr()?;
         bound.push(BoundSocket { socket, local_addr });
     }

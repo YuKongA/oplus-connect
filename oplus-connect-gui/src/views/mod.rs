@@ -105,7 +105,9 @@ impl MainContainer {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .child(window_frame::WindowFrame::render_sidebar(state, palette, cx))
+            .child(window_frame::WindowFrame::render_sidebar(
+                state, palette, cx,
+            ))
             .child(
                 div()
                     .relative()

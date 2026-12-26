@@ -39,8 +39,10 @@ impl FileTransferView {
             .map(|dir| tr!(locale, "file_share.saved_to", dir = dir))
             .unwrap_or_else(|| locale.text("file_share.open_folder").to_owned());
 
-        let (active_items, history_items): (Vec<&FileTransferItem>, Vec<&FileTransferItem>) =
-            state.file_transfers.iter().partition(|item| item.is_active());
+        let (active_items, history_items): (Vec<&FileTransferItem>, Vec<&FileTransferItem>) = state
+            .file_transfers
+            .iter()
+            .partition(|item| item.is_active());
 
         let filtered_history: Vec<&FileTransferItem> = history_items
             .into_iter()
@@ -307,9 +309,11 @@ impl FileTransferView {
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 let tint = palette.drop_tint;
                 style
-                    .bg(palette
-                        .elevated_bg
-                        .blend(tint.opacity(if palette.is_dark { 0.10 } else { 0.055 })))
+                    .bg(palette.elevated_bg.blend(tint.opacity(if palette.is_dark {
+                        0.10
+                    } else {
+                        0.055
+                    })))
                     .border_1()
                     .border_color(tint.opacity(0.45))
             })
@@ -363,10 +367,10 @@ impl FileTransferView {
                         div()
                             .relative()
                             .child(
-                                status_row.group_drag_over::<ExternalPaths>(
-                                    group_for_status,
-                                    |s| s.opacity(0.0),
-                                ),
+                                status_row
+                                    .group_drag_over::<ExternalPaths>(group_for_status, |s| {
+                                        s.opacity(0.0)
+                                    }),
                             )
                             .child(
                                 drop_prompt
@@ -584,15 +588,11 @@ impl FileTransferView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        Icon::new(dir_icon)
-                            .size(px(17.0))
-                            .text_color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    ),
+                    .child(Icon::new(dir_icon).size(px(17.0)).text_color(if active {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    })),
             )
             .child(
                 record_text()
@@ -656,11 +656,7 @@ impl FileTransferView {
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> Div {
-        let mut actions = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(8.0));
+        let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.0));
 
         if item.is_active() {
             let pct_label = if item.total_bytes > 0 && item.transferred_bytes > 0 {

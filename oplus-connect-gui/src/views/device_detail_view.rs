@@ -38,18 +38,17 @@ impl DeviceDetailView {
         let connected_count = devices.iter().filter(|d| d.is_connected).count();
         let selected_idx = Self::resolve_selected_index(state);
 
-        let pager = selected_idx.and_then(|idx| Self::render_pager(devices, idx, locale, palette, cx));
+        let pager =
+            selected_idx.and_then(|idx| Self::render_pager(devices, idx, locale, palette, cx));
 
         let status_pill = (!empty).then(|| {
             div()
                 .h(px(28.0))
                 .px(px(10.0))
                 .rounded_full()
-                .bg(palette.elevated_bg.opacity(if palette.is_dark {
-                    0.72
-                } else {
-                    0.82
-                }))
+                .bg(palette
+                    .elevated_bg
+                    .opacity(if palette.is_dark { 0.72 } else { 0.82 }))
                 .border_1()
                 .border_color(palette.border.opacity(0.75))
                 .flex()
@@ -58,17 +57,13 @@ impl DeviceDetailView {
                 .text_size(px(FONT_CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(if connected_count > 0 {
-                            palette.connected
-                        } else {
-                            palette.text_muted
-                        }),
-                )
+                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                    if connected_count > 0 {
+                        palette.connected
+                    } else {
+                        palette.text_muted
+                    },
+                ))
                 .child(tr!(
                     locale,
                     "devices.summary",
@@ -393,7 +388,9 @@ impl DeviceDetailView {
                             .child(div().truncate().child(status_label)),
                     )
                     .when_some(toolbar, |node, bar| {
-                        node.child(bar.when(toolbar_above, |b| b.absolute().top(px(-72.0)).mt(px(0.0))))
+                        node.child(
+                            bar.when(toolbar_above, |b| b.absolute().top(px(-72.0)).mt(px(0.0))),
+                        )
                     })
             }))
     }
@@ -512,7 +509,8 @@ impl DeviceDetailView {
                 .rounded(px(RADIUS_CARD_SM))
                 .when(disabled, |el| el.opacity(0.4))
                 .when(!disabled, |el| {
-                    el.cursor_pointer().hover(move |s| s.bg(color.opacity(0.10)))
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(color.opacity(0.10)))
                 })
                 .child(Icon::new(icon).size(px(18.0)).text_color(color))
                 .child(
@@ -806,9 +804,8 @@ impl DeviceDetailView {
                         let device_id = click_id.clone();
                         cx.notify();
                         cx.spawn(async move |this, app| {
-                            let result = DaemonClient::new()
-                                .connect_device(&addr, &device_id)
-                                .await;
+                            let result =
+                                DaemonClient::new().connect_device(&addr, &device_id).await;
                             if let Err(error) = result {
                                 let _ = this.update(app, |view, cx| {
                                     if view.state.take_pending_connect(&device_id) {

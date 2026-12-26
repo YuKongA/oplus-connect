@@ -9,7 +9,9 @@ use super::{
     normalize_offer, offer_mids,
 };
 use crate::cast_input::{KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
-use crate::webrtc_net::{bind_udp_sockets, parse_remote_candidate, poll_readable_socket};
+use crate::webrtc_net::{
+    BoundSocket, bind_udp_sockets, parse_remote_candidate, poll_readable_socket,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     collections::VecDeque,
@@ -17,6 +19,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -32,6 +35,152 @@ use str0m::{
 use tokio::sync::mpsc;
 
 const PLI_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const VIDEO_DECODE_QUEUE_CAP: usize = 8;
+
+struct EncodedVideoFrame {
+    data: Arc<[u8]>,
+    pts_90khz: i64,
+}
+
+/// Offloads synchronous video decoding, scaling, and BGRA packing off the
+/// `str0m` UDP event loop so STUN/RTCP/NACK handling never stalls on decode.
+struct VideoDecodeWorker {
+    tx: Option<std_mpsc::SyncSender<EncodedVideoFrame>>,
+    shutdown: Arc<AtomicBool>,
+    needs_pli: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VideoDecodeWorker {
+    fn spawn(
+        codec: VideoCodec,
+        stop: Arc<AtomicBool>,
+        status: Arc<SharedStatus>,
+        frames: PeerFrames,
+    ) -> Result<Self> {
+        let (tx, rx) = std_mpsc::sync_channel::<EncodedVideoFrame>(VIDEO_DECODE_QUEUE_CAP);
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = shutdown.clone();
+        let needs_pli = Arc::new(AtomicBool::new(false));
+        let worker_pli = needs_pli.clone();
+
+        let thread = thread::Builder::new()
+            .name("oplus-video-decoder".into())
+            .spawn(move || {
+                let mut decoder = match VideoDecoder::new(codec) {
+                    Ok(decoder) => {
+                        let _ = init_tx.send(Ok(()));
+                        decoder
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                while let Ok(encoded) = rx.recv() {
+                    if stop.load(Ordering::Acquire) || worker_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match decoder.decode_annex_b(&encoded.data, encoded.pts_90khz) {
+                        Ok(outcome) => {
+                            if outcome.needs_keyframe {
+                                worker_pli.store(true, Ordering::Release);
+                            }
+                            if let Some(frame) = outcome.frame {
+                                status.width.store(frame.width, Ordering::Relaxed);
+                                status.height.store(frame.height, Ordering::Relaxed);
+                                status.frames_decoded.fetch_add(1, Ordering::Relaxed);
+                                frames.sender.publish(frames.id, frame);
+                                status.frames_presented.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "video frame decode failed");
+                            worker_pli.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            })
+            .context("spawning video decoder worker")?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(tx),
+                shutdown,
+                needs_pli,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                bail!("video decoder worker exited during initialization");
+            }
+        }
+    }
+
+    fn enqueue(&self, data: Arc<[u8]>, pts_90khz: i64) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        if let Err(std_mpsc::TrySendError::Full(_)) =
+            tx.try_send(EncodedVideoFrame { data, pts_90khz })
+        {
+            tracing::debug!("video decode queue full; dropping frame and requesting keyframe");
+            self.request_pli();
+        }
+    }
+
+    fn request_pli(&self) {
+        self.needs_pli.store(true, Ordering::Release);
+    }
+
+    fn has_pli_request(&self) -> bool {
+        self.needs_pli.load(Ordering::Acquire)
+    }
+
+    fn clear_pli_request(&self) {
+        self.needs_pli.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for VideoDecodeWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn try_recv_into_rtc(bound: &BoundSocket, udp_buf: &mut [u8], rtc: &mut Rtc) -> Result<bool> {
+    match bound.socket.recv_from(udp_buf) {
+        Ok((n, source)) => {
+            let recv = Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: bound.local_addr,
+                contents: (&udp_buf[..n]).try_into().context("invalid UDP datagram")?,
+            };
+            rtc.handle_input(Input::Receive(Instant::now(), recv))
+                .context("handling str0m UDP receive")?;
+            Ok(true)
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err).context("reading WebRTC UDP socket"),
+    }
+}
 
 /// One peer connection. A phone's audio-only peer legitimately decodes no video.
 pub struct MediaReceiver {
@@ -362,18 +511,24 @@ fn run_pipeline(
     let mut remote_ice_pending: VecDeque<String> = VecDeque::with_capacity(MAX_PENDING_ICE);
     let mut pending_dc_writes: VecDeque<Vec<u8>> = VecDeque::new();
     let mut data_channel: Option<ChannelId> = None;
-    let mut video_decoder = if wants_video {
-        Some(VideoDecoder::new(if config.h265_enabled {
-            VideoCodec::H265
-        } else {
-            VideoCodec::H264
-        })?)
+    let video_decoder = if wants_video {
+        Some(VideoDecodeWorker::spawn(
+            if config.h265_enabled {
+                VideoCodec::H265
+            } else {
+                VideoCodec::H264
+            },
+            Arc::clone(stop),
+            Arc::clone(status),
+            frames,
+        )?)
     } else {
         None
     };
     let mut audio_player: Option<OpusAudioPlayer> = None;
     let mut last_pli: Option<Instant> = None;
     let mut udp_buf = vec![0u8; 65_536];
+    let mut active_socket: usize = 0;
     let description_deadline = Instant::now() + DESCRIPTION_TIMEOUT;
 
     while !stop.load(Ordering::Acquire) && rtc.is_alive() {
@@ -414,36 +569,15 @@ fn run_pipeline(
                         }
                     }
                     Event::MediaData(media) => {
-                        if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_mut())
+                        if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_ref())
                             && media.mid == vmid
                         {
                             status.frames_received.fetch_add(1, Ordering::Relaxed);
                             status.video_pad_seen.store(true, Ordering::Release);
-                            let mut request_pli = !media.contiguous;
-                            match decoder.decode_annex_b(&media.data, media.time.numer() as i64) {
-                                Ok(outcome) => {
-                                    request_pli |= outcome.needs_keyframe;
-                                    if let Some(frame) = outcome.frame {
-                                        status.width.store(frame.width, Ordering::Relaxed);
-                                        status.height.store(frame.height, Ordering::Relaxed);
-                                        status.frames_decoded.fetch_add(1, Ordering::Relaxed);
-                                        frames.sender.publish(frames.id, frame);
-                                        status.frames_presented.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(%err, "video frame decode failed");
-                                    request_pli = true;
-                                }
+                            if !media.contiguous {
+                                decoder.request_pli();
                             }
-                            if request_pli
-                                && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL)
-                                && let Some(mut writer) = rtc.writer(vmid)
-                                && writer.is_request_keyframe_possible(KeyframeRequestKind::Pli)
-                            {
-                                let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
-                                last_pli = Some(Instant::now());
-                            }
+                            decoder.enqueue(media.data, media.time.numer() as i64);
                         } else if Some(media.mid) == audio_mid && wants_audio {
                             if audio_player.is_none() {
                                 match OpusAudioPlayer::new() {
@@ -578,7 +712,20 @@ fn run_pipeline(
             }
         }
 
-        // 5. Wait for an incoming UDP packet or next timeout slice (capped at 10ms for responsive input/stop).
+        // 4b. Forward any keyframe request raised on discontinuity or decode error.
+        if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_ref())
+            && decoder.has_pli_request()
+            && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL)
+            && let Some(mut writer) = rtc.writer(vmid)
+            && writer.is_request_keyframe_possible(KeyframeRequestKind::Pli)
+        {
+            decoder.clear_pli_request();
+            let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+            last_pli = Some(Instant::now());
+            continue;
+        }
+
+        // 5. Never starve str0m RTCP/STUN timers during continuous UDP bursts.
         let now = Instant::now();
         let wait = timeout
             .saturating_duration_since(now)
@@ -588,29 +735,29 @@ fn run_pipeline(
                 .context("handling str0m timeout")?;
             continue;
         }
+
+        // 6. Fast-path non-blocking UDP receive before sleeping in poll() so bursts
+        //    drain without per-packet poll() syscalls while keeping str0m's
+        //    single-mutation invariant.
+        let mut received_packet = false;
+        for offset in 0..sockets.len() {
+            let idx = (active_socket + offset) % sockets.len();
+            if try_recv_into_rtc(&sockets[idx], &mut udp_buf, &mut rtc)? {
+                active_socket = idx;
+                received_packet = true;
+                break;
+            }
+        }
+        if received_packet {
+            continue;
+        }
+
+        // 7. Wait for an incoming UDP packet or next timeout slice.
         if let Some(index) = poll_readable_socket(&sockets, wait)? {
-            let bound = &sockets[index];
-            match bound.socket.recv_from(&mut udp_buf) {
-                Ok((n, source)) => {
-                    let recv = Receive {
-                        proto: Protocol::Udp,
-                        source,
-                        destination: bound.local_addr,
-                        contents: (&udp_buf[..n]).try_into().context("invalid UDP datagram")?,
-                    };
-                    rtc.handle_input(Input::Receive(Instant::now(), recv))
-                        .context("handling str0m UDP receive")?;
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) =>
-                {
-                    rtc.handle_input(Input::Timeout(Instant::now()))
-                        .context("handling str0m timeout")?;
-                }
-                Err(err) => return Err(err).context("reading WebRTC UDP socket"),
+            active_socket = index;
+            if !try_recv_into_rtc(&sockets[index], &mut udp_buf, &mut rtc)? {
+                rtc.handle_input(Input::Timeout(Instant::now()))
+                    .context("handling str0m timeout")?;
             }
         } else {
             rtc.handle_input(Input::Timeout(Instant::now()))

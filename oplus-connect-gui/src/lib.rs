@@ -690,7 +690,10 @@ impl RootView {
                 const MACOS_TRAFFIC_LIGHT_HEIGHT_PX: f32 = 14.0;
                 Some(point(
                     px(14.0),
-                    px((views::cast_window::CAST_TOP_BAR_HEIGHT - MACOS_TRAFFIC_LIGHT_HEIGHT_PX) / 2.0),
+                    px(
+                        (views::cast_window::CAST_TOP_BAR_HEIGHT - MACOS_TRAFFIC_LIGHT_HEIGHT_PX)
+                            / 2.0,
+                    ),
                 ))
             }
             #[cfg(not(target_os = "macos"))]
@@ -1599,12 +1602,9 @@ impl Render for RootView {
             }));
         }
         self.prepare_settings_controls(window, cx);
-        let approval = self.approval_modal.render(
-            self.state.connection_request.as_ref(),
-            palette,
-            window,
-            cx,
-        );
+        let approval =
+            self.approval_modal
+                .render(self.state.connection_request.as_ref(), palette, window, cx);
         let direction = self.desired_direction();
         let language = self.desired_language(cx);
         let controls = self.settings_window.as_ref().map(|s| {

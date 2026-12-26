@@ -287,7 +287,13 @@ fn continuous_corner_radius(radius: f32, width: f32, height: f32) -> f32 {
         .min((width.min(height) * 0.48) / CONTINUOUS_CORNER_REACH)
 }
 
-fn eval_cubic(p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32), t: f32) -> (f32, f32) {
+fn eval_cubic(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
     let mt = 1.0 - t;
     let mt2 = mt * mt;
     let t2 = t * t;
@@ -935,7 +941,11 @@ impl CastWindow {
 
         #[cfg(target_os = "macos")]
         let pin_btn = {
-            let pin_tip = locale.text(if self.pinned { "cast.unpin" } else { "cast.pin" });
+            let pin_tip = locale.text(if self.pinned {
+                "cast.unpin"
+            } else {
+                "cast.pin"
+            });
             Some(
                 Self::tool_circle_button(
                     "cast-tool-pin",
@@ -1207,8 +1217,8 @@ impl Render for CastWindow {
             } else {
                 None
             };
-            let shadow_changed = settled_expanded.is_some()
-                && settled_expanded != self.last_macos_shadow_expanded;
+            let shadow_changed =
+                settled_expanded.is_some() && settled_expanded != self.last_macos_shadow_expanded;
             if shadow_changed {
                 self.last_macos_shadow_expanded = settled_expanded;
             }
@@ -1357,14 +1367,22 @@ impl Render for CastWindow {
                 },
             ))
             .when(self.frame.is_none(), |el| {
-                el.child(smooth_corner_canvas(screen_r, Some(rgb(0x14161A).into()), None))
+                el.child(smooth_corner_canvas(
+                    screen_r,
+                    Some(rgb(0x14161A).into()),
+                    None,
+                ))
             })
             .children(self.frame.clone().map(|frame| {
                 img(ImageSource::Render(frame))
                     .size_full()
                     .object_fit(ObjectFit::Fill)
             }))
-            .child(smooth_corner_canvas(screen_r, None, Some((1.0, bezel_border))));
+            .child(smooth_corner_canvas(
+                screen_r,
+                None,
+                Some((1.0, bezel_border)),
+            ));
 
         // Collapsing outer shell sits behind the stationary smooth-corner phone screen.
         // When expanded it keeps the normal desktop window corner radius; as it
@@ -1591,7 +1609,10 @@ mod tests {
         assert!((portrait - 360.0 * SCREEN_CORNER_RATIO).abs() < 0.01);
         assert_eq!(screen_corner_radius(780.0, 360.0), portrait);
         // Expanded window keeps normal window corner radius; shrinking expands to screen radius.
-        assert_eq!(shell_corner_radius(0.0, portrait), CAST_WINDOW_CORNER_RADIUS);
+        assert_eq!(
+            shell_corner_radius(0.0, portrait),
+            CAST_WINDOW_CORNER_RADIUS
+        );
         assert!((shell_corner_radius(1.0, portrait) - portrait).abs() < 1e-4);
         assert!(
             shell_corner_radius(0.5, portrait) > CAST_WINDOW_CORNER_RADIUS
@@ -1640,9 +1661,7 @@ mod tests {
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(360.0), px(780.0)));
         let r = screen_corner_radius(360.0, 780.0);
         assert!(build_smooth_corner_path(bounds, r, 0.0, PathBuilder::fill()).is_some());
-        assert!(
-            build_smooth_corner_path(bounds, r, 0.5, PathBuilder::stroke(px(1.0))).is_some()
-        );
+        assert!(build_smooth_corner_path(bounds, r, 0.5, PathBuilder::stroke(px(1.0))).is_some());
     }
 
     #[test]

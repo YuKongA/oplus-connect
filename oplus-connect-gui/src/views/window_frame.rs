@@ -319,9 +319,12 @@ impl WindowFrame {
             ))
         };
         [
-            edge_strip("resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown, |d| {
-                d.top_0().left(px(10.0)).right(px(10.0)).h(px(5.0))
-            }),
+            edge_strip(
+                "resize-top",
+                ResizeEdge::Top,
+                CursorStyle::ResizeUpDown,
+                |d| d.top_0().left(px(10.0)).right(px(10.0)).h(px(5.0)),
+            ),
             edge_strip(
                 "resize-bottom",
                 ResizeEdge::Bottom,
