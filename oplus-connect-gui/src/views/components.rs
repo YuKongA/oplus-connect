@@ -14,8 +14,11 @@ use gpui_kit::*;
 pub const SIDEBAR_WIDTH_PX: f32 = 174.0;
 pub const SIDEBAR_PADDING_X_PX: f32 = 10.0;
 pub const SIDEBAR_ITEM_HEIGHT_PX: f32 = 36.0;
-pub const HEADER_HEIGHT_PX: f32 = 44.0;
-pub const PAGE_HEADER_HEIGHT_PX: f32 = 56.0;
+pub const PAGE_HEADER_HEIGHT_PX: f32 = if cfg!(target_os = "macos") {
+    56.0
+} else {
+    48.0
+};
 pub const PAGE_CONTROL_HEIGHT_PX: f32 = 34.0;
 
 /// Safe inset at the right end of page headers so non-macOS floating window
@@ -23,7 +26,7 @@ pub const PAGE_CONTROL_HEIGHT_PX: f32 = 34.0;
 pub const WIN_CONTROLS_SAFE_RIGHT_PX: f32 = if cfg!(target_os = "macos") {
     16.0
 } else {
-    112.0
+    116.0
 };
 
 /// Single-side padding inside a 28px icon button holding a 16px glyph, used to
@@ -57,7 +60,6 @@ pub const RADIUS_DIALOG: f32 = 16.0;
 // ── Record row geometry ─────────────────────────────────────────────────────
 
 pub const RECORD_HEIGHT_PX: f32 = 64.0;
-pub const RECORD_GAP_PX: f32 = 8.0;
 pub const RECORD_ICON_PX: f32 = 36.0;
 pub const RECORD_SIDE_PADDING_PX: f32 = 16.0;
 pub const RECORD_CONTENT_GAP_PX: f32 = 12.0;
@@ -95,25 +97,34 @@ impl<T: InteractiveElement> WindowDragExt for T {
 }
 
 #[cfg(target_os = "macos")]
-pub fn ui_window_controls(_id_prefix: &'static str, _palette: ThemePalette) -> Div {
+pub fn ui_window_controls(
+    _id_prefix: &'static str,
+    _palette: ThemePalette,
+    _window: &Window,
+) -> Div {
     div()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div {
+pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette, window: &Window) -> Div {
     let hover = palette.win_ctrl_hover;
     let fg = palette.text_secondary;
+    let max_icon = if window.is_maximized() {
+        IconName::WindowRestore
+    } else {
+        IconName::WindowMaximize
+    };
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id((id_prefix, 1usize))
-                .size(px(26.0))
+                .size(px(28.0))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(palette.win_ctrl_bg)
                 .cursor_pointer()
@@ -125,12 +136,17 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                     cx.stop_propagation();
                     window.minimize_window();
                 })
-                .child(Icon::new(IconName::Minus).size(px(13.0)).text_color(fg)),
+                .child(
+                    Icon::new(IconName::WindowMinimize)
+                        .size(px(14.0))
+                        .mt(px(0.5))
+                        .text_color(fg),
+                ),
         )
         .child(
             div()
                 .id((id_prefix, 2usize))
-                .size(px(26.0))
+                .size(px(28.0))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(palette.win_ctrl_bg)
                 .cursor_pointer()
@@ -142,12 +158,12 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                     cx.stop_propagation();
                     window.zoom_window();
                 })
-                .child(Icon::new(IconName::Maximize).size(px(12.0)).text_color(fg)),
+                .child(Icon::new(max_icon).size(px(14.0)).text_color(fg)),
         )
         .child(
             div()
                 .id((id_prefix, 3usize))
-                .size(px(26.0))
+                .size(px(28.0))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(palette.win_ctrl_bg)
                 .cursor_pointer()
@@ -159,7 +175,11 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                     cx.stop_propagation();
                     window.remove_window();
                 })
-                .child(Icon::new(IconName::X).size(px(13.0)).text_color(fg)),
+                .child(
+                    Icon::new(IconName::WindowClose)
+                        .size(px(14.0))
+                        .text_color(fg),
+                ),
         )
 }
 
@@ -167,6 +187,7 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
 pub fn ui_floating_window_controls(
     id_prefix: &'static str,
     _palette: ThemePalette,
+    _window: &Window,
 ) -> Stateful<Div> {
     div().id((id_prefix, 0usize))
 }
@@ -175,6 +196,7 @@ pub fn ui_floating_window_controls(
 pub fn ui_floating_window_controls(
     id_prefix: &'static str,
     palette: ThemePalette,
+    window: &Window,
 ) -> Stateful<Div> {
     div()
         .id((id_prefix, 0usize))
@@ -184,7 +206,7 @@ pub fn ui_floating_window_controls(
         .h(px(PAGE_HEADER_HEIGHT_PX))
         .flex()
         .items_center()
-        .child(ui_window_controls(id_prefix, palette))
+        .child(ui_window_controls(id_prefix, palette, window))
 }
 
 // ── PageLayout ──────────────────────────────────────────────────────────────
@@ -272,17 +294,6 @@ impl PageLayout {
         {
             button
         }
-    }
-
-    pub fn filters(self) -> Div {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(self.inset)
-            .pb(px(12.0))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
     }
 
     pub fn body() -> Div {
@@ -502,7 +513,6 @@ pub fn ui_icon_button(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentedSize {
     Md,
-    Page,
     PageInline,
 }
 
@@ -520,12 +530,11 @@ pub fn ui_segmented_control(
     palette: ThemePalette,
     options: Vec<SegmentedOption>,
 ) -> Div {
-    let page = matches!(size, SegmentedSize::Page | SegmentedSize::PageInline);
-    let leading = size == SegmentedSize::Page;
+    let page = size == SegmentedSize::PageInline;
     let track_padding = if page { 3.0 } else { 2.5 };
     let (track_h, track_r, item_r, font) = match size {
         SegmentedSize::Md => (30.0, RADIUS_MD, RADIUS_SM, FONT_CAPTION),
-        SegmentedSize::Page | SegmentedSize::PageInline => {
+        SegmentedSize::PageInline => {
             let radius = PAGE_CONTROL_HEIGHT_PX / 2.0;
             (
                 PAGE_CONTROL_HEIGHT_PX,
@@ -555,11 +564,7 @@ pub fn ui_segmented_control(
             div()
                 .id(opt.id)
                 .h_full()
-                .when_else(
-                    leading,
-                    |d| d.px(px(RECORD_SIDE_PADDING_PX - track_padding)),
-                    |d| d.px(px(10.0)),
-                )
+                .px(px(10.0))
                 .rounded(px(item_r))
                 .bg(if selected {
                     palette.segmented_active_bg
@@ -845,17 +850,80 @@ pub fn record_surface(palette: ThemePalette) -> Div {
         .bg(palette.elevated_bg)
 }
 
-pub fn record_row(id: impl Into<ElementId>, palette: ThemePalette) -> Stateful<Div> {
-    record_surface(palette)
+pub fn record_panel_header(
+    title: impl Into<SharedString>,
+    count: usize,
+    palette: ThemePalette,
+    trailing: Option<AnyElement>,
+) -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(RECORD_SIDE_PADDING_PX))
+        .pt(px(12.0))
+        .pb(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(PAGE_CONTROL_HEIGHT_PX))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FONT_TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(title.into()),
+                        )
+                        .when(count > 0, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(palette.text_muted)
+                                    .child(count.to_string()),
+                            )
+                        }),
+                )
+                .children(trailing),
+        )
+}
+
+pub fn record_row_divider(palette: ThemePalette) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left(px(RECORD_TITLE_OFFSET_PX))
+        .right(px(20.0))
+        .h(px(1.0))
+        .bg(palette.border.opacity(0.5))
+}
+
+pub fn record_row(id: impl Into<ElementId>, first: bool, palette: ThemePalette) -> Stateful<Div> {
+    div()
         .id(id)
         .group("record-row")
+        .relative()
+        .w_full()
+        .min_w_0()
         .min_h(px(RECORD_HEIGHT_PX))
         .px(px(RECORD_SIDE_PADDING_PX))
         .flex()
         .items_center()
         .gap(px(RECORD_CONTENT_GAP_PX))
-        .hover(move |s| s.bg(palette.elevated_bg.blend(palette.surface_hover)))
-        .active(move |s| s.bg(palette.elevated_bg.blend(palette.accent.opacity(0.08))))
+        .hover(move |s| s.bg(palette.surface_hover))
+        .active(move |s| s.bg(palette.accent.opacity(0.08)))
+        .when(!first, |row| row.child(record_row_divider(palette)))
 }
 
 pub fn record_text() -> Div {

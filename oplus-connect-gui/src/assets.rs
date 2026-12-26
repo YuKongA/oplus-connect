@@ -238,8 +238,10 @@ mod tests {
             "icons/chevron-down.svg",
             "icons/chevron-up.svg",
             "icons/check.svg",
-            "icons/minus.svg",
-            "icons/maximize.svg",
+            "icons/window-minimize.svg",
+            "icons/window-maximize.svg",
+            "icons/window-restore.svg",
+            "icons/window-close.svg",
             "logo.png",
             "devices/ambient_glow.svg",
         ] {

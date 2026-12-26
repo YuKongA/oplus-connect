@@ -35,7 +35,7 @@ impl WindowFrame {
             .flex_shrink_0()
             .h_full()
             .bg(palette.sidebar_surface())
-            .pb(px(12.0))
+            .pb(px(SIDEBAR_PADDING_X_PX))
             .flex()
             .flex_col()
             .justify_between()

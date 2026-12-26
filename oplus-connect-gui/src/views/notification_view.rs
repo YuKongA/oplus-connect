@@ -1,10 +1,10 @@
-use crate::i18n::{Locale, tr};
+use crate::i18n::Locale;
 use crate::state::*;
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    FONT_BODY_COMPACT, FONT_CAPTION, PageLayout, RADIUS_CARD_SM, RECORD_GAP_PX, RECORD_ICON_PX,
-    record_delete_button, record_meta, record_row, record_text, record_title,
-    ui_clear_history_button,
+    FONT_BODY_COMPACT, FONT_CAPTION, PageLayout, RADIUS_CARD_SM, RECORD_ICON_PX,
+    record_delete_button, record_meta, record_panel_header, record_row, record_surface,
+    record_text, record_title, ui_clear_history_button,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -27,70 +27,87 @@ impl NotificationView {
         let total_count = state.notification_history.len();
         let confirming_clear = state.is_confirming("clear_notifications");
 
-        let tools = div()
-            .when(total_count > 0, |row| {
-                row.child(
-                    div()
-                        .text_size(px(FONT_CAPTION))
-                        .text_color(palette.text_muted)
-                        .child(tr!(locale, "view.count", count = total_count)),
-                )
-            })
-            .when(total_count > 0, |row| {
-                row.child(
-                    PageLayout::actions()
-                        .ml_auto()
-                        .child(ui_clear_history_button(
-                            "btn-clear-notifications",
-                            locale.text("notification.clear_all"),
-                            locale.text("clipboard.clear_confirm"),
-                            confirming_clear,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                if this.state.request_confirm("clear_notifications") {
-                                    this.state.clear_notifications();
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                )
-            });
+        let tools = div().when(total_count > 0, |row| {
+            row.child(
+                PageLayout::actions()
+                    .ml_auto()
+                    .child(ui_clear_history_button(
+                        "btn-clear-notifications",
+                        locale.text("notification.clear_all"),
+                        locale.text("clipboard.clear_confirm"),
+                        confirming_clear,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            if this.state.request_confirm("clear_notifications") {
+                                this.state.clear_notifications();
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+        });
 
-        layout
-            .page(locale.text("notification.title"), palette, tools)
-            .bg(palette.list_canvas)
-            .child(PageLayout::body().child(if rows.item_count() == 0 {
-                div()
-                    .w_full()
-                    .px(layout.inset)
-                    .child(PageLayout::empty_state(
+        let item_count = rows.item_count();
+        let panel_header = record_panel_header(
+            locale.text("notification.history_title"),
+            item_count,
+            palette,
+            None,
+        );
+
+        let panel = if item_count == 0 {
+            record_surface(palette)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(panel_header)
+                .child(
+                    PageLayout::empty_state(
                         IconName::Bell,
                         locale.text("notification.empty"),
                         locale.text("notification.empty_hint"),
                         palette,
-                    ))
-                    .into_any_element()
-            } else {
-                let inset = layout.inset;
-                list(
-                    rows,
-                    cx.processor(move |this, index, _, cx| {
-                        let row = this.state.notification_row(index);
-                        div()
-                            .w_full()
-                            .px(inset)
-                            .pb(px(RECORD_GAP_PX))
-                            .child(Self::render_card(row, palette, cx))
-                            .into_any_element()
-                    }),
+                    )
+                    .py(px(36.0)),
                 )
-                .size_full()
-                .into_any_element()
-            }))
+        } else {
+            record_surface(palette)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(panel_header)
+                .child(
+                    div().flex_1().min_h_0().w_full().child(
+                        list(
+                            rows,
+                            cx.processor(move |this, index, _, cx| {
+                                let row = this.state.notification_row(index);
+                                Self::render_card(row, index == 0, palette, cx).into_any_element()
+                            }),
+                        )
+                        .size_full(),
+                    ),
+                )
+        };
+
+        layout
+            .page(locale.text("notification.title"), palette, tools)
+            .bg(palette.list_canvas)
+            .child(
+                PageLayout::body()
+                    .px(layout.inset)
+                    .pb(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .child(panel),
+            )
     }
 
     fn render_card(
         item: &NotificationRecord,
+        first: bool,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
@@ -146,7 +163,7 @@ impl NotificationView {
                 .into_any_element(),
         };
 
-        record_row(item.key.clone(), palette)
+        record_row(item.key.clone(), first, palette)
             .py(px(10.0))
             .cursor_pointer()
             .when(has_body, |el| el.items_start())

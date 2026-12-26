@@ -129,6 +129,7 @@ impl MainContainer {
                     .child(components::ui_floating_window_controls(
                         "float-win",
                         palette,
+                        window,
                     )),
             )
             .when(state.settings_open, |el| {

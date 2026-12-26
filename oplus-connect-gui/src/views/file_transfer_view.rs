@@ -2,11 +2,11 @@ use crate::i18n::{Locale, tr};
 use crate::state::*;
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    FONT_CAPTION, FONT_TITLE, PAGE_CONTROL_HEIGHT_PX, PageLayout, RADIUS_CARD_LG,
-    RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX, RECORD_ICON_PX, RECORD_SIDE_PADDING_PX,
-    RECORD_TITLE_OFFSET_PX, SegmentedOption, SegmentedSize, UiButtonVariant, record_meta,
-    record_surface, record_text, record_title, ui_danger_pill, ui_icon_button, ui_pill_button,
-    ui_progress_bar, ui_segmented_control,
+    FONT_CAPTION, FONT_TITLE, PageLayout, RADIUS_CARD_LG, RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX,
+    RECORD_ICON_PX, RECORD_SIDE_PADDING_PX, RECORD_TITLE_OFFSET_PX, SegmentedOption, SegmentedSize,
+    UiButtonVariant, record_meta, record_panel_header, record_row_divider, record_surface,
+    record_text, record_title, ui_danger_pill, ui_icon_button, ui_pill_button, ui_progress_bar,
+    ui_segmented_control,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -429,46 +429,15 @@ impl FileTransferView {
         })
         .collect();
 
-        let history_header = div()
-            .w_full()
-            .px(px(RECORD_SIDE_PADDING_PX))
-            .pt(px(12.0))
-            .pb(px(8.0))
-            .child(
-                div()
-                    .w_full()
-                    .h(px(PAGE_CONTROL_HEIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(locale.text("file_share.history_title")),
-                            )
-                            .when(history_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .text_size(px(FONT_CAPTION))
-                                        .text_color(palette.text_muted)
-                                        .child(history_count.to_string()),
-                                )
-                            }),
-                    )
-                    .child(ui_segmented_control(
-                        SegmentedSize::PageInline,
-                        palette,
-                        filter_options,
-                    )),
-            );
+        let history_header = record_panel_header(
+            locale.text("file_share.history_title"),
+            history_count,
+            palette,
+            Some(
+                ui_segmented_control(SegmentedSize::PageInline, palette, filter_options)
+                    .into_any_element(),
+            ),
+        );
 
         let mut panel = record_surface(palette).flex().flex_col().overflow_hidden();
 
@@ -617,17 +586,7 @@ impl FileTransferView {
             .hover(move |s| s.bg(palette.surface_hover))
             .when(first && active, |r| r.rounded_t(px(RADIUS_CARD_LG)))
             .when(last, |r| r.rounded_b(px(RADIUS_CARD_LG)))
-            .when(!first, |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(RECORD_TITLE_OFFSET_PX))
-                        .right(px(20.0))
-                        .h(px(1.0))
-                        .bg(palette.border.opacity(0.5)),
-                )
-            })
+            .when(!first, |row| row.child(record_row_divider(palette)))
             .child(top_row)
             .when(active && item.total_bytes > 0, |row| {
                 let ratio =

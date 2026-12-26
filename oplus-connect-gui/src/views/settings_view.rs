@@ -4,7 +4,7 @@ use crate::kms_settings::ExitDirection;
 use crate::state::{AppState, SettingsTab};
 use crate::theme::{Theme, ThemeMode, ThemePalette};
 use crate::views::components::{
-    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, HEADER_HEIGHT_PX, RADIUS_CARD_SM,
+    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM,
     RADIUS_CONTROL, RADIUS_DIALOG, SegmentedOption, SegmentedSize, WindowDragExt, ui_control_row,
     ui_grouped_card, ui_icon_button, ui_kv_row, ui_popover_backdrop, ui_popover_menu_row,
     ui_popover_surface, ui_section_label, ui_segmented_control, ui_switch_row, ui_window_controls,
@@ -25,7 +25,7 @@ impl SettingsView {
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         palette: ThemePalette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
@@ -36,7 +36,7 @@ impl SettingsView {
             let strip = div()
                 .id("settings-modal-top-strip")
                 .w_full()
-                .h(px(HEADER_HEIGHT_PX))
+                .h(px(PAGE_HEADER_HEIGHT_PX))
                 .flex_shrink_0()
                 .pr(px(10.0))
                 .flex()
@@ -50,7 +50,7 @@ impl SettingsView {
             let strip = strip.pl(px(88.0));
             strip
                 .child(div().flex_1().h_full().window_drag_area())
-                .child(ui_window_controls("settings-win", palette))
+                .child(ui_window_controls("settings-win", palette, window))
         };
 
         let language_menu_open = state.language_menu_open && active_tab == SettingsTab::General;

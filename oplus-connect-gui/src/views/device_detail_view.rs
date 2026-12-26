@@ -35,50 +35,14 @@ impl DeviceDetailView {
         let layout = PageLayout::for_records(width);
         let devices = &state.known_devices;
         let empty = devices.is_empty();
-        let connected_count = devices.iter().filter(|d| d.is_connected).count();
         let selected_idx = Self::resolve_selected_index(state);
 
         let pager =
             selected_idx.and_then(|idx| Self::render_pager(devices, idx, locale, palette, cx));
 
-        let status_pill = (!empty).then(|| {
-            div()
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded_full()
-                .bg(palette
-                    .elevated_bg
-                    .opacity(if palette.is_dark { 0.72 } else { 0.82 }))
-                .border_1()
-                .border_color(palette.border.opacity(0.75))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(px(FONT_CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_secondary)
-                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
-                    if connected_count > 0 {
-                        palette.connected
-                    } else {
-                        palette.text_muted
-                    },
-                ))
-                .child(tr!(
-                    locale,
-                    "devices.summary",
-                    connected = connected_count,
-                    saved = devices.len(),
-                ))
+        let tools = div().when_some(pager, |row, pager| {
+            row.child(PageLayout::actions().ml_auto().child(pager))
         });
-
-        let tools = div().child(
-            PageLayout::actions()
-                .ml_auto()
-                .gap(px(8.0))
-                .children(status_pill)
-                .children(pager),
-        );
 
         let page = layout
             .page(locale.text("devices.title"), palette, tools)

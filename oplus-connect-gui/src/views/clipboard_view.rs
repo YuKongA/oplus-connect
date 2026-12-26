@@ -2,9 +2,10 @@ use crate::i18n::{Locale, tr};
 use crate::state::*;
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    PageLayout, RADIUS_CARD_SM, RECORD_GAP_PX, RECORD_ICON_PX, SegmentedOption, SegmentedSize,
-    UiButtonVariant, record_delete_button, record_meta, record_row, record_text, record_title,
-    ui_clear_history_button, ui_icon_button, ui_pill_button, ui_segmented_control,
+    PageLayout, RADIUS_CARD_SM, RECORD_ICON_PX, SegmentedOption, SegmentedSize, UiButtonVariant,
+    record_delete_button, record_meta, record_panel_header, record_row, record_surface,
+    record_text, record_title, ui_clear_history_button, ui_icon_button, ui_pill_button,
+    ui_segmented_control,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -67,7 +68,7 @@ impl ClipboardView {
         );
 
         let filters = ui_segmented_control(
-            SegmentedSize::Page,
+            SegmentedSize::PageInline,
             palette,
             [
                 (ClipboardFilter::All, "clipboard.filter.all", "clip-all"),
@@ -103,42 +104,68 @@ impl ClipboardView {
             .collect(),
         );
 
-        layout
-            .page(locale.text("clipboard.title"), palette, tools)
-            .bg(palette.list_canvas)
-            .child(layout.filters().child(filters))
-            .child(PageLayout::body().child(if rows.item_count() == 0 {
-                div()
-                    .w_full()
-                    .px(layout.inset)
-                    .child(PageLayout::empty_state(
+        let item_count = rows.item_count();
+        let panel_header = record_panel_header(
+            locale.text("clipboard.history_title"),
+            item_count,
+            palette,
+            Some(filters.into_any_element()),
+        );
+
+        let panel = if item_count == 0 {
+            record_surface(palette)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(panel_header)
+                .child(
+                    PageLayout::empty_state(
                         IconName::Clipboard,
                         locale.text("clipboard.empty"),
                         locale.text("clipboard.empty_hint"),
                         palette,
-                    ))
-                    .into_any_element()
-            } else {
-                let inset = layout.inset;
-                list(
-                    rows,
-                    cx.processor(move |this, index, _, cx| {
-                        let row = this.state.clipboard_row(index);
-                        div()
-                            .w_full()
-                            .px(inset)
-                            .pb(px(RECORD_GAP_PX))
-                            .child(Self::render_card(row, &this.state, palette, cx))
-                            .into_any_element()
-                    }),
+                    )
+                    .py(px(36.0)),
                 )
-                .size_full()
-                .into_any_element()
-            }))
+        } else {
+            record_surface(palette)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(panel_header)
+                .child(
+                    div().flex_1().min_h_0().w_full().child(
+                        list(
+                            rows,
+                            cx.processor(move |this, index, _, cx| {
+                                let row = this.state.clipboard_row(index);
+                                Self::render_card(row, index == 0, &this.state, palette, cx)
+                                    .into_any_element()
+                            }),
+                        )
+                        .size_full(),
+                    ),
+                )
+        };
+
+        layout
+            .page(locale.text("clipboard.title"), palette, tools)
+            .bg(palette.list_canvas)
+            .child(
+                PageLayout::body()
+                    .px(layout.inset)
+                    .pb(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .child(panel),
+            )
     }
 
     fn render_card(
         record: &ClipboardRecord,
+        first: bool,
         state: &AppState,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
@@ -186,7 +213,7 @@ impl ClipboardView {
         let meta_line = format!("{source_label} · {meta_detail}");
         let preview = record.content.replace(['\r', '\n'], " ");
 
-        record_row(record.id.clone(), palette)
+        record_row(record.id.clone(), first, palette)
             .py(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
