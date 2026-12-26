@@ -344,7 +344,7 @@ jobs:
         with:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('flake.nix', 'oplus-connect-gui/Cargo.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
-          gc-max-store-size-linux: 5G
+          gc-max-store-size-linux: 4G
           save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Check Nix formatting
@@ -378,20 +378,88 @@ jobs:
     name: Build package (macOS arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
+    env:
+      IDROID_WORK_DIR: /tmp/idroid-work
+      IDROID_ROOT: /tmp/idroid-work/root
+      IDROID_IKERNEL: /tmp/idroid-work/host/ikernel
+      IDROID_RUNNER: /tmp/idroid-work/host/run-xcodebuild-linux.sh
+      APPLE_CODESIGN_VERSION: "0.29.0"
     steps:
       - name: Check out source
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      - name: Prepare iDroid work directory
+        shell: bash
+        run: |
+          sudo mkdir -p "$IDROID_WORK_DIR"
+          sudo chown "$(id -u):$(id -g)" "$IDROID_WORK_DIR"
+
+      - name: Restore iDroid macOS environment
+        id: idroid-env
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /tmp/idroid-work/host/ikernel
+            /tmp/idroid-work/host/run-xcodebuild-linux.sh
+            /tmp/idroid-work/root
+          key: macos-idroid-env-v1
+
       - name: Provision Apple Xcode on ARM64 Linux (iDroid)
         id: xcode
+        if: steps.idroid-env.outputs.cache-hit != 'true'
         uses: owngoal-dev/xcodebuild-linux-action-arm64@main
         with:
           work-dir: /tmp/idroid-work
           enable-network: "true"
-          mount-workspace: "true"
+          mount-workspace: "false"
           prepare-swiftpm: "false"
+
+      - name: Trim iOS platforms and verify iDroid environment
+        if: steps.idroid-env.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$IDROID_WORK_DIR/host"
+          cp -f "${{ steps.xcode.outputs.ikernel }}" "$IDROID_IKERNEL"
+          cp -f "${{ steps.xcode.outputs.runner }}" "$IDROID_RUNNER"
+          chmod +x "$IDROID_IKERNEL" "$IDROID_RUNNER"
+
+          # macOS arm64 builds do not need iOS device/simulator platforms.
+          PLATFORMS="$IDROID_ROOT/Applications/Xcode.app/Contents/Developer/Platforms"
+          for plat in iPhoneOS.platform iPhoneSimulator.platform; do
+            if [ -d "${PLATFORMS}/${plat}" ]; then
+              chmod -R u+w "${PLATFORMS}/${plat}" 2>/dev/null || true
+              rm -rf "${PLATFORMS}/${plat}"
+            fi
+          done
+          rm -rf "$IDROID_WORK_DIR/build-ikernel" "$IDROID_WORK_DIR/fwprep" "$IDROID_WORK_DIR/guest-dns"
+
+          "$IDROID_IKERNEL" --root "$IDROID_ROOT" --panel-port 0 /bin/sh -c '
+            set -e
+            export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+            echo "macOS SDK: $(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang --version | head -n 1
+            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc --version | head -n 1
+          '
+          du -sh "$IDROID_ROOT" "$IDROID_WORK_DIR/host"
+
+      - name: Save iDroid macOS environment
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.idroid-env.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /tmp/idroid-work/host/ikernel
+            /tmp/idroid-work/host/run-xcodebuild-linux.sh
+            /tmp/idroid-work/root
+          key: ${{ steps.idroid-env.outputs.cache-primary-key }}
+
+      - name: Bind-mount workspace into macOS guest
+        shell: bash
+        run: |
+          mkdir -p "$IDROID_ROOT/work/workspace"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$IDROID_ROOT/work/workspace"
 
       - name: Resolve latest stable Rust toolchain for aarch64-apple-darwin
         id: rust-meta
@@ -414,26 +482,52 @@ jobs:
           print(f"xz_hash={target['xz_hash']}")
           PY
 
-      - name: Install macOS arm64 Rust toolchain into guest /opt/rust
+      - name: Restore Rust toolchain and rcodesign
+        id: rust-tools
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/opt/rust
+            ${{ runner.temp }}/rcodesign
+          key: macos-idroid-rust-v1-${{ steps.rust-meta.outputs.version }}-rcodesign-${{ env.APPLE_CODESIGN_VERSION }}
+
+      - name: Install macOS arm64 Rust toolchain and rcodesign
+        if: steps.rust-tools.outputs.cache-hit != 'true'
         shell: bash
         env:
-          GUEST_ROOT: ${{ steps.xcode.outputs.root }}
           RUST_XZ_URL: ${{ steps.rust-meta.outputs.xz_url }}
           RUST_XZ_HASH: ${{ steps.rust-meta.outputs.xz_hash }}
         run: |
           set -euo pipefail
-          TMP_RUST="$(mktemp -d)"
-          trap 'rm -rf "$TMP_RUST"' EXIT
-          ARCHIVE="$TMP_RUST/rust-macos-arm64.tar.xz"
+          TMP_TOOLS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TOOLS"' EXIT
+
+          ARCHIVE="$TMP_TOOLS/rust-macos-arm64.tar.xz"
           curl -fsSL "$RUST_XZ_URL" -o "$ARCHIVE"
           echo "${RUST_XZ_HASH}  ${ARCHIVE}" | sha256sum --check -
-          tar -xJf "$ARCHIVE" -C "$TMP_RUST"
-          INSTALLER_DIR="$(find "$TMP_RUST" -mindepth 1 -maxdepth 1 -type d -name 'rust-*' | head -n1)"
-          INSTALL_ARGS=(--prefix="${GUEST_ROOT}/opt/rust" --disable-ldconfig)
+          tar -xJf "$ARCHIVE" -C "$TMP_TOOLS"
+          INSTALLER_DIR="$(find "$TMP_TOOLS" -mindepth 1 -maxdepth 1 -type d -name 'rust-*' | head -n1)"
+          INSTALL_ARGS=(--prefix="${IDROID_ROOT}/opt/rust" --disable-ldconfig)
           if [ -f "$INSTALLER_DIR/components" ] && grep -qx 'rust-docs' "$INSTALLER_DIR/components"; then
             INSTALL_ARGS+=(--without=rust-docs)
           fi
           "$INSTALLER_DIR/install.sh" "${INSTALL_ARGS[@]}"
+
+          mkdir -p "$RUNNER_TEMP/rcodesign"
+          curl -fsSL \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${APPLE_CODESIGN_VERSION}/apple-codesign-${APPLE_CODESIGN_VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$TMP_TOOLS"
+          RCODESIGN_SRC="$(find "$TMP_TOOLS" -type f -name rcodesign | head -n1)"
+          install -m 0755 "$RCODESIGN_SRC" "$RUNNER_TEMP/rcodesign/rcodesign"
+
+      - name: Save Rust toolchain and rcodesign
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rust-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/opt/rust
+            ${{ runner.temp }}/rcodesign
+          key: ${{ steps.rust-tools.outputs.cache-primary-key }}
 
       - name: Compute cache keys
         id: cache-keys
@@ -452,17 +546,19 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: |
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/index
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/cache
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/git/db
-          key: macos-idroid-cargo-v1-${{ steps.cache-keys.outputs.lock }}
+            /tmp/idroid-work/root/work/cargo-home/registry/index
+            /tmp/idroid-work/root/work/cargo-home/registry/cache
+            /tmp/idroid-work/root/work/cargo-home/registry/src
+            /tmp/idroid-work/root/work/cargo-home/git/db
+          key: macos-idroid-cargo-v2-${{ steps.cache-keys.outputs.lock }}
           restore-keys: |
-            macos-idroid-cargo-v1-
+            macos-idroid-cargo-v2-
 
       - name: Pre-fetch Cargo dependencies on Linux host
+        if: steps.cargo-downloads.outputs.cache-hit != 'true'
         shell: bash
         env:
-          CARGO_HOME: ${{ steps.xcode.outputs.root }}/work/cargo-home
+          CARGO_HOME: /tmp/idroid-work/root/work/cargo-home
         run: |
           set -euo pipefail
           mkdir -p "$CARGO_HOME"
@@ -479,15 +575,15 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: target-macos
-          key: macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-${{ steps.cache-keys.outputs.deps }}
+          key: macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-
+            macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-
 
       - name: Build oplus-connect-gui inside macOS guest (ikernel)
         shell: bash
         run: |
           set -euo pipefail
-          cat <<'EOF' > "${{ steps.xcode.outputs.root }}/work/build-macos.sh"
+          cat <<'EOF' > "$IDROID_ROOT/work/build-macos.sh"
           #!/bin/bash
           set -euo pipefail
 
@@ -540,11 +636,11 @@ jobs:
             rm -f /work/workspace/dist-icon/AppIcon.icns
           fi
           EOF
-          chmod +x "${{ steps.xcode.outputs.root }}/work/build-macos.sh"
+          chmod +x "$IDROID_ROOT/work/build-macos.sh"
 
-          "${{ steps.xcode.outputs.runner }}" \
-            --root "${{ steps.xcode.outputs.root }}" \
-            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+          "$IDROID_RUNNER" \
+            --root "$IDROID_ROOT" \
+            --ikernel "$IDROID_IKERNEL" \
             --timeout 2400 \
             -- /bin/bash /work/build-macos.sh
 
@@ -558,6 +654,7 @@ jobs:
           ICNS_PATH="dist-icon/AppIcon.icns"
           mkdir -p dist-icon
           if [ ! -s "$ICNS_PATH" ]; then
+            sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends python3-pil
             python3 - <<'PY'
           from PIL import Image
@@ -578,15 +675,7 @@ jobs:
           cp "$ICNS_PATH" "${APP_DIR}/Contents/Resources/AppIcon.icns"
           chmod +x "${APP_DIR}/Contents/MacOS/oplus-connect-gui"
 
-          RCODESIGN_VER="0.29.0"
-          RCODESIGN_TMP="$(mktemp -d)"
-          trap 'rm -rf "$RCODESIGN_TMP"' EXIT
-          curl -fsSL \
-            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${RCODESIGN_VER}/apple-codesign-${RCODESIGN_VER}-aarch64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C "$RCODESIGN_TMP"
-          RCODESIGN_BIN="$(find "$RCODESIGN_TMP" -type f -name rcodesign | head -n1)"
-          chmod +x "$RCODESIGN_BIN"
-
+          RCODESIGN_BIN="$RUNNER_TEMP/rcodesign/rcodesign"
           "$RCODESIGN_BIN" sign "$APP_DIR"
           "$RCODESIGN_BIN" print-signature-info "${APP_DIR}/Contents/MacOS/oplus-connect-gui" || true
 
@@ -611,9 +700,10 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: |
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/index
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/cache
-            ${{ steps.xcode.outputs.root }}/work/cargo-home/git/db
+            /tmp/idroid-work/root/work/cargo-home/registry/index
+            /tmp/idroid-work/root/work/cargo-home/registry/cache
+            /tmp/idroid-work/root/work/cargo-home/registry/src
+            /tmp/idroid-work/root/work/cargo-home/git/db
           key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
 
       - name: Prune compiled artifacts before caching
@@ -640,6 +730,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     concurrency:
       group: pre-release
       cancel-in-progress: false
@@ -698,3 +789,74 @@ jobs:
 
           gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
             -f sha="$GITHUB_SHA" -F force=true --silent
+
+      - name: Prune superseded caches
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo 'The default branch has advanced. Skipping cache pruning.'
+            exit 0
+          fi
+
+          gh api --paginate --slurp \
+            "repos/$GH_REPO/actions/caches?ref=refs/heads/$GITHUB_REF_NAME&per_page=100&sort=last_accessed_at&direction=desc" \
+            > "$RUNNER_TEMP/caches.json"
+
+          python3 - "$GH_REPO" "$RUNNER_TEMP/caches.json" <<'PY'
+          import json, subprocess, sys
+
+          repo, path = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as fh:
+              pages = json.load(fh)
+          caches = [c for page in pages for c in page.get("actions_caches", [])]
+          caches.sort(
+              key=lambda c: (c.get("last_accessed_at") or "", c.get("created_at") or "", c.get("id") or 0),
+              reverse=True,
+          )
+
+          prefixes = (
+              "Linux-arch-cargo-",
+              "Linux-arch-test-target-",
+              "Linux-arch-build-target-",
+              "nix-Linux-",
+              "macos-idroid-env-",
+              "macos-idroid-rust-",
+              "macos-idroid-cargo-",
+              "macos-idroid-target-",
+          )
+
+          kept = set()
+          reclaimed = 0
+          deleted = 0
+          for cache in caches:
+              key = cache.get("key") or ""
+              prefix = next((p for p in prefixes if key.startswith(p)), None)
+              if prefix is None:
+                  continue
+              size_mb = (cache.get("size_in_bytes") or 0) / (1024 * 1024)
+              if prefix not in kept:
+                  kept.add(prefix)
+                  print(f"keep   [{prefix}] {key} ({size_mb:.1f} MiB)")
+                  continue
+              cid = cache["id"]
+              res = subprocess.run(
+                  ["gh", "api", "--method", "DELETE", f"repos/{repo}/actions/caches/{cid}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode == 0:
+                  deleted += 1
+                  reclaimed += cache.get("size_in_bytes") or 0
+                  print(f"delete [{prefix}] {key} ({size_mb:.1f} MiB)")
+              else:
+                  print(f"warn   failed to delete {key} (id={cid}): {res.stderr.strip()}")
+
+          print(f"Pruned {deleted} superseded cache(s), reclaimed {reclaimed / (1024 * 1024):.1f} MiB.")
+          PY
