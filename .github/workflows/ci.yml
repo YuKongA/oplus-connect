@@ -374,10 +374,269 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  macos:
+    name: Build package (macOS arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Provision Apple Xcode on ARM64 Linux (iDroid)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        with:
+          work-dir: /tmp/idroid-work
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
+
+      - name: Resolve latest stable Rust toolchain for aarch64-apple-darwin
+        id: rust-meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib, urllib.request
+
+          url = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
+          with urllib.request.urlopen(url, timeout=30) as resp:
+              data = tomllib.loads(resp.read().decode("utf-8"))
+
+          pkg = data["pkg"]["rust"]
+          target = pkg["target"]["aarch64-apple-darwin"]
+          assert target.get("available"), "aarch64-apple-darwin stable Rust is not available"
+          version = pkg["version"].split()[0]
+          print(f"version={version}")
+          print(f"xz_url={target['xz_url']}")
+          print(f"xz_hash={target['xz_hash']}")
+          PY
+
+      - name: Install macOS arm64 Rust toolchain into guest /opt/rust
+        shell: bash
+        env:
+          GUEST_ROOT: ${{ steps.xcode.outputs.root }}
+          RUST_XZ_URL: ${{ steps.rust-meta.outputs.xz_url }}
+          RUST_XZ_HASH: ${{ steps.rust-meta.outputs.xz_hash }}
+        run: |
+          set -euo pipefail
+          TMP_RUST="$(mktemp -d)"
+          trap 'rm -rf "$TMP_RUST"' EXIT
+          ARCHIVE="$TMP_RUST/rust-macos-arm64.tar.xz"
+          curl -fsSL "$RUST_XZ_URL" -o "$ARCHIVE"
+          echo "${RUST_XZ_HASH}  ${ARCHIVE}" | sha256sum --check -
+          tar -xJf "$ARCHIVE" -C "$TMP_RUST"
+          INSTALLER_DIR="$(find "$TMP_RUST" -mindepth 1 -maxdepth 1 -type d -name 'rust-*' | head -n1)"
+          INSTALL_ARGS=(--prefix="${GUEST_ROOT}/opt/rust" --disable-ldconfig)
+          if [ -f "$INSTALLER_DIR/components" ] && grep -qx 'rust-docs' "$INSTALLER_DIR/components"; then
+            INSTALL_ARGS+=(--without=rust-docs)
+          fi
+          "$INSTALLER_DIR/install.sh" "${INSTALL_ARGS[@]}"
+
+      - name: Compute cache keys
+        id: cache-keys
+        shell: bash
+        env:
+          LOCK_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
+          DEPS_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml', 'oplus-connect-daemon/Cargo.lock') }}
+        run: |
+          {
+            echo "lock=${LOCK_HASH}"
+            echo "deps=${DEPS_HASH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cargo downloads
+        id: cargo-downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/index
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/cache
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/git/db
+          key: macos-idroid-cargo-v1-${{ steps.cache-keys.outputs.lock }}
+          restore-keys: |
+            macos-idroid-cargo-v1-
+
+      - name: Pre-fetch Cargo dependencies on Linux host
+        shell: bash
+        env:
+          CARGO_HOME: ${{ steps.xcode.outputs.root }}/work/cargo-home
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_HOME"
+          if command -v cargo >/dev/null 2>&1; then
+            cargo --version
+            cargo fetch --locked --manifest-path oplus-connect-gui/Cargo.toml || \
+              echo "Host cargo pre-fetch failed; guest will fetch via idroid-dns."
+          else
+            echo "Host cargo not found; guest will fetch via idroid-dns."
+          fi
+
+      - name: Restore compiled artifacts
+        id: cargo-target
+        uses: actions/cache/restore@v6
+        with:
+          path: target-macos
+          key: macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-${{ steps.cache-keys.outputs.deps }}
+          restore-keys: |
+            macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-
+
+      - name: Build oplus-connect-gui inside macOS guest (ikernel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "${{ steps.xcode.outputs.root }}/work/build-macos.sh"
+          #!/bin/bash
+          set -euo pipefail
+
+          export PATH="/opt/rust/bin:${PATH}"
+          export TMPDIR="/tmp"
+          export CARGO_HOME="/work/cargo-home"
+          export CARGO_TARGET_DIR="/work/workspace/target-macos"
+          export CARGO_INCREMENTAL=0
+          export SOURCE_DATE_EPOCH=1
+          export MACOSX_DEPLOYMENT_TARGET="14.0"
+          export SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+
+          /usr/bin/sw_vers
+          rustc --version --verbose
+          /usr/bin/plutil -lint /work/workspace/macos/Info.plist
+
+          cd /work/workspace
+          cargo build --release --locked \
+            --manifest-path /work/workspace/oplus-connect-gui/Cargo.toml
+
+          BIN="/work/workspace/target-macos/release/oplus-connect-gui"
+          ls -lh "$BIN"
+          /usr/bin/file "$BIN"
+          otool -l "$BIN" | grep -A 6 LC_BUILD_VERSION || true
+
+          mkdir -p /work/workspace/dist-icon
+          TMP_ICON="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ICON"' EXIT
+          ICONSET="${TMP_ICON}/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          ICON_SRC="/work/workspace/oplus-connect-gui/assets/app-icon.png"
+          gen_icon() {
+            /usr/bin/sips -z "$1" "$1" "$ICON_SRC" --out "${ICONSET}/$2" >/dev/null
+          }
+          if [ -x /usr/bin/sips ] && [ -x /usr/bin/iconutil ] \
+            && gen_icon 16 icon_16x16.png \
+            && gen_icon 32 icon_16x16@2x.png \
+            && gen_icon 32 icon_32x32.png \
+            && gen_icon 64 icon_32x32@2x.png \
+            && gen_icon 128 icon_128x128.png \
+            && gen_icon 256 icon_128x128@2x.png \
+            && gen_icon 256 icon_256x256.png \
+            && gen_icon 512 icon_256x256@2x.png \
+            && gen_icon 512 icon_512x512.png \
+            && gen_icon 1024 icon_512x512@2x.png \
+            && /usr/bin/iconutil -c icns "$ICONSET" -o /work/workspace/dist-icon/AppIcon.icns; then
+            echo "Generated AppIcon.icns via macOS sips + iconutil."
+          else
+            echo "sips/iconutil unavailable or failed inside ikernel; falling back to Linux host."
+            rm -f /work/workspace/dist-icon/AppIcon.icns
+          fi
+          EOF
+          chmod +x "${{ steps.xcode.outputs.root }}/work/build-macos.sh"
+
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+            --timeout 2400 \
+            -- /bin/bash /work/build-macos.sh
+
+      - name: Package and ad-hoc sign app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target-macos/release/oplus-connect-gui"
+          test -f "$BIN"
+
+          ICNS_PATH="dist-icon/AppIcon.icns"
+          mkdir -p dist-icon
+          if [ ! -s "$ICNS_PATH" ]; then
+            sudo apt-get install -y -qq --no-install-recommends python3-pil
+            python3 - <<'PY'
+          from PIL import Image
+          img = Image.open("oplus-connect-gui/assets/app-icon.png").convert("RGBA")
+          img.save(
+              "dist-icon/AppIcon.icns",
+              format="ICNS",
+              sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)],
+          )
+          PY
+          fi
+
+          APP_DIR="dist/OPLUS Connect.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp "macos/Info.plist" "${APP_DIR}/Contents/Info.plist"
+          cp "$BIN" "${APP_DIR}/Contents/MacOS/oplus-connect-gui"
+          cp "$ICNS_PATH" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+          chmod +x "${APP_DIR}/Contents/MacOS/oplus-connect-gui"
+
+          RCODESIGN_VER="0.29.0"
+          RCODESIGN_TMP="$(mktemp -d)"
+          trap 'rm -rf "$RCODESIGN_TMP"' EXIT
+          curl -fsSL \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${RCODESIGN_VER}/apple-codesign-${RCODESIGN_VER}-aarch64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RCODESIGN_TMP"
+          RCODESIGN_BIN="$(find "$RCODESIGN_TMP" -type f -name rcodesign | head -n1)"
+          chmod +x "$RCODESIGN_BIN"
+
+          "$RCODESIGN_BIN" sign "$APP_DIR"
+          "$RCODESIGN_BIN" print-signature-info "${APP_DIR}/Contents/MacOS/oplus-connect-gui" || true
+
+          mkdir -p release-macos
+          tar -czf "release-macos/oplus-connect-macos-arm64.tar.gz" -C dist "OPLUS Connect.app"
+          (cd release-macos && sha256sum oplus-connect-macos-arm64.tar.gz > SHA256SUMS)
+          ls -lh release-macos/
+
+      - name: Upload macOS package
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@v7
+        with:
+          name: oplus-connect-macos-arm64-${{ github.sha }}
+          path: |
+            release-macos/oplus-connect-macos-arm64.tar.gz
+            release-macos/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Save Cargo downloads
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/index
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/registry/cache
+            ${{ steps.xcode.outputs.root }}/work/cargo-home/git/db
+          key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
+
+      - name: Prune compiled artifacts before caching
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            cargo clean --release --target-dir "$GITHUB_WORKSPACE/target-macos" \
+              --manifest-path oplus-connect-gui/Cargo.toml \
+              -p oplus-connect-gui -p oplus-connect-daemon || true
+          fi
+
+      - name: Save compiled artifacts
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: target-macos
+          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
+
   pre-release:
     name: Publish pre-release
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: [test, build, nix]
+    needs: [test, build, nix, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -397,6 +656,12 @@ jobs:
           name: oplus-connect-nix-x86_64-${{ github.sha }}
           path: nix-artifact
 
+      - name: Download macOS package
+        uses: actions/download-artifact@v8
+        with:
+          name: oplus-connect-macos-arm64-${{ github.sha }}
+          path: macos-artifact
+
       - name: Publish build assets
         shell: bash
         env:
@@ -404,8 +669,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir release-assets
-          mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst release-assets/
-          cat arch-artifact/SHA256SUMS nix-artifact/SHA256SUMS > release-assets/SHA256SUMS
+          mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst macos-artifact/*.tar.gz release-assets/
+          cat arch-artifact/SHA256SUMS nix-artifact/SHA256SUMS macos-artifact/SHA256SUMS > release-assets/SHA256SUMS
           cd release-assets
           sha256sum --check SHA256SUMS
 
@@ -417,7 +682,7 @@ jobs:
           fi
 
           tag=pre-release
-          assets=(*.pkg.tar.zst *.nar.zst SHA256SUMS)
+          assets=(*.pkg.tar.zst *.nar.zst *.tar.gz SHA256SUMS)
           if old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
             gh release upload "$tag" "${assets[@]}" --clobber
             while IFS= read -r asset; do
