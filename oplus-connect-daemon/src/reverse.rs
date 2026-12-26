@@ -75,9 +75,20 @@ impl Drop for ConnectGuard {
     }
 }
 
-/// Starts one PC-initiated LAN connection and waits for the device to accept.
+/// Starts one PC-initiated LAN connection on the default reverse SCP port.
 pub async fn connect(ip: IpAddr, device_id: String, state: AppState) -> Result<(), String> {
-    connect_at(SocketAddr::new(ip, REVERSE_SCP_PORT), device_id, state).await
+    connect_with_port(ip, REVERSE_SCP_PORT, device_id, state).await
+}
+
+/// Starts one PC-initiated LAN connection on a specific peer SCP port.
+pub async fn connect_with_port(
+    ip: IpAddr,
+    port: u16,
+    device_id: String,
+    state: AppState,
+) -> Result<(), String> {
+    let port = if port == 0 { REVERSE_SCP_PORT } else { port };
+    connect_at(SocketAddr::new(ip, port), device_id, state).await
 }
 
 async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Result<(), String> {

@@ -1,8 +1,8 @@
 use crate::diagnostic::{self, LocalizedContext};
 use crate::i18n::Locale;
 use crate::state::{
-    CastIncoming, CastStatus, DaemonStatus, DeviceInfo, ExpandCastStatus, FileTransfersSnapshot,
-    RemoteDevicePayload,
+    CastIncoming, CastStatus, DaemonStatus, DeviceInfo, DiscoveredDevice, ExpandCastStatus,
+    FileTransfersSnapshot, RemoteDevicePayload,
 };
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
@@ -69,14 +69,41 @@ impl DaemonClient {
         Self::rpc_socket_path().localized("diagnostics.client.runtime_dir_unavailable")
     }
 
-    /// Asks the daemon to dial a previously paired device on the LAN.
-    pub async fn connect_device(&self, address: &str, device_id: &str) -> Result<()> {
-        let path = format!(
+    /// Asks the daemon to dial a device on the LAN (saved or actively discovered).
+    pub async fn connect_device(
+        &self,
+        address: &str,
+        device_id: &str,
+        port: Option<u16>,
+    ) -> Result<()> {
+        let mut path = format!(
             "/connect_device?ip={}&device_id={}",
             encode_query_value(address),
             encode_query_value(device_id)
         );
+        if let Some(port) = port.filter(|&p| p != 0) {
+            path.push_str(&format!("&port={port}"));
+        }
         let body = self.request("POST", &path, None).await?;
+        ensure_ok(&body)
+    }
+
+    pub async fn get_discovered_devices(&self) -> Result<Vec<DiscoveredDevice>> {
+        let body = self.request("GET", "/discovered_devices", None).await?;
+        let resp: serde_json::Value = serde_json::from_str(&body)?;
+        let data = resp
+            .get("data")
+            .localized("diagnostics.client.devices_data_missing")?;
+        let devices: Vec<DiscoveredDevice> = serde_json::from_value(
+            data.get("devices")
+                .cloned()
+                .unwrap_or(serde_json::Value::Array(vec![])),
+        )?;
+        Ok(devices)
+    }
+
+    pub async fn trigger_discovery(&self) -> Result<()> {
+        let body = self.request("POST", "/discover", None).await?;
         ensure_ok(&body)
     }
 

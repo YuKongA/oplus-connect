@@ -38,10 +38,12 @@ SDP 发现 (UDP 10150/10151, TCP HTTP QUERY)
 
 ## 2. SDP 发现
 
-- **UDP 发现**：手机向 `239.255.255.250:10150` 发送 `QUERY`（`NS: scp.device`），PC **必须**以 UDP `10151` 为源端口向查询源回复 `ANNOUNCE`。
+- **UDP 发现（被动与主动）**：
+  - 手机向 `239.255.255.250:10150` 发送 `QUERY`（`NS: scp.device`），PC **必须**以 UDP `10151` 为源端口向查询源回复 `ANNOUNCE`。
+  - PC 亦可按各私有网卡分别设 `IP_MULTICAST_IF` 向 `239.255.255.250:10150` 及子网定向广播发送携带完整身份头（`DSP`/`CSP`/`DMS`/`PDID`/`AD`/`DT`/`DN`/`VIRTUAL_IP`）的 `QUERY * HTTP/1.1`（缺少身份头的精简 `QUERY` 会被手机忽略）。对端向查询源端口单播回复 `ANNOUNCE`，解析时须取 UDP 包源 IP（手机的 `VIRTUAL_IP` 可能为虚拟网卡地址）。
 - **TCP HTTP QUERY**：部分设备会直接连接 PC 的 `CSP` 端口发送 `QUERY * HTTP/1.1`（`MAN: "sdp/1"`、`NS: scp.device`），PC 须在同一 TCP 连接上回复 `ANNOUNCE * HTTP/1.1`，否则手机超时断开。
-- **ANNOUNCE 关键字段**：`MAN: "sdp/1"`、`NS: scp.device`、`DSP: 10151`、`CSP: <SCP 端口>`、`DMS: 0`、`PDID: <12 位十六进制>`、`AD: <短账号摘要>`、`DT: 6`、`DN: <主机名>`、`VIRTUAL_IP: <PC 地址>`。
-- **PDID 与重连**：手机按 `PDID` 缓存已配对设备；生产环境须使用本机持久 `PDID` 与 `KSC`。首次连接由手机发现并拨入；已配对设备离线后可由 PC 主动拨打对端 `10152`（需对端用户确认，拒绝时返回错误码 `2516`），数据通道仍由对端回连 PC。
+- **ANNOUNCE 关键字段**：`MAN: "sdp/1"`、`NS: scp.device`、`DSP: 10151`、`CSP: <SCP 端口>`、`DMS: 0`、`PDID: <12 位十六进制>`、`AD: <短账号摘要>`、`DT: 6`（PC）/ `8`（手机）/ `10`（平板）、`DN: <主机名>`、`VIRTUAL_IP: <地址>`。
+- **PDID 与连接**：手机按 `PDID` 缓存已配对设备；生产环境须使用本机持久 `PDID` 与 `KSC`。支持手机发现后拨入，或 PC 在主动发现拿到对端 `PDID`、局域网 IP 与 `CSP`（典型 `10152`）后主动拨打对端 SCP 端口发起连接或重连（需对端用户确认，拒绝时返回错误码 `2516`），数据通道仍由对端回连 PC。
 
 ---
 

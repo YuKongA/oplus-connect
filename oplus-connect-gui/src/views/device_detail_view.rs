@@ -33,16 +33,33 @@ impl DeviceDetailView {
         let locale = Locale::current(cx);
         let width = f32::from(window.bounds().size.width);
         let layout = PageLayout::for_records(width);
-        let devices = &state.known_devices;
-        let empty = devices.is_empty();
-        let selected_idx = Self::resolve_selected_index(state);
+        let hub_devices = state.hub_devices();
+        let empty = hub_devices.is_empty();
+        let selected_idx = Self::resolve_selected_index(state, &hub_devices);
 
         let pager =
-            selected_idx.and_then(|idx| Self::render_pager(devices, idx, locale, palette, cx));
+            selected_idx.and_then(|idx| Self::render_pager(&hub_devices, idx, locale, palette, cx));
 
-        let tools = div().when_some(pager, |row, pager| {
-            row.child(PageLayout::actions().ml_auto().child(pager))
+        let scan_button = ui_icon_button(
+            "devices-scan",
+            IconName::RefreshCw,
+            palette.text_secondary,
+            locale.text("devices.scan"),
+            state.discovery_refreshing,
+            palette,
+        )
+        .when(!state.discovery_refreshing, |btn| {
+            btn.on_click(cx.listener(|this, _, _, cx| {
+                this.trigger_device_discovery(cx);
+            }))
         });
+
+        let tools = div().child(
+            PageLayout::actions()
+                .ml_auto()
+                .when_some(pager, |row, pager| row.child(pager))
+                .child(scan_button),
+        );
 
         let page = layout
             .page(locale.text("devices.title"), palette, tools)
@@ -56,6 +73,7 @@ impl DeviceDetailView {
                     .items_center()
                     .child(Self::render_hub(
                         state,
+                        &hub_devices,
                         kms,
                         expand_cast,
                         selected_idx,
@@ -112,24 +130,22 @@ impl DeviceDetailView {
             .child(page)
     }
 
-    fn resolve_selected_index(state: &AppState) -> Option<usize> {
+    fn resolve_selected_index(state: &AppState, devices: &[HubDevice]) -> Option<usize> {
         if let Some(selected_id) = state.selected_device_id.as_deref()
-            && let Some(idx) = state
-                .known_devices
+            && let Some(idx) = devices
                 .iter()
-                .position(|d| d.device_id.eq_ignore_ascii_case(selected_id))
+                .position(|d| d.device.device_id.eq_ignore_ascii_case(selected_id))
         {
             return Some(idx);
         }
-        state
-            .known_devices
+        devices
             .iter()
-            .position(|d| d.is_connected)
-            .or_else(|| (!state.known_devices.is_empty()).then_some(0))
+            .position(|d| d.device.is_connected)
+            .or_else(|| (!devices.is_empty()).then_some(0))
     }
 
     fn render_pager(
-        devices: &[DeviceInfo],
+        devices: &[HubDevice],
         selected: usize,
         locale: Locale,
         palette: ThemePalette,
@@ -141,9 +157,11 @@ impl DeviceDetailView {
         }
         let current = selected / PAGE_SIZE;
         let prev_id = devices[((current + pages - 1) % pages) * PAGE_SIZE]
+            .device
             .device_id
             .clone();
         let next_id = devices[((current + 1) % pages) * PAGE_SIZE]
+            .device
             .device_id
             .clone();
 
@@ -203,6 +221,7 @@ impl DeviceDetailView {
     #[allow(clippy::too_many_arguments)]
     fn render_hub(
         state: &AppState,
+        hub_devices: &[HubDevice],
         kms: &KmsViewState,
         expand_cast: &ExpandCastViewState,
         selected_idx: Option<usize>,
@@ -211,8 +230,7 @@ impl DeviceDetailView {
         cx: &mut Context<crate::RootView>,
     ) -> Div {
         let start = selected_idx.map_or(0, |idx| idx / PAGE_SIZE * PAGE_SIZE);
-        let page_devices =
-            &state.known_devices[start..(start + PAGE_SIZE).min(state.known_devices.len())];
+        let page_devices = &hub_devices[start..(start + PAGE_SIZE).min(hub_devices.len())];
         let dense = page_devices.len() > 2;
         let diameter = if dense { 78.0 } else { 104.0 };
         let icon_size = diameter * 0.56;
@@ -235,7 +253,8 @@ impl DeviceDetailView {
                     })),
             )
             .child(Self::render_host_node(locale, palette))
-            .children(page_devices.iter().enumerate().map(|(slot, device)| {
+            .children(page_devices.iter().enumerate().map(|(slot, hub)| {
+                let device = &hub.device;
                 let idx = start + slot;
                 let is_selected = selected_idx == Some(idx);
                 let expanded = is_selected && !state.device_actions_collapsed;
@@ -270,7 +289,9 @@ impl DeviceDetailView {
                     }))
                     .child(
                         div()
-                            .when(!device.is_connected, |el| el.opacity(0.45))
+                            .when(!device.is_connected, |el| {
+                                el.opacity(if hub.is_nearby { 0.85 } else { 0.45 })
+                            })
                             .child(super::device_icon(
                                 device.kind(),
                                 px(icon_size),
@@ -292,13 +313,23 @@ impl DeviceDetailView {
                     format!("{link} · {}", locale.text("device.connected"))
                 } else if waiting {
                     locale.text("devices.connecting").to_owned()
+                } else if hub.is_nearby {
+                    locale.text("devices.nearby").to_owned()
                 } else {
                     locale.text("devices.disconnected").to_owned()
                 };
+                let status_dot = if device.is_connected {
+                    Some(palette.connected)
+                } else if hub.is_nearby {
+                    Some(palette.accent)
+                } else {
+                    None
+                };
+                let status_color = status_dot.unwrap_or(palette.text_secondary);
 
                 let toolbar = expanded.then(|| {
                     Self::render_device_toolbar(
-                        device,
+                        hub,
                         state,
                         kms,
                         expand_cast,
@@ -319,7 +350,7 @@ impl DeviceDetailView {
                             .text_size(px(FONT_LG))
                             .line_height(px(21.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if device.is_connected {
+                            .text_color(if device.is_connected || hub.is_nearby {
                                 palette.text_primary
                             } else {
                                 palette.text_secondary
@@ -335,18 +366,10 @@ impl DeviceDetailView {
                             .gap(px(5.0))
                             .text_size(px(FONT_CAPTION))
                             .line_height(px(18.0))
-                            .text_color(if device.is_connected {
-                                palette.connected
-                            } else {
-                                palette.text_secondary
-                            })
-                            .when(device.is_connected, |row| {
+                            .text_color(status_color)
+                            .when_some(status_dot, |row, dot| {
                                 row.child(
-                                    div()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(palette.connected),
+                                    div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot),
                                 )
                             })
                             .child(div().truncate().child(status_label)),
@@ -440,7 +463,7 @@ impl DeviceDetailView {
 
     #[allow(clippy::too_many_arguments)]
     fn render_device_toolbar(
-        device: &DeviceInfo,
+        hub: &HubDevice,
         state: &AppState,
         kms: &KmsViewState,
         expand_cast: &ExpandCastViewState,
@@ -449,6 +472,7 @@ impl DeviceDetailView {
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> Div {
+        let device = &hub.device;
         let mut items: Vec<AnyElement> = Vec::new();
         let kind = device.kind();
         let device_id = device.device_id.clone();
@@ -743,6 +767,7 @@ impl DeviceDetailView {
             };
             let click_id = device.device_id.clone();
             let address_owned = address.map(str::to_owned);
+            let connect_port = hub.discovered_port;
             items.push(
                 make_tile(
                     format!("hub-connect-{}", device.device_id),
@@ -768,8 +793,9 @@ impl DeviceDetailView {
                         let device_id = click_id.clone();
                         cx.notify();
                         cx.spawn(async move |this, app| {
-                            let result =
-                                DaemonClient::new().connect_device(&addr, &device_id).await;
+                            let result = DaemonClient::new()
+                                .connect_device(&addr, &device_id, connect_port)
+                                .await;
                             if let Err(error) = result {
                                 let _ = this.update(app, |view, cx| {
                                     if view.state.take_pending_connect(&device_id) {
@@ -787,21 +813,23 @@ impl DeviceDetailView {
                 .into_any_element(),
             );
 
-            let forget_id = device.device_id.clone();
-            items.push(
-                make_tile(
-                    format!("hub-forget-{}", device.device_id),
-                    locale.text("devices.forget").into(),
-                    IconName::Trash,
-                    palette.danger,
-                    false,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.forget_device(forget_id.clone(), cx);
-                }))
-                .into_any_element(),
-            );
+            if hub.is_saved {
+                let forget_id = device.device_id.clone();
+                items.push(
+                    make_tile(
+                        format!("hub-forget-{}", device.device_id),
+                        locale.text("devices.forget").into(),
+                        IconName::Trash,
+                        palette.danger,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.forget_device(forget_id.clone(), cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
         }
 
         div()

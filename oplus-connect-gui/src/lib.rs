@@ -769,6 +769,14 @@ impl RootView {
                 let reachable = status.is_ok();
                 let mut devices = client.get_devices().await.map_err(|e| e.to_string());
                 let mut remote = client.get_remote_device().await.map_err(|e| e.to_string());
+                let mut discovered_devices = if reachable {
+                    client
+                        .get_discovered_devices()
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("daemon unavailable".to_string())
+                };
                 let file_transfers = if reachable {
                     client.get_file_transfers().await.map_err(|e| e.to_string())
                 } else {
@@ -776,6 +784,9 @@ impl RootView {
                 };
                 if devices.as_ref().is_ok_and(|list| !list.is_empty())
                     || matches!(remote, Ok(Some(_)))
+                    || discovered_devices
+                        .as_ref()
+                        .is_ok_and(|list| !list.is_empty())
                 {
                     let Ok(local) =
                         tokio::task::spawn_blocking(state::LocalDeviceInfo::discover).await
@@ -789,6 +800,9 @@ impl RootView {
                     if let Ok(details) = &mut remote {
                         local.sanitize_remote(details);
                     }
+                    if let Ok(list) = &mut discovered_devices {
+                        list.retain(|d| local.sanitize_discovered(d));
+                    }
                 }
 
                 if tx
@@ -797,6 +811,7 @@ impl RootView {
                         devices,
                         devices_requested_at,
                         remote,
+                        discovered_devices,
                         file_transfers,
                     })))
                     .await
@@ -903,6 +918,32 @@ impl RootView {
                                     };
                                     AppEvent::PhoneCastRequest { device }
                                 } else if val.get("event").and_then(|event| event.as_str())
+                                    == Some("discovered_devices_updated")
+                                {
+                                    let Some(mut list) = val
+                                        .get("data")
+                                        .and_then(|data| data.get("devices"))
+                                        .and_then(|devices| {
+                                            serde_json::from_value::<Vec<DiscoveredDevice>>(
+                                                devices.clone(),
+                                            )
+                                            .ok()
+                                        })
+                                    else {
+                                        continue;
+                                    };
+                                    if !list.is_empty() {
+                                        let Ok(local) = tokio::task::spawn_blocking(
+                                            state::LocalDeviceInfo::discover,
+                                        )
+                                        .await
+                                        else {
+                                            continue;
+                                        };
+                                        list.retain(|d| local.sanitize_discovered(d));
+                                    }
+                                    AppEvent::DiscoveredDevices(list)
+                                } else if val.get("event").and_then(|event| event.as_str())
                                     == Some("notification_callback")
                                 {
                                     let Some(data) = val.get("data") else {
@@ -974,6 +1015,37 @@ impl RootView {
         self.flush_known_devices(cx);
         self.state.set_toast("device.forgotten");
         cx.notify();
+    }
+
+    pub fn trigger_device_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.state.discovery_refreshing {
+            return;
+        }
+        self.state.discovery_refreshing = true;
+        self.state.set_toast("devices.scanning");
+        cx.notify();
+        cx.spawn(async move |this, app| {
+            let result = DaemonClient::new().trigger_discovery().await;
+            if let Err(error) = result {
+                let _ = this.update(app, |view, cx| {
+                    view.state.discovery_refreshing = false;
+                    view.state.set_toast(Message::with_detail(
+                        "devices.scan_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                });
+                return;
+            }
+            app.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update(app, |view, cx| {
+                view.state.discovery_refreshing = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn preferred_connected_device_id(&self) -> Option<String> {
@@ -1174,6 +1246,7 @@ impl RootView {
                     devices,
                     devices_requested_at,
                     remote,
+                    discovered_devices,
                     file_transfers,
                 } = *poll;
                 let mut changed = false;
@@ -1232,6 +1305,9 @@ impl RootView {
                 if current_poll {
                     changed |= self.state.reconcile_devices(snapshot, remote);
                 }
+                if let Ok(discovered) = discovered_devices {
+                    changed |= self.state.reconcile_discovered_devices(discovered);
+                }
                 changed |= self.state.reconcile_file_transfers(file_transfers);
                 // Only a complete list proves absence. The newer remote response
                 // may already have reconnected a peer that was missing from it.
@@ -1267,6 +1343,9 @@ impl RootView {
                     changed = true;
                 }
                 changed
+            }
+            AppEvent::DiscoveredDevices(devices) => {
+                self.state.reconcile_discovered_devices(devices)
             }
             AppEvent::PhoneCastRequest { device } => {
                 let device_id = device.device_id.clone();

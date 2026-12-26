@@ -1,5 +1,13 @@
-use super::{AppState, DeviceInfo, RemoteDevicePayload};
+use super::{AppState, DeviceInfo, DiscoveredDevice, RemoteDevicePayload};
 use std::net::Ipv4Addr;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HubDevice {
+    pub device: DeviceInfo,
+    pub is_saved: bool,
+    pub is_nearby: bool,
+    pub discovered_port: Option<u16>,
+}
 
 /// Collected once per batch on a background worker. Device state and its reducer
 /// must never shell out to `ip` or read the machine-id on the foreground thread.
@@ -47,6 +55,12 @@ impl LocalDeviceInfo {
                 payload.device_address.clear();
             }
         }
+    }
+
+    pub(crate) fn sanitize_discovered(&self, device: &DiscoveredDevice) -> bool {
+        self.is_peer(&device.device_id)
+            && !device.ip_address.trim().is_empty()
+            && !self.is_local_address(&device.ip_address)
     }
 }
 
@@ -190,6 +204,143 @@ impl AppState {
         }
     }
 
+    pub(crate) fn reconcile_discovered_devices(
+        &mut self,
+        mut incoming: Vec<DiscoveredDevice>,
+    ) -> bool {
+        incoming.sort_by(|left, right| {
+            left.device_id
+                .to_ascii_uppercase()
+                .cmp(&right.device_id.to_ascii_uppercase())
+        });
+        incoming.dedup_by(|left, right| left.device_id.eq_ignore_ascii_case(&right.device_id));
+
+        let mut changed = false;
+
+        // Refresh saved offline devices when active discovery sees them at a
+        // newer LAN address (e.g. after DHCP lease renewal).
+        for discovered in &incoming {
+            if let Some(known) = self.known_devices.iter_mut().find(|device| {
+                !device.is_connected && device.device_id.eq_ignore_ascii_case(&discovered.device_id)
+            }) {
+                let mut updated = false;
+                if known.ip_address.as_deref() != Some(discovered.ip_address.as_str()) {
+                    known.ip_address = Some(discovered.ip_address.clone());
+                    updated = true;
+                }
+                if known.device_name.trim().is_empty() && !discovered.device_name.trim().is_empty()
+                {
+                    known.device_name = discovered.device_name.clone();
+                    updated = true;
+                }
+                if known.device_type.trim().is_empty() && !discovered.device_type.trim().is_empty()
+                {
+                    known.device_type = discovered.device_type.clone();
+                    updated = true;
+                }
+                if updated {
+                    self.known_devices_dirty = true;
+                    changed = true;
+                }
+            }
+        }
+
+        let same_visible = self.discovered_devices.len() == incoming.len()
+            && self
+                .discovered_devices
+                .iter()
+                .zip(incoming.iter())
+                .all(|(a, b)| {
+                    a.device_id.eq_ignore_ascii_case(&b.device_id)
+                        && a.device_name == b.device_name
+                        && a.device_type == b.device_type
+                        && a.ip_address == b.ip_address
+                        && a.port == b.port
+                });
+        if !same_visible {
+            self.discovered_devices = incoming;
+            changed = true;
+        } else {
+            // Still update `last_seen` timestamps without forcing a repaint.
+            self.discovered_devices = incoming;
+        }
+        changed
+    }
+
+    /// Unified list for the Devices hub: connected devices first, then nearby
+    /// LAN-discovered peers (both saved and newly discovered), then offline saved peers.
+    pub(crate) fn hub_devices(&self) -> Vec<HubDevice> {
+        let mut items: Vec<HubDevice> =
+            Vec::with_capacity(self.known_devices.len() + self.discovered_devices.len());
+
+        for known in &self.known_devices {
+            let matched = self
+                .discovered_devices
+                .iter()
+                .find(|d| d.device_id.eq_ignore_ascii_case(&known.device_id));
+            let mut device = known.clone();
+            if let Some(nearby) = matched
+                && !device.is_connected
+            {
+                device.ip_address = Some(nearby.ip_address.clone());
+                if device.device_name.trim().is_empty() {
+                    device.device_name = nearby.device_name.clone();
+                }
+                if device.device_type.trim().is_empty() {
+                    device.device_type = nearby.device_type.clone();
+                }
+            }
+            items.push(HubDevice {
+                device,
+                is_saved: true,
+                is_nearby: matched.is_some(),
+                discovered_port: matched.map(|d| d.port).filter(|&p| p != 0),
+            });
+        }
+
+        for nearby in &self.discovered_devices {
+            if items.iter().any(|item| {
+                item.device
+                    .device_id
+                    .eq_ignore_ascii_case(&nearby.device_id)
+            }) {
+                continue;
+            }
+            items.push(HubDevice {
+                device: DeviceInfo {
+                    device_id: nearby.device_id.clone(),
+                    device_name: nearby.device_name.clone(),
+                    device_model: String::new(),
+                    device_type: nearby.device_type.clone(),
+                    brand: String::new(),
+                    os_version: String::new(),
+                    battery: 0,
+                    is_charging: false,
+                    connect_type: "wifi".to_string(),
+                    ip_address: Some(nearby.ip_address.clone()),
+                    is_connected: false,
+                    last_seen: nearby.last_seen as i64,
+                },
+                is_saved: false,
+                is_nearby: true,
+                discovered_port: (nearby.port != 0).then_some(nearby.port),
+            });
+        }
+
+        items.sort_by(|left, right| {
+            right
+                .device
+                .is_connected
+                .cmp(&left.device.is_connected)
+                .then_with(|| right.is_nearby.cmp(&left.is_nearby))
+                .then_with(|| right.is_saved.cmp(&left.is_saved))
+                .then_with(|| right.device.last_seen.cmp(&left.device.last_seen))
+                .then_with(|| left.device.device_id.cmp(&right.device.device_id))
+        });
+
+        items
+    }
+
     fn sort_known_devices(&mut self) {
         self.known_devices.sort_by(|left, right| {
             right
@@ -308,5 +459,67 @@ mod tests {
         device.ip_address = Some("192.168.1.3".into());
         assert!(local.sanitize_device(&mut device));
         assert_eq!(device.ip_address.as_deref(), Some("192.168.1.3"));
+    }
+
+    #[test]
+    fn discovered_devices_merge_into_hub_and_refresh_saved_offline_ip() {
+        let mut state = AppState::new();
+        let mut saved_offline = peer("SAVED1");
+        saved_offline.is_connected = false;
+        saved_offline.device_name = "Old Phone".into();
+        saved_offline.ip_address = Some("192.168.10.50".into());
+
+        let mut saved_offline_away = peer("AWAY1");
+        saved_offline_away.is_connected = false;
+        saved_offline_away.device_name = "Away Tablet".into();
+
+        let connected = peer("CONN1");
+        state.known_devices = vec![connected, saved_offline, saved_offline_away];
+
+        let changed = state.reconcile_discovered_devices(vec![
+            DiscoveredDevice {
+                device_id: "saved1".into(),
+                device_name: "Old Phone".into(),
+                device_type: "phone".into(),
+                ip_address: "192.168.10.99".into(),
+                port: 10152,
+                last_seen: 200,
+            },
+            DiscoveredDevice {
+                device_id: "NEW1".into(),
+                device_name: "一加 15T".into(),
+                device_type: "phone".into(),
+                ip_address: "192.168.10.210".into(),
+                port: 10155,
+                last_seen: 201,
+            },
+        ]);
+        assert!(changed);
+        assert!(state.known_devices_dirty);
+        assert_eq!(
+            state
+                .known_devices
+                .iter()
+                .find(|d| d.device_id == "SAVED1")
+                .unwrap()
+                .ip_address
+                .as_deref(),
+            Some("192.168.10.99")
+        );
+        // Transient discovered peer must NOT be added to persisted known_devices.
+        assert!(!state.known_devices.iter().any(|d| d.device_id == "NEW1"));
+
+        let hub = state.hub_devices();
+        assert_eq!(hub.len(), 4);
+        assert_eq!(hub[0].device.device_id, "CONN1");
+        assert!(hub[0].device.is_connected);
+        assert_eq!(hub[1].device.device_id, "SAVED1");
+        assert!(hub[1].is_saved && hub[1].is_nearby);
+        assert_eq!(hub[1].discovered_port, Some(10152));
+        assert_eq!(hub[2].device.device_id, "NEW1");
+        assert!(!hub[2].is_saved && hub[2].is_nearby);
+        assert_eq!(hub[2].discovered_port, Some(10155));
+        assert_eq!(hub[3].device.device_id, "AWAY1");
+        assert!(hub[3].is_saved && !hub[3].is_nearby);
     }
 }

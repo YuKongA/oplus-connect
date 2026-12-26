@@ -1079,6 +1079,17 @@ async fn handle_client(
             }));
             (200, serde_json::to_string(&response).unwrap())
         }
+        ("GET", "/discovered_devices") => {
+            let devices = state.list_discovered_devices();
+            let response = ApiResponse::success(serde_json::json!({
+                "devices": devices,
+            }));
+            (200, serde_json::to_string(&response).unwrap())
+        }
+        ("POST", "/discover") => {
+            state.request_discovery();
+            (200, serde_json::to_string(&ApiResponse::ok()).unwrap())
+        }
         ("GET", "/status") => {
             let dev_count = state.devices.read().await.len();
             let resp = ApiResponse::success(serde_json::json!({
@@ -1161,8 +1172,16 @@ async fn handle_client(
         }
         ("POST", "/connect_device") | ("GET", "/connect_device") => {
             match connect_device_params(path_and_query, body) {
-                (Some(ip), Some(device_id)) => {
-                    tokio::spawn(crate::reverse::connect(ip, device_id, state.clone()));
+                (Some(ip), Some(device_id), port) => {
+                    let target_port = port
+                        .or_else(|| state.discovered_device_port(&device_id))
+                        .unwrap_or(crate::reverse::REVERSE_SCP_PORT);
+                    tokio::spawn(crate::reverse::connect_with_port(
+                        ip,
+                        target_port,
+                        device_id,
+                        state.clone(),
+                    ));
                     (200, serde_json::to_string(&ApiResponse::ok()).unwrap())
                 }
                 _ => {
@@ -1227,11 +1246,11 @@ fn parse_file_send_request(path_and_query: &str) -> Result<FileSendReq, String> 
     Ok(request)
 }
 
-/// Reads `ip`/`device_id`: query values are percent-decoded, the JSON body is verbatim.
+/// Reads `ip`/`device_id`/optional `port`: query values are percent-decoded, the JSON body is verbatim.
 fn connect_device_params(
     path_and_query: &str,
     body: &str,
-) -> (Option<std::net::IpAddr>, Option<String>) {
+) -> (Option<std::net::IpAddr>, Option<String>, Option<u16>) {
     let json = serde_json::from_str::<serde_json::Value>(body).ok();
     let json_field = |name: &str| {
         json.as_ref()
@@ -1247,7 +1266,21 @@ fn connect_device_params(
         .and_then(|value| percent_decode(value).ok())
         .or_else(|| json_field("device_id"))
         .filter(|value| !value.is_empty());
-    (ip, device_id)
+    let port = query_param(path_and_query, "port")
+        .and_then(|value| percent_decode(value).ok())
+        .and_then(|value| value.parse::<u16>().ok())
+        .or_else(|| {
+            json.as_ref()
+                .and_then(|value| value.get("port"))
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .or_else(|| value.as_str().and_then(|s| s.parse::<u16>().ok()))
+                })
+        })
+        .filter(|&port| port != 0);
+    (ip, device_id, port)
 }
 
 fn query_param<'a>(path_and_query: &'a str, name: &str) -> Option<&'a str> {
@@ -1360,31 +1393,44 @@ mod tests {
     #[test]
     fn connect_device_params_decode_peer_encoded_values() {
         let query = "/connect_device?ip=fe80%3A%3A1&device_id=A%26B%20C";
-        let (ip, device_id) = connect_device_params(query, "");
+        let (ip, device_id, port) = connect_device_params(query, "");
         assert_eq!(ip, Some("fe80::1".parse().unwrap()));
         assert_eq!(device_id.as_deref(), Some("A&B C"));
+        assert_eq!(port, None);
 
-        let query = "/connect_device?ip=192.168.1.5&device_id=C77C702EC021";
-        let (ip, device_id) = connect_device_params(query, "");
+        let query = "/connect_device?ip=192.168.1.5&device_id=C77C702EC021&port=10155";
+        let (ip, device_id, port) = connect_device_params(query, "");
         assert_eq!(ip, Some("192.168.1.5".parse().unwrap()));
         assert_eq!(device_id.as_deref(), Some("C77C702EC021"));
+        assert_eq!(port, Some(10155));
 
-        let (ip, device_id) =
-            connect_device_params("/connect_device", r#"{"ip":"10.0.0.2","device_id":"AA"}"#);
+        let (ip, device_id, port) = connect_device_params(
+            "/connect_device",
+            r#"{"ip":"10.0.0.2","device_id":"AA","port":10152}"#,
+        );
         assert_eq!(ip, Some("10.0.0.2".parse().unwrap()));
         assert_eq!(device_id.as_deref(), Some("AA"));
+        assert_eq!(port, Some(10152));
 
         assert_eq!(
+            connect_device_params("/connect_device?ip=10.0.0.2&device_id=AA&port=0", ""),
+            (
+                Some("10.0.0.2".parse().unwrap()),
+                Some("AA".to_string()),
+                None
+            )
+        );
+        assert_eq!(
             connect_device_params("/connect_device?ip=nope&device_id=X", ""),
-            (None, Some("X".to_string()))
+            (None, Some("X".to_string()), None)
         );
         assert_eq!(
             connect_device_params("/connect_device?ip=%zz&device_id=X", ""),
-            (None, Some("X".to_string()))
+            (None, Some("X".to_string()), None)
         );
         assert_eq!(
             connect_device_params("/connect_device?ip=10.0.0.2&device_id=", ""),
-            (Some("10.0.0.2".parse().unwrap()), None)
+            (Some("10.0.0.2".parse().unwrap()), None, None)
         );
     }
 
@@ -2003,5 +2049,37 @@ mod tests {
             cancel
         );
         assert_status(&rpc.request(req.as_bytes()).await, 409);
+    }
+
+    #[tokio::test]
+    async fn discovery_ipc_routes_list_and_trigger_scan() {
+        let rpc = RpcServer::start();
+        rpc.state
+            .upsert_discovered_device(crate::state::DiscoveredDevice {
+                device_id: "c77c702ec021".into(),
+                device_name: "一加 15T".into(),
+                device_type: "phone".into(),
+                ip_address: "192.168.10.210".into(),
+                port: 10152,
+                last_seen: 42,
+            });
+
+        let response = rpc
+            .request(b"GET /discovered_devices HTTP/1.1\r\n\r\n")
+            .await;
+        assert_status(&response, 200);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        let devices = api.data.unwrap()["devices"].as_array().unwrap().clone();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0]["device_id"], "C77C702EC021");
+        assert_eq!(devices[0]["device_name"], "一加 15T");
+        assert_eq!(devices[0]["ip_address"], "192.168.10.210");
+        assert_eq!(devices[0]["port"], 10152);
+
+        assert!(!rpc.state.take_discovery_request());
+        let trigger = rpc.request(b"POST /discover HTTP/1.1\r\n\r\n").await;
+        assert_status(&trigger, 200);
+        assert!(rpc.state.take_discovery_request());
     }
 }

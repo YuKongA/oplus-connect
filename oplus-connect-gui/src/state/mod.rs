@@ -3,7 +3,7 @@ pub use approvals::PendingApproval;
 mod devices;
 mod history_list;
 use crate::i18n::{Locale, Message};
-pub(crate) use devices::LocalDeviceInfo;
+pub(crate) use devices::{HubDevice, LocalDeviceInfo};
 use gpui_kit::SharedString;
 use history_list::HistoryList;
 
@@ -151,6 +151,22 @@ impl DeviceInfo {
     pub fn kms_capable(&self) -> bool {
         self.kind() == DeviceKind::Tablet
     }
+}
+
+fn default_reverse_port() -> u16 {
+    oplus_connect_daemon::reverse::REVERSE_SCP_PORT
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: String,
+    pub ip_address: String,
+    #[serde(default = "default_reverse_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub last_seen: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,12 +321,14 @@ pub struct DaemonPollSnapshot {
     pub devices: Result<Vec<DeviceInfo>, String>,
     pub devices_requested_at: std::time::Instant,
     pub remote: Result<Option<RemoteDevicePayload>, String>,
+    pub discovered_devices: Result<Vec<DiscoveredDevice>, String>,
     pub file_transfers: Result<FileTransfersSnapshot, String>,
 }
 
 #[derive(Debug)]
 pub enum AppEvent {
     DaemonPolled(Box<DaemonPollSnapshot>),
+    DiscoveredDevices(Vec<DiscoveredDevice>),
     IpcMessage(serde_json::Value),
     Notification(NotificationRecord),
     TabletShareRequest { device: DeviceInfo, mode: u8 },
@@ -326,6 +344,9 @@ pub struct AppState {
     // Devices seen so far, connected first; persisted beside ksc.bin.
     pub known_devices: Vec<DeviceInfo>,
     pub known_devices_dirty: bool,
+    // Nearby peers discovered on the LAN via active SDP; ephemeral (not persisted).
+    pub discovered_devices: Vec<DiscoveredDevice>,
+    pub discovery_refreshing: bool,
     pub clipboard_history: Vec<ClipboardRecord>,
     pub notification_history: Vec<NotificationRecord>,
     pub file_transfers: Vec<FileTransferItem>,
@@ -381,6 +402,8 @@ impl AppState {
             cast: CastViewState::default(),
             known_devices: Vec::new(),
             known_devices_dirty: false,
+            discovered_devices: Vec::new(),
+            discovery_refreshing: false,
             clipboard_history: Vec::new(),
             notification_history: Vec::new(),
             file_transfers: Vec::new(),

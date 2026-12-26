@@ -406,6 +406,137 @@ pub fn last_lan_peer(max_age: std::time::Duration) -> Option<Ipv4Addr> {
     (seen.elapsed() <= max_age).then_some(ip)
 }
 
+/// Private IPv4 interface address paired with its directed broadcast address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateIpv4Interface {
+    pub addr: Ipv4Addr,
+    pub broadcast: Option<Ipv4Addr>,
+}
+
+/// Private-network IPv4 interfaces with their directed broadcast addresses.
+///
+/// Multi-homed hosts need per-interface `IP_MULTICAST_IF` and directed
+/// broadcasts so discovery traffic reaches Wi-Fi / LAN subnets rather than
+/// leaving only through a default or VPN route.
+pub fn private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
+    #[cfg(windows)]
+    {
+        return windows_private_ipv4_interfaces();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut interfaces = Vec::new();
+        for iface in macos_ipv4_interfaces() {
+            if iface.addr.is_private()
+                && !interfaces
+                    .iter()
+                    .any(|existing: &PrivateIpv4Interface| existing.addr == iface.addr)
+            {
+                interfaces.push(PrivateIpv4Interface {
+                    addr: iface.addr,
+                    broadcast: iface.broadcast,
+                });
+            }
+        }
+        interfaces
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let Ok(output) = Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_private_ipv4_interfaces(&text)
+    }
+}
+
+#[cfg(windows)]
+fn windows_private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+        ])
+        .output()
+        .ok();
+    let Some(output) = output else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_cidr_private_interfaces(&text)
+}
+
+#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
+fn parse_private_ipv4_interfaces(text: &str) -> Vec<PrivateIpv4Interface> {
+    let mut interfaces = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let _ = fields.next();
+        let _ = fields.next();
+        if fields.next() != Some("inet") {
+            continue;
+        }
+        let Some(address) = fields.next().and_then(|cidr| cidr.split('/').next()) else {
+            continue;
+        };
+        let Ok(addr) = address.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !addr.is_private()
+            || interfaces
+                .iter()
+                .any(|existing: &PrivateIpv4Interface| existing.addr == addr)
+        {
+            continue;
+        }
+        let mut broadcast = None;
+        while let Some(field) = fields.next() {
+            if field == "brd" {
+                broadcast = fields.next().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                break;
+            }
+        }
+        interfaces.push(PrivateIpv4Interface { addr, broadcast });
+    }
+    interfaces
+}
+
+#[cfg(any(windows, test))]
+fn parse_cidr_private_interfaces(text: &str) -> Vec<PrivateIpv4Interface> {
+    let mut interfaces = Vec::new();
+    for line in text.lines() {
+        let Some((address, prefix)) = line.trim().split_once('/') else {
+            continue;
+        };
+        let (Ok(addr), Ok(prefix)) = (address.parse::<Ipv4Addr>(), prefix.parse::<u8>()) else {
+            continue;
+        };
+        if !addr.is_private()
+            || prefix > 32
+            || interfaces
+                .iter()
+                .any(|existing: &PrivateIpv4Interface| existing.addr == addr)
+        {
+            continue;
+        }
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let broadcast = Some(Ipv4Addr::from(u32::from(addr) | !mask));
+        interfaces.push(PrivateIpv4Interface { addr, broadcast });
+    }
+    interfaces
+}
+
 /// IPv4 broadcast addresses for private-network interfaces.
 ///
 /// Sending only to `255.255.255.250` can select a VPN route instead of the LAN
@@ -531,8 +662,9 @@ fn parse_cidr_broadcast_ips(text: &str) -> Vec<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ipv4_prefix_from_compact_sockaddr, parse_cidr_broadcast_ips, parse_ioreg_platform_uuid,
-        parse_macos_ipconfig_ssid, parse_private_broadcast_ips,
+        PrivateIpv4Interface, ipv4_prefix_from_compact_sockaddr, parse_cidr_broadcast_ips,
+        parse_cidr_private_interfaces, parse_ioreg_platform_uuid, parse_macos_ipconfig_ssid,
+        parse_private_broadcast_ips, parse_private_ipv4_interfaces,
     };
     use std::net::Ipv4Addr;
 
@@ -551,6 +683,26 @@ mod tests {
                 Ipv4Addr::new(192, 168, 1, 255),
                 Ipv4Addr::new(192, 168, 2, 255),
             ]
+        );
+        assert_eq!(
+            parse_private_ipv4_interfaces(input),
+            vec![
+                PrivateIpv4Interface {
+                    addr: Ipv4Addr::new(192, 168, 1, 5),
+                    broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+                },
+                PrivateIpv4Interface {
+                    addr: Ipv4Addr::new(192, 168, 2, 207),
+                    broadcast: Some(Ipv4Addr::new(192, 168, 2, 255)),
+                },
+            ]
+        );
+        assert_eq!(
+            parse_cidr_private_interfaces("192.168.2.233/24\n127.0.0.1/8\n"),
+            vec![PrivateIpv4Interface {
+                addr: Ipv4Addr::new(192, 168, 2, 233),
+                broadcast: Some(Ipv4Addr::new(192, 168, 2, 255)),
+            }]
         );
     }
 

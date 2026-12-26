@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::{RwLock, broadcast};
 
@@ -35,6 +35,17 @@ pub struct DeviceInfo {
     pub connect_type: String, // "usb" or "wifi"
     pub ip_address: Option<String>,
     pub is_connected: bool,
+    pub last_seen: u64,
+}
+
+/// Device discovered on the local network via SDP `QUERY` -> `ANNOUNCE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: String,
+    pub ip_address: String,
+    pub port: u16,
     pub last_seen: u64,
 }
 
@@ -95,6 +106,8 @@ impl ClipboardItem {
 #[derive(Clone)]
 pub struct AppState {
     pub devices: Arc<RwLock<HashMap<String, DeviceInfo>>>,
+    pub discovered_devices: Arc<Mutex<HashMap<String, DiscoveredDevice>>>,
+    discovery_requested: Arc<AtomicBool>,
     pub active_device_id: Arc<RwLock<Option<String>>>,
     pub event_sender: broadcast::Sender<String>,
     pub notifications: Arc<RwLock<Vec<NotificationItem>>>,
@@ -125,6 +138,8 @@ impl AppState {
 
         Self {
             devices: Arc::new(RwLock::new(HashMap::new())),
+            discovered_devices: Arc::new(Mutex::new(HashMap::new())),
+            discovery_requested: Arc::new(AtomicBool::new(false)),
             active_device_id: Arc::new(RwLock::new(None)),
             event_sender,
             notifications: Arc::new(RwLock::new(Vec::new())),
@@ -139,6 +154,95 @@ impl AppState {
             expand_cast: Arc::new(ExpandCastRegistry::new()),
             file_share,
         }
+    }
+
+    pub fn request_discovery(&self) {
+        self.discovery_requested.store(true, Ordering::Release);
+    }
+
+    pub fn take_discovery_request(&self) -> bool {
+        self.discovery_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Records a peer seen via LAN SDP discovery. Returns `true` when the
+    /// visible device list or any peer metadata changed.
+    pub fn upsert_discovered_device(&self, mut device: DiscoveredDevice) -> bool {
+        const MAX_DISCOVERED_DEVICES: usize = 64;
+
+        device.device_id = device.device_id.to_ascii_uppercase();
+        if device.device_id.is_empty() {
+            return false;
+        }
+        let mut map = self
+            .discovered_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = match map.get(&device.device_id) {
+            Some(existing) => {
+                existing.device_name != device.device_name
+                    || existing.device_type != device.device_type
+                    || existing.ip_address != device.ip_address
+                    || existing.port != device.port
+            }
+            None => {
+                if map.len() >= MAX_DISCOVERED_DEVICES
+                    && let Some(oldest_id) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_seen)
+                        .map(|(id, _)| id.clone())
+                {
+                    map.remove(&oldest_id);
+                }
+                true
+            }
+        };
+        map.insert(device.device_id.clone(), device);
+        changed
+    }
+
+    /// Expires nearby peers that have not responded within `max_age_secs`.
+    pub fn prune_discovered_devices(&self, now_secs: u64, max_age_secs: u64) -> bool {
+        let mut map = self
+            .discovered_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = map.len();
+        map.retain(|_, device| now_secs.saturating_sub(device.last_seen) <= max_age_secs);
+        map.len() != before
+    }
+
+    pub fn list_discovered_devices(&self) -> Vec<DiscoveredDevice> {
+        let map = self
+            .discovered_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut list: Vec<DiscoveredDevice> = map.values().cloned().collect();
+        list.sort_by(|left, right| {
+            right
+                .last_seen
+                .cmp(&left.last_seen)
+                .then_with(|| left.device_id.cmp(&right.device_id))
+        });
+        list
+    }
+
+    pub fn discovered_device_port(&self, device_id: &str) -> Option<u16> {
+        let id = device_id.to_ascii_uppercase();
+        let map = self
+            .discovered_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(&id).map(|device| device.port).filter(|&p| p != 0)
+    }
+
+    pub fn broadcast_discovered_devices(&self) {
+        let event = serde_json::json!({
+            "event": "discovered_devices_updated",
+            "data": {
+                "devices": self.list_discovered_devices(),
+            },
+        });
+        self.broadcast_event(&event.to_string());
     }
 
     pub async fn get_active_device(&self) -> Option<DeviceInfo> {

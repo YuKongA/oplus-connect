@@ -63,7 +63,7 @@ async fn main() -> Result<(), Error> {
         });
     }
     let peer_state = state.clone();
-    let announcer = announcer.spawn(move || {
+    let announcer = announcer.spawn_with_state(state.clone(), move || {
         peer_state.devices.try_read().ok().and_then(|devices| {
             devices
                 .values()

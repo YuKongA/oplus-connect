@@ -103,7 +103,7 @@ pub async fn start_daemon_service(
         }
 
         let peer_state = state.clone();
-        let announcer_worker = announcer.spawn(move || {
+        let announcer_worker = announcer.spawn_with_state(state.clone(), move || {
             if let Ok(devices) = peer_state.devices.try_read()
                 && let Some(ip) = devices
                     .values()
