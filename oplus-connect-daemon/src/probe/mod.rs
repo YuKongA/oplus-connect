@@ -516,9 +516,9 @@ async fn send_sync_secure(
     peer_secure: &ScpSyncSecureData,
 ) -> std::io::Result<()> {
     let secure = ScpSyncSecureData {
-        device_id: crate::net_utils::local_device_id()
-            .trim_start_matches("pc_")
-            .to_string(),
+        // Must match the PDID advertised in SDP/SENSELESS, otherwise the phone
+        // files this PC under a different (unpaired, NO_ACCOUNT) device id.
+        device_id: crate::net_utils::pdid(),
         ksc_alias: peer_secure.ksc_alias.clone(),
         ksc: peer_secure.ksc.clone(),
     };
