@@ -5,12 +5,12 @@ use crate::i18n::Locale;
 use crate::state::{ConnectionRequest, PendingApproval};
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    FONT_BODY_COMPACT, RADIUS_DIALOG, UiButtonSize, UiButtonVariant, ui_button, ui_grouped_card,
-    ui_icon_button, ui_kv_row,
+    RADIUS_DIALOG, UiButtonSize, UiButtonVariant, ui_button, ui_grouped_card, ui_icon_button,
+    ui_kv_row,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Dialog, DialogPopup};
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::{WindowExt, window_paddings};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -86,10 +86,15 @@ impl ConfirmModal {
                 Self::respond(view, &request, decision, cx);
             })
         };
-        let viewport = window.viewport_size();
+        let paddings = window_paddings(window);
+        let view_size = window.viewport_size()
+            - size(
+                paddings.left + paddings.right,
+                paddings.top + paddings.bottom,
+            );
         let popup = DialogPopup::new()
-            .w(px(420.).min(viewport.width))
-            .max_h(viewport.height)
+            .w(px(420.).min(view_size.width))
+            .max_h(view_size.height)
             .rounded(px(RADIUS_DIALOG))
             .bg(if palette.is_dark {
                 palette.bg_canvas
@@ -106,7 +111,7 @@ impl ConfirmModal {
             .child(
                 div()
                     .id("approval-content")
-                    .max_h(viewport.height)
+                    .max_h(view_size.height)
                     .overflow_y_scroll()
                     .p(px(20.0))
                     .flex()
@@ -183,12 +188,6 @@ impl ConfirmModal {
                     )
                     .child(
                         div()
-                            .text_size(px(FONT_BODY_COMPACT))
-                            .text_color(palette.text_secondary)
-                            .child(locale.text("approval.sync_notice")),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .justify_end()
                             .gap(px(8.0))
@@ -225,16 +224,24 @@ impl ConfirmModal {
                     ),
             );
         let dialog = Dialog::new(cx)
+            .top(paddings.top)
+            .left(paddings.left)
+            .w(view_size.width)
+            .h(view_size.height)
             .accessibility_label(title)
             .focus_handle(shown.focus.clone())
             .close_on_backdrop_press(false)
             .close_on_escape(false)
-            .backdrop(div().size_full().occlude().bg(palette.scrim_light))
+            .backdrop(div().size_full().occlude())
             .popup(popup);
         Some(
             div()
                 .id(("approval", Rc::as_ptr(req) as usize))
                 .absolute()
+                .inset_0()
+                .occlude()
+                .bg(palette.scrim_light)
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(dialog)
                 .into_any_element(),
         )

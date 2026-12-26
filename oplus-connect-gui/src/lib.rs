@@ -1624,6 +1624,7 @@ impl Render for RootView {
 
         div()
             .id("root-drop-zone")
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

@@ -175,9 +175,6 @@ approval:
   connection_id:
     en: Connection ID
     zh-CN: 识别码
-  sync_notice:
-    en: Allowing this connection will sync your clipboard and notifications.
-    zh-CN: 确认后将同步剪贴板和通知。
   reject:
     en: Reject
     zh-CN: 拒绝
