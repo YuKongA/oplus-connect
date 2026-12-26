@@ -11,12 +11,14 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::scp::codec::{CMD_ACTIVE_CONNECTION, ScpFrame, write_len_delimited, write_varint_field};
+use crate::scp::oobkey::{ETS_STEP_MS, SessionStore, ets_decrypt, ets_encrypt, ets_nonce};
 use crate::scp::proto::{
-    MSG_HELLO, MSG_SYNC, MSG_SYNC_SECURE, MSG_UKEY2_FINISHED, MSG_UKEY2_INIT, ScpHelloData,
-    ScpSyncData, ScpSyncSecureData, ScpWrapData,
+    MSG_HELLO, MSG_OOBKEY_BUILD, MSG_OOBKEY_FINISHED, MSG_OOBKEY_PROCESS, MSG_SYNC,
+    MSG_SYNC_SECURE, MSG_UKEY2_FINISHED, MSG_UKEY2_INIT, ScpHelloData, ScpSyncData,
+    ScpSyncSecureData, ScpWrapData,
 };
 use crate::state::{AppState, DeviceInfo};
 
@@ -88,39 +90,62 @@ pub async fn connect_with_port(
     state: AppState,
 ) -> Result<(), String> {
     let port = if port == 0 { REVERSE_SCP_PORT } else { port };
-    connect_at(SocketAddr::new(ip, port), device_id, state).await
+    connect_at_mode(SocketAddr::new(ip, port), device_id, state, false).await
 }
 
+/// Zero-click LAN reconnect: requires a cached Oobkey session key (no Ukey2
+/// fallback, because Ukey2 makes the phone show a confirmation dialog).
+pub async fn connect_oobkey(
+    ip: IpAddr,
+    port: u16,
+    device_id: String,
+    state: AppState,
+) -> Result<(), String> {
+    let port = if port == 0 { REVERSE_SCP_PORT } else { port };
+    connect_at_mode(SocketAddr::new(ip, port), device_id, state, true).await
+}
+
+#[cfg(test)]
 async fn connect_at(addr: SocketAddr, device_id: String, state: AppState) -> Result<(), String> {
-    let (mut sock, device_name) = match connect_inner(addr, &device_id, &state).await {
-        Ok(connected) => connected,
-        Err(error) => {
-            let (reason, mut data) = match error {
-                ReverseFailure::Local {
-                    code,
-                    message,
-                    detail: Some(detail),
-                } => (
-                    format!("{message}: {detail}"),
-                    serde_json::json!({ "reason_code": code, "reason_detail": detail }),
-                ),
-                ReverseFailure::Local {
-                    code,
-                    message,
-                    detail: None,
-                } => (
-                    message.to_owned(),
-                    serde_json::json!({ "reason_code": code }),
-                ),
-                ReverseFailure::Raw(reason) => (reason, serde_json::json!({})),
-            };
-            warn!(%addr, %device_id, %reason, "reverse connect failed");
-            data["reason"] = serde_json::json!(reason);
-            data["device_id"] = serde_json::json!(device_id);
-            broadcast(&state, "connect_failed", data);
-            return Err(reason);
-        }
-    };
+    connect_at_mode(addr, device_id, state, false).await
+}
+
+async fn connect_at_mode(
+    addr: SocketAddr,
+    device_id: String,
+    state: AppState,
+    require_oobkey: bool,
+) -> Result<(), String> {
+    let (mut sock, device_name) =
+        match connect_inner(addr, &device_id, &state, require_oobkey).await {
+            Ok(connected) => connected,
+            Err(error) => {
+                let (reason, mut data) = match error {
+                    ReverseFailure::Local {
+                        code,
+                        message,
+                        detail: Some(detail),
+                    } => (
+                        format!("{message}: {detail}"),
+                        serde_json::json!({ "reason_code": code, "reason_detail": detail }),
+                    ),
+                    ReverseFailure::Local {
+                        code,
+                        message,
+                        detail: None,
+                    } => (
+                        message.to_owned(),
+                        serde_json::json!({ "reason_code": code }),
+                    ),
+                    ReverseFailure::Raw(reason) => (reason, serde_json::json!({})),
+                };
+                warn!(%addr, %device_id, %reason, "reverse connect failed");
+                data["reason"] = serde_json::json!(reason);
+                data["device_id"] = serde_json::json!(device_id);
+                broadcast(&state, "connect_failed", data);
+                return Err(reason);
+            }
+        };
     broadcast(
         &state,
         "connect_connected",
@@ -142,6 +167,7 @@ async fn connect_inner(
     addr: SocketAddr,
     device_id: &str,
     state: &AppState,
+    require_oobkey: bool,
 ) -> Result<(TcpStream, String), ReverseFailure> {
     if CONNECTING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -191,6 +217,21 @@ async fn connect_inner(
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     expect_wrap(&reply, MSG_HELLO)?;
 
+    // Zero-click auto-reconnect needs the cached Oobkey session key; manual
+    // connect keeps the original Ukey2 flow.
+    let oobkey_store = if require_oobkey {
+        Some(SessionStore::load_or_import().map_err(|error| {
+            ReverseFailure::with_detail(
+                "oobkey_session_unavailable",
+                "No cached Oobkey session key",
+                error,
+            )
+        })?)
+    } else {
+        None
+    };
+    let oobkey = oobkey_store.is_some();
+
     // Sync: advertise the port for the peer's data channel.
     let data_port = std::env::var("OPLUS_DATA_PORT")
         .ok()
@@ -198,8 +239,13 @@ async fn connect_inner(
         .unwrap_or(48999);
     let mut custom_data = Vec::new();
     write_varint_field(&mut custom_data, 1, data_port as u64);
-    let mut sync = ScpSyncData::new(crate::net_utils::hostname(), custom_data, 6, "000001");
-    sync.key_type = 3;
+    let mut sync = ScpSyncData::new(
+        crate::net_utils::hostname(),
+        custom_data,
+        if oobkey { 11 } else { 6 },
+        if oobkey { "93CA67" } else { "000001" },
+    );
+    sync.key_type = if oobkey { 2 } else { 3 };
     sync.active_trigger_mode = 1;
     send(
         &mut sock,
@@ -212,60 +258,67 @@ async fn connect_inner(
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     let peer = parse_peer_sync(&reply)?;
 
-    // UKEY2 as initiator. The peer shows its connection confirmation before
-    // replying with ServerInit.
-    let (mut handshake, client_init) = crate::scp::ukey2::ClientHandshake::start().map_err(err)?;
-    send(
-        &mut sock,
-        ScpFrame::new(
-            CMD_ACTIVE_CONNECTION,
-            ScpWrapData::new(MSG_UKEY2_INIT, client_init.clone()).encode(),
-        ),
-    )
-    .await?;
-    info!("reverse connect: waiting for device confirmation");
-    let reply = tokio::time::timeout(APPROVAL_TIMEOUT, read_frame(&mut sock))
-        .await
-        .map_err(|_| APPROVAL_TIMED_OUT)??;
-    let server_wrap = decode_wrap(&reply).ok_or(ReverseFailure::local(
-        "ukey2_response_invalid",
-        "The device returned an invalid UKEY2 response",
-    ))?;
-    if server_wrap.msg_type != MSG_UKEY2_INIT {
-        return Err(error_reason(&server_wrap)
-            .map(ReverseFailure::Raw)
-            .unwrap_or_else(|| CONNECTION_REJECTED));
-    }
-    let client_finished = handshake
-        .handle_server_init(&server_wrap.data)
-        .map_err(|error| {
-            ReverseFailure::with_detail(
-                "ukey2_negotiation_failed",
-                "UKEY2 negotiation failed",
-                error,
-            )
-        })?;
-    send(
-        &mut sock,
-        ScpFrame::new(
-            CMD_ACTIVE_CONNECTION,
-            ScpWrapData::new(MSG_UKEY2_FINISHED, client_finished).encode(),
-        ),
-    )
-    .await?;
-    let ack = read(&mut sock, STEP_TIMEOUT).await?;
-    expect_wrap(&ack, MSG_UKEY2_FINISHED)?;
+    let (channel, oobkey_mode) = if let Some(mut store) = oobkey_store {
+        let channel = oobkey_client_handshake(&mut sock, &mut store).await?;
+        (channel, true)
+    } else {
+        // UKEY2 as initiator. The peer shows its connection confirmation before
+        // replying with ServerInit.
+        let (mut handshake, client_init) =
+            crate::scp::ukey2::ClientHandshake::start().map_err(err)?;
+        send(
+            &mut sock,
+            ScpFrame::new(
+                CMD_ACTIVE_CONNECTION,
+                ScpWrapData::new(MSG_UKEY2_INIT, client_init.clone()).encode(),
+            ),
+        )
+        .await?;
+        info!("reverse connect: waiting for device confirmation");
+        let reply = tokio::time::timeout(APPROVAL_TIMEOUT, read_frame(&mut sock))
+            .await
+            .map_err(|_| APPROVAL_TIMED_OUT)??;
+        let server_wrap = decode_wrap(&reply).ok_or(ReverseFailure::local(
+            "ukey2_response_invalid",
+            "The device returned an invalid UKEY2 response",
+        ))?;
+        if server_wrap.msg_type != MSG_UKEY2_INIT {
+            return Err(error_reason(&server_wrap)
+                .map(ReverseFailure::Raw)
+                .unwrap_or_else(|| CONNECTION_REJECTED));
+        }
+        let client_finished = handshake
+            .handle_server_init(&server_wrap.data)
+            .map_err(|error| {
+                ReverseFailure::with_detail(
+                    "ukey2_negotiation_failed",
+                    "UKEY2 negotiation failed",
+                    error,
+                )
+            })?;
+        send(
+            &mut sock,
+            ScpFrame::new(
+                CMD_ACTIVE_CONNECTION,
+                ScpWrapData::new(MSG_UKEY2_FINISHED, client_finished).encode(),
+            ),
+        )
+        .await?;
+        let ack = read(&mut sock, STEP_TIMEOUT).await?;
+        expect_wrap(&ack, MSG_UKEY2_FINISHED)?;
 
-    let channel = crate::scp::ukey2::SecureChannel::derive(
-        handshake.shared_secret().ok_or(ReverseFailure::local(
-            "ukey2_secret_missing",
-            "UKEY2 did not produce a shared secret",
-        ))?,
-        &client_init,
-        &server_wrap.data,
-        &[0x42; 16],
-    )
-    .map_err(err)?;
+        let channel = crate::scp::ukey2::SecureChannel::derive(
+            handshake.shared_secret().ok_or(ReverseFailure::local(
+                "ukey2_secret_missing",
+                "UKEY2 did not produce a shared secret",
+            ))?,
+            &client_init,
+            &server_wrap.data,
+            &[0x42; 16],
+        )
+        .map_err(err)?;
+        (channel, false)
+    };
 
     // SyncSecure carries the desktop identity and KSC.
     let ksc = crate::probe::KSC.as_ref().map_err(|error| {
@@ -278,7 +331,13 @@ async fn connect_inner(
     };
     let body = ScpWrapData::new(MSG_SYNC_SECURE, secure.encode()).encode();
     let mut frame = ScpFrame::new(CMD_ACTIVE_CONNECTION, channel.encrypt(&body).map_err(err)?);
-    frame.is_encrypted = true;
+    if oobkey_mode {
+        // Official Oobkey client leaves the encrypted bit clear (phone decides
+        // from the completed handshake stage).
+        frame.flags = 0;
+    } else {
+        frame.is_encrypted = true;
+    }
     send(&mut sock, frame).await?;
     let reply = read(&mut sock, STEP_TIMEOUT).await?;
     if reply.get(1).map(|byte| byte & 0x08) != Some(0x08) {
@@ -318,7 +377,11 @@ async fn connect_inner(
         CMD_ACTIVE_CONNECTION,
         channel.encrypt(b"interact hello").map_err(err)?,
     );
-    interaction.is_encrypted = true;
+    if oobkey_mode {
+        interaction.flags = 0;
+    } else {
+        interaction.is_encrypted = true;
+    }
     interaction.is_business = true;
     send(&mut sock, interaction).await?;
 
@@ -356,6 +419,194 @@ async fn connect_inner(
     };
     state.upsert_device(device).await;
     Ok((sock, peer.device_name))
+}
+
+/// Runs the cached-session-key Oobkey handshake after SCP Sync and returns
+/// the resulting SCP AES-GCM channel. Also rotates the stored session key.
+async fn oobkey_client_handshake(
+    sock: &mut TcpStream,
+    store: &mut SessionStore,
+) -> Result<crate::scp::ukey2::SecureChannel, ReverseFailure> {
+    let key = store.key_bytes().map_err(|error| {
+        ReverseFailure::with_detail(
+            "oobkey_session_invalid",
+            "Invalid cached Oobkey session key",
+            error,
+        )
+    })?;
+    let wrap_for = |frame: &[u8]| -> Result<ScpWrapData, ReverseFailure> {
+        decode_wrap(frame).ok_or(ReverseFailure::local(
+            "oobkey_response_invalid",
+            "The device returned an invalid Oobkey response",
+        ))
+    };
+    let is_reject = |wrap: &ScpWrapData| -> Option<ReverseFailure> {
+        if wrap.msg_type == 0xFFFF {
+            Some(
+                error_reason(wrap)
+                    .map(ReverseFailure::Raw)
+                    .unwrap_or_else(|| {
+                        ReverseFailure::local(
+                            "oobkey_rejected",
+                            "The device rejected Oobkey authentication",
+                        )
+                    }),
+            )
+        } else {
+            None
+        }
+    };
+
+    // ClientVersion -> ServerVersion
+    send(
+        sock,
+        ScpFrame::new(
+            CMD_ACTIVE_CONNECTION,
+            ScpWrapData::new(MSG_OOBKEY_BUILD, br#"{"op":0,"ver":[512]}"#.to_vec()).encode(),
+        ),
+    )
+    .await?;
+    let reply = read(sock, STEP_TIMEOUT).await?;
+    let wrap = wrap_for(&reply)?;
+    if let Some(reject) = is_reject(&wrap) {
+        return Err(reject);
+    }
+    if wrap.msg_type != MSG_OOBKEY_PROCESS {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_unexpected_message",
+            "Unexpected Oobkey version response",
+            wrap.msg_type,
+        ));
+    }
+    let version: serde_json::Value = serde_json::from_slice(&wrap.data).map_err(|error| {
+        ReverseFailure::with_detail("oobkey_json_invalid", "Invalid Oobkey version JSON", error)
+    })?;
+    if version["op"].as_i64() != Some(1) {
+        return Err(ReverseFailure::local(
+            "oobkey_version_failed",
+            "The device did not accept Oobkey protocol version 512",
+        ));
+    }
+
+    // ClientHello (op 200)
+    let (client_salt, client_id) =
+        crate::scp::oobkey::new_client_salt_and_id(&store.sso_id).map_err(err)?;
+    let ts = crate::scp::oobkey::now_ms();
+    let local_key_id = format!("0_{}", crate::net_utils::pdid().to_uppercase());
+    let client_hello = serde_json::json!({
+        "op": 200,
+        "type": 0,
+        "id": client_id,
+        "keyId": local_key_id,
+        "keyListVer": 2,
+        "region": "CN",
+        "salt": client_salt,
+        "ts": ts,
+    });
+    info!(
+        "reverse connect: oobkey client hello key_id={} ts={}",
+        local_key_id, ts
+    );
+    send(
+        sock,
+        ScpFrame::new(
+            CMD_ACTIVE_CONNECTION,
+            ScpWrapData::new(MSG_OOBKEY_PROCESS, client_hello.to_string().into_bytes()).encode(),
+        ),
+    )
+    .await?;
+    let reply = read(sock, STEP_TIMEOUT).await?;
+    let wrap = wrap_for(&reply)?;
+    if let Some(reject) = is_reject(&wrap) {
+        return Err(reject);
+    }
+    if wrap.msg_type != MSG_OOBKEY_PROCESS {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_unexpected_message",
+            "Unexpected Oobkey ServerHello message type",
+            wrap.msg_type,
+        ));
+    }
+    let server_hello: serde_json::Value = serde_json::from_slice(&wrap.data).map_err(|error| {
+        ReverseFailure::with_detail("oobkey_json_invalid", "Invalid ServerHello JSON", error)
+    })?;
+    if server_hello["op"].as_i64() != Some(201) {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_unexpected_op",
+            "Expected Oobkey ServerHello (op 201)",
+            server_hello["op"].to_string(),
+        ));
+    }
+    let peer_key_id = server_hello["keyId"].as_str().unwrap_or_default();
+    if peer_key_id != store.peer_key_id {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_peer_key_mismatch",
+            "The device presented a different account key id",
+            peer_key_id,
+        ));
+    }
+    let server_salt = server_hello["salt"].as_str().ok_or_else(|| {
+        ReverseFailure::local("oobkey_server_hello_invalid", "ServerHello is missing salt")
+    })?;
+    let server_ets = server_hello["ets"].as_str().ok_or_else(|| {
+        ReverseFailure::local("oobkey_server_hello_invalid", "ServerHello is missing ets")
+    })?;
+    let ets_nonce = ets_nonce(&client_salt, server_salt);
+    let server_ts = ets_decrypt(&key, &ets_nonce, server_ets).map_err(|error| {
+        ReverseFailure::with_detail(
+            "oobkey_ets_invalid",
+            "Could not verify the device handshake timestamp",
+            error,
+        )
+    })?;
+    if server_ts != ts.wrapping_add(ETS_STEP_MS) {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_timestamp_mismatch",
+            "Device timestamp verification failed",
+            server_ts,
+        ));
+    }
+    info!("reverse connect: oobkey ets verified");
+
+    // ClientHandshakeFinished (op 204)
+    let finished_ets =
+        ets_encrypt(&key, &ets_nonce, ts.wrapping_add(2 * ETS_STEP_MS)).map_err(err)?;
+    let finished = serde_json::json!({ "op": 204, "ets": finished_ets });
+    send(
+        sock,
+        ScpFrame::new(
+            CMD_ACTIVE_CONNECTION,
+            ScpWrapData::new(MSG_OOBKEY_PROCESS, finished.to_string().into_bytes()).encode(),
+        ),
+    )
+    .await?;
+
+    // Server sends the 12-byte SCP channel nonce as msg_type 7.
+    let reply = read(sock, STEP_TIMEOUT).await?;
+    let wrap = wrap_for(&reply)?;
+    if let Some(reject) = is_reject(&wrap) {
+        return Err(reject);
+    }
+    if wrap.msg_type != MSG_OOBKEY_FINISHED || wrap.data.len() != 12 {
+        return Err(ReverseFailure::with_detail(
+            "oobkey_finished_invalid",
+            "Device did not send the 12-byte SCP nonce",
+            wrap.data.len(),
+        ));
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&wrap.data);
+    let channel = crate::scp::ukey2::SecureChannel::from_raw(key, nonce);
+    if let Err(error) = store.rotate_and_save(&client_salt, server_salt) {
+        warn!(
+            "reverse connect: could not persist rotated Oobkey session key: {}",
+            error
+        );
+    } else {
+        debug!("reverse connect: Oobkey session key rotated");
+    }
+    info!("reverse connect: oobkey finished");
+    Ok(channel)
 }
 
 fn parse_peer_sync(frame: &[u8]) -> Result<ScpSyncData, ReverseFailure> {

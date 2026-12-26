@@ -299,6 +299,12 @@ impl SecureChannel {
         Ok(Self { key, nonce })
     }
 
+    /// Builds the same fixed-nonce AES-256-GCM channel from Oobkey's cached
+    /// session key and the 12-byte nonce the server sends in msg_type 7.
+    pub fn from_raw(key: [u8; 32], nonce: [u8; 12]) -> Self {
+        Self { key, nonce }
+    }
+
     pub fn encrypt(&self, plaintext: &[u8]) -> std::io::Result<Vec<u8>> {
         Aes256Gcm::new_from_slice(&self.key)
             .expect("AES-256 key length")

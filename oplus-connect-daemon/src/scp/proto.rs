@@ -29,6 +29,12 @@ pub const MSG_SYNC: i32 = 1;
 pub const MSG_SYNC_SECURE: i32 = 2;
 pub const MSG_UKEY2_INIT: i32 = 3;
 pub const MSG_UKEY2_FINISHED: i32 = 4;
+/// Oobkey initiator's ClientVersion frame uses msg_type 5.
+pub const MSG_OOBKEY_BUILD: i32 = 5;
+/// Oobkey JSON messages (ClientVersion reply, Hello/KeyChange/Finished) use 6.
+pub const MSG_OOBKEY_PROCESS: i32 = 6;
+/// Server's final 12-byte SCP channel nonce uses msg_type 7.
+pub const MSG_OOBKEY_FINISHED: i32 = 7;
 pub const MSG_DISCONNECT: i32 = 7;
 pub const MSG_ERROR: i32 = 0xFFFF;
 
