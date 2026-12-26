@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 const MAX_SUBSCRIBERS: usize = 16;
 
@@ -87,7 +87,7 @@ async fn stream_events_to_client(
             if let Ok(n) = read_res
                 && n > 0 {
                     let msg = String::from_utf8_lossy(&init_buf[..n]);
-                    info!("Event subscriber handshake: {}", msg.trim());
+                    debug!("Event subscriber handshake: {}", msg.trim());
                 }
         }
         _ = tokio::time::sleep(tokio::time::Duration::from_millis(50)) => {}

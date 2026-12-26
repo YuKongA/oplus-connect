@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
-use tracing::{info, warn};
+use tracing::{debug, trace, warn};
 
 #[derive(serde::Deserialize)]
 struct FileSendReq {
@@ -403,7 +403,7 @@ async fn handle_client(
     let path = path_and_query.split('?').next().unwrap_or("/");
     let body = &request.text[request.body_offset..];
 
-    info!("UDS Request: {} {}", method, path);
+    trace!("UDS Request: {} {}", method, path);
 
     let (status_code, json_response) = match (method, path) {
         ("GET", "/get_remote_device") | ("POST", "/get_remote_device") => {
@@ -501,7 +501,7 @@ async fn handle_client(
                 "msg": "success",
                 "data": payload.to_string(),
             });
-            info!("get_qr_info -> {}", payload);
+            debug!("get_qr_info -> {}", payload);
             (200, envelope.to_string())
         }
         ("GET", "/accept_connection") | ("POST", "/accept_connection") => {

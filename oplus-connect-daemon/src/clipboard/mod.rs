@@ -1,5 +1,5 @@
 use crate::{platform::clipboard, state::AppState};
-use tracing::info;
+use tracing::debug;
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -17,7 +17,7 @@ impl ClipboardSync {
     }
 
     pub async fn run(mut self) {
-        info!("Starting clipboard sync loop");
+        debug!("Starting clipboard sync loop");
         loop {
             if let Some(mut read) = clipboard::request_read()
                 && let Some(text) = read.finish().await
@@ -28,7 +28,7 @@ impl ClipboardSync {
                     remote.as_ref() == Some(text.as_ref())
                 };
                 if !is_remote {
-                    info!(
+                    debug!(
                         "Local clipboard changed (len: {}), notifying frontend",
                         text.len()
                     );

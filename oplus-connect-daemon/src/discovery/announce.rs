@@ -340,18 +340,18 @@ impl Announcer {
         for port in [SDP_ANNOUNCE_PORT, SDP_SOURCE_PORT] {
             let bcast = SocketAddr::from((SDP_BROADCAST, port));
             if let Err(e) = self.socket.send_to(default.as_bytes(), bcast) {
-                warn!("sdp announce broadcast {} failed: {}", bcast, e);
+                debug!("sdp announce broadcast {} failed: {}", bcast, e);
             }
             for (ip, payload) in &directed {
                 let target = SocketAddr::from((*ip, port));
                 if let Err(e) = self.socket.send_to(payload.as_bytes(), target) {
-                    warn!("sdp directed broadcast {} failed: {}", target, e);
+                    debug!("sdp directed broadcast {} failed: {}", target, e);
                 }
             }
             if let Some((ip, payload)) = &unicast {
                 let target = SocketAddr::from((*ip, port));
                 if let Err(e) = self.socket.send_to(payload.as_bytes(), target) {
-                    warn!("sdp announce unicast {} failed: {}", target, e);
+                    debug!("sdp announce unicast {} failed: {}", target, e);
                 }
             }
         }
@@ -381,7 +381,7 @@ impl Announcer {
         let worker_cancelled = cancelled.clone();
         let worker = tokio::task::spawn_blocking(move || {
             info!("sdp announcer started (DT=PC, CSP={})", self.connect_port);
-            info!("sdp announce payload: {:?}", self.payload());
+            debug!("sdp announce payload: {:?}", self.payload());
             let mut last_announce: Option<Instant> = None;
             let mut last_query: Option<Instant> = None;
             let mut last_prune = Instant::now();
@@ -406,7 +406,7 @@ impl Announcer {
                             let self_query = discover_port == Some(source.port())
                                 && is_local_ip(source.ip(), &local_ips);
                             if !self_query {
-                                info!("sdp query from {}", source);
+                                debug!("sdp query from {}", source);
                                 if let SocketAddr::V4(v4) = source {
                                     crate::net_utils::remember_lan_peer(*v4.ip());
                                 }
@@ -422,7 +422,7 @@ impl Announcer {
                                 {
                                     warn!("sdp query response {} failed: {}", destination, error);
                                 } else {
-                                    info!("sdp query response sent to {}", destination);
+                                    debug!("sdp query response sent to {}", destination);
                                 }
                             }
                         } else if let Some(state) = state.as_ref() {

@@ -33,7 +33,7 @@ use sha2::Sha512;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -552,7 +552,7 @@ async fn open_channel_listener(channel_type: u8, name: String) -> std::io::Resul
         loop {
             match listener.accept().await {
                 Ok((mut socket, peer)) => {
-                    info!(
+                    debug!(
                         "panta: channel {} ({}) accepted connection from {}",
                         channel_type, name, peer
                     );
@@ -564,10 +564,10 @@ async fn open_channel_listener(channel_type: u8, name: String) -> std::io::Resul
                         loop {
                             match socket.read(&mut buf).await {
                                 Ok(0) => {
-                                    info!("panta: channel {} peer closed", channel_type);
+                                    debug!("panta: channel {} peer closed", channel_type);
                                     return;
                                 }
-                                Ok(n) => info!(
+                                Ok(n) => trace!(
                                     "panta: channel {} received {} bytes: {}",
                                     channel_type,
                                     n,
@@ -1590,7 +1590,7 @@ impl<B: NotificationBackend> DesktopNotifications<B> {
     fn close(&mut self, key: &str) {
         if let Some(state) = self.entries.remove(key) {
             self.backend.close(state.handle);
-            info!("desktop notification closed: {}", key);
+            debug!("desktop notification closed: {}", key);
         }
     }
 
@@ -1641,7 +1641,7 @@ impl NotificationBackend for NativeNotificationBackend {
         }
         match notification.show() {
             Ok(handle) => {
-                info!("desktop notification shown: {}", snapshot.title);
+                debug!("desktop notification shown (app={})", snapshot.label);
                 Some(NativeNotification { handle, icon_file })
             }
             Err(error) => {
@@ -1674,7 +1674,7 @@ impl NotificationBackend for NativeNotificationBackend {
                 if replacement_icon.is_some() {
                     native.icon_file = replacement_icon;
                 }
-                info!("desktop notification updated: {}", snapshot.title);
+                debug!("desktop notification updated (app={})", snapshot.label);
                 true
             }
             Err(error) => {
@@ -1984,7 +1984,7 @@ pub fn close_desktop_notification(notification_key: &str) {
     let manager = ToastManager::new(ToastManager::POWERSHELL_AUM_ID);
     let tag = windows_notification_tag(notification_key);
     match manager.remove_grouped_tag("oppo-connect", &tag) {
-        Ok(()) => info!("Windows toast closed: {}", notification_key),
+        Ok(()) => debug!("Windows toast closed: {}", notification_key),
         Err(error) => warn!(
             "Windows toast close failed: {} ({})",
             notification_key, error
@@ -2044,14 +2044,13 @@ pub fn show_desktop_notification(
                 images.remove(notification_key);
             }
             drop(images);
-            info!(
-                "Windows toast shown ({}): {}",
+            debug!(
+                "Windows toast shown ({})",
                 if has_app_logo {
                     "phone app icon"
                 } else {
                     "default app icon"
                 },
-                title
             );
         }
         Err(error) => warn!("Windows toast notification failed: {}", error),
@@ -2487,7 +2486,7 @@ async fn run_session<F, Fut>(
         warn!("panta[{}]: cannot send EPI offer: {}", peer, error);
         return;
     }
-    info!("panta[{}]: sent EPI offer ({} bytes)", peer, offer.len());
+    debug!("panta[{}]: sent EPI offer ({} bytes)", peer, offer.len());
 
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = vec![0u8; 8192];
@@ -3103,7 +3102,7 @@ async fn run_session<F, Fut>(
                             warn!("panta[{}]: cannot send oshare win message: {}", peer, error);
                             return;
                         }
-                        info!(
+                        debug!(
                             "panta[{}]: sent oshare win message on session={} tlSeq={} ({}B)",
                             peer,
                             oshare_session,
@@ -3143,7 +3142,7 @@ async fn run_session<F, Fut>(
                                 return;
                             }
                             injected = true;
-                            info!(
+                            debug!(
                                 "panta[{}]: injected clipboard session={} wire={} ({}B)",
                                 peer,
                                 inject_session,
@@ -3171,7 +3170,7 @@ async fn run_session<F, Fut>(
                                 return;
                             }
                             injected_2 = true;
-                            info!(
+                            debug!(
                                 "panta[{}]: injected clipboard 2 session={} wire={} ({}B)",
                                 peer,
                                 inject_session_2,
@@ -3223,7 +3222,7 @@ async fn run_session<F, Fut>(
                             warn!("panta[{}]: cannot push clipboard: {}", peer, error);
                             return;
                         }
-                        info!(
+                        debug!(
                             "panta[{}]: pushed clipboard on unite={} ({}B)",
                             peer,
                             session_id,
@@ -3330,7 +3329,7 @@ async fn run_session<F, Fut>(
                                             .as_ref()
                                             .and_then(|v| v["api"].as_str().map(str::to_string))
                                             .unwrap_or_else(|| "unknown".to_string());
-                                        info!(
+                                        debug!(
                                             "panta[{}]: oshare win msg session={} api={} ({}B)",
                                             peer,
                                             session_id,
@@ -3397,7 +3396,7 @@ async fn run_session<F, Fut>(
                     Some(answer) => {
                         epi_name = answer.friendly_name.clone();
                         epi_type = answer.device_category;
-                        info!(
+                        debug!(
                             "panta[{}]: EPI answer id={} name={} product={} category={} profiles={}",
                             peer,
                             answer.endpoint_id,
@@ -3415,7 +3414,7 @@ async fn run_session<F, Fut>(
                         continue;
                     };
                     let device_id = hex(&request.device_id);
-                    info!(
+                    debug!(
                         "panta[{}]: auth request device_id={} alias={} fc={}",
                         peer,
                         device_id,
@@ -3438,7 +3437,7 @@ async fn run_session<F, Fut>(
                         );
                         continue;
                     }
-                    info!("panta[{}]: auth request MAC verified", peer);
+                    debug!("panta[{}]: auth request MAC verified", peer);
                     pending_auth_device_id = Some(request.device_id);
                     ksc = Some(key);
                     client_rc2 = request.client_rc2;
@@ -3452,7 +3451,7 @@ async fn run_session<F, Fut>(
                         warn!("panta[{}]: cannot send auth response: {}", peer, error);
                         return;
                     }
-                    info!(
+                    debug!(
                         "panta[{}]: sent auth response (rc2 digits, time={})",
                         peer, server_time
                     );
@@ -3518,7 +3517,7 @@ async fn run_session<F, Fut>(
                             warn!("panta[{}]: cannot send service list: {}", peer, error);
                             return;
                         }
-                        info!(
+                        debug!(
                             "panta[{}]: sent service list ({} profiles)",
                             peer,
                             SERVICE_PROFILES.len()
@@ -3533,21 +3532,21 @@ async fn run_session<F, Fut>(
                     }
                 }
                 Some(0x00) if body.get(1) == Some(&0x08) && body.get(2) == Some(&0x02) => {
-                    info!(
+                    trace!(
                         "panta[{}]: phone registered its agent profiles hex={}",
                         peer,
                         hex(&body[..body.len().min(400)])
                     );
                     if let Some(agent) = provider_agent_for_profile(&body, "app:unite.oplus.onet") {
                         peer_service_agent = agent;
-                        info!(
+                        debug!(
                             "panta[{}]: phone unite acceptor agent={:#06x}",
                             peer, peer_service_agent
                         );
                     }
                     if let Some(agent) = provider_agent_for_profile(&body, "app:oshare.win.agent") {
                         peer_oshare_agent = agent;
-                        info!(
+                        debug!(
                             "panta[{}]: phone oshare provider agent={:#06x}",
                             peer, peer_oshare_agent
                         );
@@ -3555,7 +3554,7 @@ async fn run_session<F, Fut>(
                 }
                 Some(0x00) if body.get(1) == Some(&0x08) && body.get(2) == Some(&0x01) => {
                     if profiles_answered {
-                        info!("panta[{}]: repeated service list ignored", peer);
+                        debug!("panta[{}]: repeated service list ignored", peer);
                         continue;
                     }
                     if !registration_sent {
@@ -3568,10 +3567,10 @@ async fn run_session<F, Fut>(
                             return;
                         }
                         registration_sent = true;
-                        info!("panta[{}]: sent profile registration", peer);
+                        debug!("panta[{}]: sent profile registration", peer);
                     }
                     profiles_answered = true;
-                    info!(
+                    debug!(
                         "panta[{}]: phone service list ({} bytes); selecting our profile",
                         peer,
                         body.len()
@@ -3587,10 +3586,10 @@ async fn run_session<F, Fut>(
                             return;
                         }
                     }
-                    info!("panta[{}]: sent profile selection + bind", peer);
+                    debug!("panta[{}]: sent profile selection + bind", peer);
                 }
                 Some(0x00) if body.get(1) == Some(&0x08) && body.get(2) == Some(&0x04) => {
-                    info!("panta[{}]: phone acknowledged the profile bind", peer);
+                    debug!("panta[{}]: phone acknowledged the profile bind", peer);
                     if !local_session_requested {
                         let request = create_service_request(
                             peer_service_agent,
@@ -3604,7 +3603,7 @@ async fn run_session<F, Fut>(
                             return;
                         }
                         local_session_requested = true;
-                        info!(
+                        debug!(
                             "panta[{}]: requested local unite session={} after profile bind agent={:#06x}->{:#06x}",
                             peer, local_session, LOCAL_INITIATOR_AGENT, peer_service_agent
                         );
@@ -3619,7 +3618,7 @@ async fn run_session<F, Fut>(
                     for (channel_type, name) in entries {
                         match open_channel_listener(channel_type, name.clone()).await {
                             Ok(port) => {
-                                info!(
+                                debug!(
                                     "panta[{}]: channel {} ({}) listening on {}",
                                     peer, channel_type, name, port
                                 );
@@ -3639,7 +3638,7 @@ async fn run_session<F, Fut>(
                         warn!("panta[{}]: cannot send multichannel reply: {}", peer, error);
                         return;
                     }
-                    info!("panta[{}]: sent multichannel reply", peer);
+                    debug!("panta[{}]: sent multichannel reply", peer);
                     if !registration_sent {
                         let registration = profile_registration();
                         if let Err(error) = write_frame(&mut sock, &registration).await {
@@ -3650,7 +3649,7 @@ async fn run_session<F, Fut>(
                             return;
                         }
                         registration_sent = true;
-                        info!(
+                        debug!(
                             "panta[{}]: sent profile registration after multichannel reply",
                             peer
                         );
@@ -3690,7 +3689,7 @@ async fn run_session<F, Fut>(
                                             );
                                             return;
                                         }
-                                        info!(
+                                        debug!(
                                             "panta[{}]: replied to phone DBR HELLO with link info, \
                                                  topic sync, and capability data",
                                             peer
@@ -3731,7 +3730,7 @@ async fn run_session<F, Fut>(
                                         {
                                             broadcaster(&event);
                                         }
-                                        info!("panta[{}]: kv {}.{}", peer, topic, key);
+                                        debug!("panta[{}]: kv {}.{}", peer, topic, key);
                                         if topic
                                             == "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher"
                                             && key == "HeySynergy_Notification_Add"
@@ -3743,9 +3742,12 @@ async fn run_session<F, Fut>(
                                                 icon,
                                             )) = notification_fields(&plain)
                                         {
-                                            info!(
-                                                "panta[{}]: notification [{}] {} | {}",
-                                                peer, label, title, content
+                                            debug!(
+                                                "panta[{}]: notification [{}] (title={}B, body={}B)",
+                                                peer,
+                                                label,
+                                                title.len(),
+                                                content.len()
                                             );
                                             if !title.is_empty() || !content.is_empty() {
                                                 show_desktop_notification(
@@ -3804,15 +3806,10 @@ async fn run_session<F, Fut>(
                                                 &String::from_utf8_lossy(&plain),
                                             )
                                         {
-                                            let preview = text
-                                                .char_indices()
-                                                .nth(120)
-                                                .map_or(text.as_str(), |(index, _)| &text[..index]);
-                                            info!(
-                                                "panta[{}]: phone clipboard ({}B): {}",
+                                            debug!(
+                                                "panta[{}]: phone clipboard ({}B)",
                                                 peer,
                                                 text.len(),
-                                                preview
                                             );
                                             // Attribute the entry to the authenticated peer that sent it.
                                             if let Some(broadcaster) =
@@ -3857,7 +3854,7 @@ async fn run_session<F, Fut>(
                                                 clipboard_baseline = false;
                                                 clipboard_snapshot = false;
                                             }
-                                            info!(
+                                            debug!(
                                                 "panta[{}]: clipboard channel {}",
                                                 peer,
                                                 if enabled { "enabled" } else { "disabled" }
@@ -3894,7 +3891,7 @@ async fn run_session<F, Fut>(
                                                 );
                                                 return;
                                             }
-                                            info!("panta[{}]: replied PcVersion", peer);
+                                            debug!("panta[{}]: replied PcVersion", peer);
                                         }
                                         if (topic == "Oplus_ExpandCast" || topic.is_empty())
                                             && key == "ex_ability_sync"
@@ -3950,7 +3947,7 @@ async fn run_session<F, Fut>(
                                             );
                                             let _ = write_frame(&mut sock, &frame_audio).await;
 
-                                            info!(
+                                            debug!(
                                                 "panta[{}]: sent pc_auth_ready, pc_general_track, and pc_audio_mode for ExpandCast ({}x{})",
                                                 peer, width, height
                                             );
@@ -3965,25 +3962,14 @@ async fn run_session<F, Fut>(
                                             String::from_utf8_lossy(&plain)
                                         ),
                                     );
-                                    let json_start = plain.iter().position(|b| *b == b'{');
-                                    match json_start {
-                                        Some(offset) => info!(
-                                            "panta[{}]: session={} decrypted header={} json={}",
-                                            peer,
-                                            session_id,
-                                            hex(&plain[..offset.min(58)]),
-                                            String::from_utf8_lossy(
-                                                &plain[offset..plain.len().min(offset + 400)]
-                                            )
-                                        ),
-                                        None => info!(
-                                            "panta[{}]: session={} decrypted {}B (no JSON): {}",
-                                            peer,
-                                            session_id,
-                                            plain.len(),
-                                            hex(&plain[..plain.len().min(80)])
-                                        ),
-                                    }
+                                    let has_json = plain.contains(&b'{');
+                                    trace!(
+                                        "panta[{}]: session={} decrypted ({}B, json={})",
+                                        peer,
+                                        session_id,
+                                        plain.len(),
+                                        has_json
+                                    );
                                 }
                                 Err(_) => warn!(
                                     "panta[{}]: session={} GCM tag mismatch ({}B)",
@@ -4001,7 +3987,7 @@ async fn run_session<F, Fut>(
                     if sub == 0x01
                         && let Some(request) = parse_service_connection_request(&body)
                     {
-                        info!(
+                        debug!(
                             "panta[{}]: service request initiator={:#06x} acceptor={:#06x} \
                                  profile={:?} session/channel={:?}",
                             peer,
@@ -4028,7 +4014,7 @@ async fn run_session<F, Fut>(
                             agent_answered = true;
                             let mut frames = Vec::new();
                             if let Some(request) = &peer_request {
-                                info!(
+                                debug!(
                                     "panta[{}]: peer create-service acceptor={:#06x} initiator={:#06x} profile={} sessions={:?}",
                                     peer,
                                     request.acceptor,
@@ -4083,13 +4069,13 @@ async fn run_session<F, Fut>(
                         _ => Vec::new(),
                     };
                     if let Some(confirm) = &peer_confirm {
-                        info!(
+                        debug!(
                             "panta[{}]: peer accepted profile={} status={} sessions={:?}",
                             peer, confirm.profile, confirm.status, confirm.sessions
                         );
                         if confirm.status == 0 && confirm.sessions.contains(&local_session) {
                             local_session_confirmed = true;
-                            info!(
+                            debug!(
                                 "panta[{}]: local unite session={} confirmed",
                                 peer, local_session
                             );
@@ -4120,7 +4106,7 @@ async fn run_session<F, Fut>(
                                 || confirm.sessions.contains(&oshare_session_aux))
                         {
                             oshare_session_confirmed = true;
-                            info!(
+                            debug!(
                                 "panta[{}]: local oshare sessions=[{}, {}] confirmed",
                                 peer, oshare_session, oshare_session_aux
                             );
@@ -4182,13 +4168,13 @@ async fn run_session<F, Fut>(
                             ));
                         }
                     } else if sub == 0x02 {
-                        info!(
+                        trace!(
                             "panta[{}]: peer accepted sub=0x02 hex={}",
                             peer,
                             hex(&body[..body.len().min(48)])
                         );
                     }
-                    info!("panta[{}]: agent frame sub={:#04x}", peer, sub);
+                    debug!("panta[{}]: agent frame sub={:#04x}", peer, sub);
                     for frame in &replies {
                         if let Err(error) = write_frame(&mut sock, frame).await {
                             warn!("panta[{}]: cannot send agent frame: {}", peer, error);
@@ -4196,9 +4182,9 @@ async fn run_session<F, Fut>(
                         }
                     }
                     if !replies.is_empty() {
-                        info!("panta[{}]: replied to agent frame sub={:#04x}", peer, sub);
+                        debug!("panta[{}]: replied to agent frame sub={:#04x}", peer, sub);
                         if sub == 0x05 && oshare_certificate_sent {
-                            info!(
+                            debug!(
                                 "panta[{}]: sent oshare sub=06 auth response agent={:#06x}->{:#06x}",
                                 peer, LOCAL_OSHARE_AGENT, peer_oshare_agent
                             );
@@ -4220,7 +4206,7 @@ async fn run_session<F, Fut>(
                             warn!("panta[{}]: cannot open oshare session: {}", peer, error);
                             return;
                         }
-                        info!(
+                        debug!(
                             "panta[{}]: opened oshare sessions=[{}, {}] agent={:#06x}->{:#06x}",
                             peer,
                             oshare_session,
@@ -4234,7 +4220,7 @@ async fn run_session<F, Fut>(
                     let session_id = decode_transport_header([body[0], *body.get(1).unwrap_or(&0)])
                         .map(|(session, _)| session)
                         .unwrap_or(0xffff);
-                    info!(
+                    trace!(
                         "panta[{}]: service frame session={} sub={:#04x} len={} hex={}",
                         peer,
                         session_id,

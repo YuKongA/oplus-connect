@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{debug, info, trace, warn};
 
 enum PeerCommand {
     Accept,
@@ -207,7 +207,7 @@ pub const SERVICE_PROFILE_COUNT: u8 = crate::panta::EPI_SERVICE_PROFILE_COUNT;
 pub async fn serve_port_probe(listener: TcpListener, state: crate::state::AppState) {
     let addr = listener.local_addr().expect("bound SCP listener address");
     let port = addr.port();
-    info!("probe: listening on {} (SCP control port)", addr);
+    debug!("probe: listening on {} (SCP control port)", addr);
 
     let mut connections = JoinSet::new();
     loop {
@@ -234,7 +234,7 @@ pub async fn serve_data_listener(listener: TcpListener) {
 pub async fn serve_data_listener_with_state(listener: TcpListener, state: crate::state::AppState) {
     let addr = listener.local_addr().expect("bound data listener address");
     let port = addr.port();
-    info!("data: listening on {} (data transport)", addr);
+    debug!("data: listening on {} (data transport)", addr);
     let mut connections = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -248,7 +248,7 @@ pub async fn serve_data_listener_with_state(listener: TcpListener, state: crate:
                 continue;
             }
         };
-        info!("data[{}]: connection from {}", port, peer);
+        debug!("data[{}]: connection from {}", port, peer);
         let tx = peers()
             .lock()
             .await
@@ -266,7 +266,7 @@ pub async fn serve_data_listener_with_state(listener: TcpListener, state: crate:
         } else {
             // The official daemon serves the data port from its own process, so
             // do not require a live SCP session (reconnects and races land here).
-            info!(
+            debug!(
                 "data[{}]: no SCP session for {}; serving the data channel directly",
                 port, peer
             );
@@ -311,7 +311,7 @@ async fn serve_peer_with_policy(
     state: crate::state::AppState,
     auto_accept: bool,
 ) {
-    info!("probe[{}]: connection from {}", port, peer);
+    debug!("probe[{}]: connection from {}", port, peer);
     let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
     let peer_ip = peer.ip().to_string();
     let mut random_id = [0u8; 16];
@@ -372,7 +372,7 @@ async fn serve_peer_with_policy(
                     break;
                 }
                 PeerCommand::DataConnection(socket, data_peer) => {
-                    info!("probe[{}]: handing data connection from {} to the panta channel", port, data_peer);
+                    debug!("probe[{}]: handing data connection from {} to the panta channel", port, data_peer);
                     let state_clone = state.clone();
                     let lifecycle = state.clone();
                     data_connections.spawn(async move {
@@ -396,7 +396,7 @@ async fn serve_peer_with_policy(
             },
             read_res = sock.read(&mut chunk) => match read_res {
                 Ok(0) => {
-                    info!("probe[{}]: peer {} closed", port, peer);
+                    debug!("probe[{}]: peer {} closed", port, peer);
                     break;
                 }
                 Ok(n) => {
@@ -408,7 +408,7 @@ async fn serve_peer_with_policy(
                         read_deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    info!(
+                    trace!(
                         "probe[{}]: read {} bytes hex={}",
                         port,
                         n,
@@ -502,7 +502,7 @@ async fn send_ukey2_server_init(
     reply.is_response = true;
     reply.flags = 0;
     sock.write_all(&reply.encode()).await?;
-    info!(
+    debug!(
         "probe[{}]: sent UKEY2 ServerInit after user acceptance",
         port
     );
@@ -528,7 +528,7 @@ async fn send_sync_secure(
     reply.is_encrypted = true;
     reply.flags = 0;
     sock.write_all(&reply.encode()).await?;
-    info!("probe[{}]: sent SCP SyncSecure response", port);
+    debug!("probe[{}]: sent SCP SyncSecure response", port);
     Ok(())
 }
 
@@ -541,7 +541,7 @@ async fn send_ukey2_server_finished(
     reply.is_response = true;
     reply.flags = 0;
     sock.write_all(&reply.encode()).await?;
-    info!("probe[{}]: sent empty UKEY2 Finished response", port);
+    debug!("probe[{}]: sent empty UKEY2 Finished response", port);
     Ok(())
 }
 
@@ -575,7 +575,7 @@ async fn send_sync_identity(
     reply.is_response = is_response;
     reply.flags = 0;
     sock.write_all(&reply.encode()).await?;
-    info!("probe[{}]: sent SCP Sync identity", port);
+    debug!("probe[{}]: sent SCP Sync identity", port);
     Ok(())
 }
 
@@ -741,7 +741,7 @@ async fn handle_frame(
             // phone's WLAN switch would fail, so probe its LAN address.
             if let Some(probe_target) = phone_lan_address(*peer) {
                 if probe_target != peer.ip() {
-                    info!(
+                    debug!(
                         "probe[{}]: peer {} is local; probing the phone's LAN address {}",
                         port,
                         peer.ip(),
@@ -756,7 +756,7 @@ async fn handle_frame(
                 {
                     Ok(Ok(probe)) => {
                         session.cloud_probe = Some(probe);
-                        info!(
+                        debug!(
                             "probe[{}]: connected reverse WLAN probe to {}:10153",
                             port, probe_target
                         );
@@ -778,7 +778,7 @@ async fn handle_frame(
                     peer.ip()
                 );
             }
-            info!("probe[{}]: accepted SCP business interaction", port);
+            debug!("probe[{}]: accepted SCP business interaction", port);
         } else {
             warn!("probe[{}]: unrecognized SCP business payload", port);
         }
@@ -786,7 +786,7 @@ async fn handle_frame(
     }
     let wrap = ScpWrapData::decode(payload);
 
-    info!(
+    debug!(
         "probe[{}]: cmd={:?} resp={} flags={:#06x} payload={} bytes",
         port,
         frame.command(),
@@ -798,7 +798,7 @@ async fn handle_frame(
     if let Some(wrap) = wrap.as_ref() {
         if wrap.msg_type == MSG_HELLO {
             if let Some(hello) = ScpHelloData::decode(&wrap.data) {
-                info!(
+                debug!(
                     "probe[{}]: phone Hello seq={} service={} namespace={} channel={}",
                     port, hello.sequence_no, hello.service_name, hello.namespace, hello.channel
                 );
@@ -817,7 +817,7 @@ async fn handle_frame(
                 reply.is_response = true;
                 let bytes = reply.encode();
                 sock.write_all(&bytes).await?;
-                info!(
+                debug!(
                     "probe[{}]: replied Hello seq={}",
                     port, reply_hello.sequence_no
                 );
@@ -831,7 +831,7 @@ async fn handle_frame(
             }
         } else if wrap.msg_type == crate::scp::proto::MSG_SYNC {
             if let Some(sync) = ScpSyncData::decode(&wrap.data) {
-                info!(
+                debug!(
                     "probe[{}]: phone Sync name={} type={} model_id={}",
                     port, sync.device_name, sync.device_type, sync.model_id
                 );
@@ -851,7 +851,7 @@ async fn handle_frame(
         } else if wrap.msg_type == crate::scp::proto::MSG_SYNC_SECURE {
             let secure = ScpSyncSecureData::decode(&wrap.data)
                 .ok_or_else(|| std::io::Error::other("invalid phone SyncSecure payload"))?;
-            info!(
+            debug!(
                 "probe[{}]: phone SyncSecure device_id={} alias={} key_bytes={}",
                 port,
                 secure.device_id,
@@ -937,7 +937,7 @@ async fn handle_frame(
                 } else {
                     session.pending_server_init = Some(server_init);
                     request_approval(ctx, session).await;
-                    info!(
+                    debug!(
                         "probe[{}]: received phone UKEY2 ClientInit; awaiting approval",
                         port
                     );
@@ -952,7 +952,7 @@ async fn handle_frame(
                     std::io::Error::other("UKEY2 ClientFinished without ClientInit")
                 })?;
                 let shared_secret = server.handle_client_finished(&wrap.data)?;
-                info!(
+                debug!(
                     "probe[{}]: verified phone UKEY2 ClientFinished; derived {}B ECDH secret",
                     port,
                     shared_secret.len()
@@ -972,7 +972,7 @@ async fn handle_frame(
                 .as_mut()
                 .ok_or_else(|| std::io::Error::other("UKEY2 ClientFinished without ClientInit"))?;
             let shared_secret = server.handle_client_finished(&wrap.data)?;
-            info!(
+            debug!(
                 "probe[{}]: verified phone UKEY2 ClientFinished; derived {}B ECDH secret",
                 port,
                 shared_secret.len()
@@ -989,7 +989,7 @@ async fn handle_frame(
                 hex(&wrap.data)
             );
         } else {
-            info!(
+            debug!(
                 "probe[{}]: phone sent msg_type={} ({} bytes)",
                 port,
                 wrap.msg_type,

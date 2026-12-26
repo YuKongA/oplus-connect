@@ -514,7 +514,7 @@ async fn time_sync_loop(socket: UdpSocket, peer_ip: IpAddr, mut shutdown: watch:
                     }
                 };
                 if address.ip() != peer_ip {
-                    tracing::info!("cast time-sync ignored datagram from {address}");
+                    tracing::debug!("cast time-sync ignored datagram from {address}");
                     continue;
                 }
                 let received = epoch_millis();
@@ -524,12 +524,14 @@ async fn time_sync_loop(socket: UdpSocket, peer_ip: IpAddr, mut shutdown: watch:
                     .and_then(|value| value.get("client_request_time"))
                     .and_then(Value::as_u64)
                 else {
-                    tracing::info!("cast time-sync ignored unrecognized {len}-byte request");
+                    tracing::debug!("cast time-sync ignored unrecognized {len}-byte request");
                     continue;
                 };
                 if !logged {
                     logged = true;
-                    tracing::info!("cast time-sync request from {address}: client={client_request_time}");
+                    tracing::debug!(
+                        "cast time-sync request from {address}: client={client_request_time}"
+                    );
                 }
                 let reply = json!({
                     "client_request_time": client_request_time,
@@ -585,7 +587,7 @@ async fn handshake(
         .map(str::to_owned);
     let success = identity.authenticate(&response)?;
     plain(stream, &success).await?;
-    tracing::info!("cast connection {id} authenticated peer identity");
+    tracing::debug!("cast connection {id} authenticated peer identity");
     if !read_frame(stream, buffer).await? {
         return Err(disconnected());
     }
@@ -619,7 +621,7 @@ async fn handshake(
         "remote_user_name":"local_client","x264":""}),
     )
     .await?;
-    tracing::info!(
+    tracing::debug!(
         "cast connection {id} paired (role={role:?}, local_transportbus_id={})",
         bus_id.unwrap_or("none")
     );
@@ -636,7 +638,7 @@ async fn handshake(
             "time_sync_server_port":addr.port()}),
     )
     .await?;
-    tracing::info!("cast connection {id} advertised TimeSyncServer {addr}");
+    tracing::debug!("cast connection {id} advertised TimeSyncServer {addr}");
     Ok(role)
 }
 
@@ -735,7 +737,7 @@ async fn serve_peer(
         match command {
             "customBroadcast" | "TimeSyncResult" => {
                 let text = serde_json::to_string(&message).unwrap_or_default();
-                tracing::info!(
+                tracing::debug!(
                     "cast connection {id} control {command}: {}",
                     &text[..text.len().min(400)]
                 );
@@ -743,14 +745,14 @@ async fn serve_peer(
             "ping" | "pong" => {
                 if !logged_ping {
                     logged_ping = true;
-                    tracing::info!(
+                    tracing::debug!(
                         "cast connection {id} received first {command} (encrypted={was_encrypted})"
                     );
                 } else {
-                    tracing::debug!("cast connection {id} received {command}");
+                    tracing::trace!("cast connection {id} received {command}");
                 }
             }
-            _ => tracing::info!("cast connection {id} received {command}"),
+            _ => tracing::debug!("cast connection {id} received {command}"),
         }
         let incoming_message = match message.get("cmd").and_then(Value::as_str) {
             Some("ping") => {
