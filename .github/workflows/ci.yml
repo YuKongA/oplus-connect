@@ -115,8 +115,9 @@ jobs:
 
       - name: Fix test cache ownership
         run: |
-          install -d -o builder -g builder target
-          chown -R builder:builder target
+          if [[ -d target ]]; then
+            chown -R builder:builder target
+          fi
 
       - name: Test GUI
         run: |
@@ -282,8 +283,9 @@ jobs:
 
       - name: Fix build cache ownership
         run: |
-          install -d -o builder -g builder src/target
-          chown -R builder:builder src/target
+          if [[ -d src/target ]]; then
+            chown -R builder:builder src/target
+          fi
 
       - name: Build package
         run: |
