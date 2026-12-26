@@ -1,6 +1,8 @@
 use crate::i18n::Locale;
 use crate::state::*;
 use crate::theme::ThemePalette;
+#[cfg(not(target_os = "macos"))]
+use crate::views::components::FONT_BODY_LG;
 use crate::views::components::{
     FONT_BODY_COMPACT, FONT_CAPTION_COMPACT, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM,
     SIDEBAR_ITEM_HEIGHT_PX, SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX, WindowDragExt,
@@ -14,19 +16,16 @@ pub struct WindowFrame;
 
 impl WindowFrame {
     /// Full-height seamless left sidebar (174px, white in light mode / dark slate
-    /// in dark mode). Top drag area centers native traffic lights on macOS; bottom
-    /// footer opens Settings and shows a subtle status dot when attention is needed.
+    /// in dark mode). Top drag area centers native traffic lights on macOS and
+    /// shows the app brand header on platforms with right-aligned window controls;
+    /// bottom footer opens Settings and shows a subtle status dot when attention
+    /// is needed.
     pub fn render_sidebar(
         state: &AppState,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let drag_height = if cfg!(target_os = "macos") {
-            PAGE_HEADER_HEIGHT_PX
-        } else {
-            (PAGE_HEADER_HEIGHT_PX - SIDEBAR_ITEM_HEIGHT_PX) / 2.0
-        };
         let notif_count = state.notification_history.len();
 
         div()
@@ -48,14 +47,7 @@ impl WindowFrame {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .id("left-sidebar-drag-area")
-                            .w_full()
-                            .h(px(drag_height))
-                            .flex_shrink_0()
-                            .window_drag_area(),
-                    )
+                    .child(Self::render_header(locale, palette))
                     .child(
                         div()
                             .w_full()
@@ -111,6 +103,56 @@ impl WindowFrame {
                     .px(px(SIDEBAR_PADDING_X_PX))
                     .child(Self::render_footer(state, locale, palette, cx)),
             )
+    }
+
+    fn render_header(
+        #[cfg_attr(target_os = "macos", allow(unused_variables))] locale: Locale,
+        #[cfg_attr(target_os = "macos", allow(unused_variables))] palette: ThemePalette,
+    ) -> Stateful<Div> {
+        let header = div()
+            .id("left-sidebar-drag-area")
+            .w_full()
+            .h(px(PAGE_HEADER_HEIGHT_PX))
+            .flex_shrink_0()
+            .window_drag_area();
+
+        #[cfg(target_os = "macos")]
+        {
+            header
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            header
+                .pl(px(SIDEBAR_PADDING_X_PX * 2.0))
+                .pr(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img("logo.png")
+                                .size(px(20.0))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(FONT_BODY_LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(locale.text("app.title")),
+                )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

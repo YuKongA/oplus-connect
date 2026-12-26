@@ -28,6 +28,7 @@ pub const WIN_CONTROLS_SAFE_RIGHT_PX: f32 = if cfg!(target_os = "macos") {
 
 /// Single-side padding inside a 28px icon button holding a 16px glyph, used to
 /// optically align endpoint icons with the page margin.
+#[cfg(target_os = "macos")]
 const ICON_BUTTON_OPTICAL_INSET_PX: f32 = 6.0;
 
 // ── Typography scale ────────────────────────────────────────────────────────

@@ -103,15 +103,16 @@ impl AssetSource for LocalAssets {
             return Ok(Some(std::borrow::Cow::Owned(bytes)));
         }
 
-        let device_icon: &[u8] = match path {
+        let bundled: &[u8] = match path {
+            "logo.png" => include_bytes!("../assets/logo.png"),
             "devices/phone.svg" => include_bytes!("../assets/devices/phone.svg"),
             "devices/pad.svg" => include_bytes!("../assets/devices/pad.svg"),
             "devices/pc.svg" => include_bytes!("../assets/devices/pc.svg"),
             "devices/ambient_glow.svg" => include_bytes!("../assets/devices/ambient_glow.svg"),
             _ => &[],
         };
-        if !device_icon.is_empty() {
-            return Ok(Some(std::borrow::Cow::Borrowed(device_icon)));
+        if !bundled.is_empty() {
+            return Ok(Some(std::borrow::Cow::Borrowed(bundled)));
         }
 
         // Native Kit assets are embedded; missing optional paths remain `None`.
@@ -239,6 +240,7 @@ mod tests {
             "icons/check.svg",
             "icons/minus.svg",
             "icons/maximize.svg",
+            "logo.png",
             "devices/ambient_glow.svg",
         ] {
             let loaded = assets.load(path).expect("asset load");
