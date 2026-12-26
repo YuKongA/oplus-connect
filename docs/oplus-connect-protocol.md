@@ -65,7 +65,7 @@ raw0(1) | raw1(1) | payload_len(u16 BE) | flags(u16 BE) | reserved(u16 BE) | tai
 | `msg_type` | 含义 | 说明 |
 | ---: | --- | --- |
 | `0` | `Hello` | `sequence_no`、`service_name` (`active_connection`)、`namespace` (`com.heytap.accessory`)、`channel` |
-| `1` | `Sync` | `device_name`、`key_type`（回复保持对端值，为 `0` 时省略编码）、`custom_data`、`device_type`、`model_id`、`link_type` |
+| `1` | `Sync` | `device_name`、`key_type`（回复保持对端值，为 `0` 时省略编码）、`custom_data`、`device_type`、`model_id`、`link_type`（`1` = `WLAN`，`2` = `CLOUD`） |
 | `2` | `SyncSecure` | 加密交换 `device_id`、`ksc` (16 B)、`ksc_alias` (6 B) |
 | `3` / `4` | `Ukey2Init` / `Ukey2Finished` | 外层 UKEY2 封装（与内层 UKEY2 枚举 `ClientInit=2`/`ServerInit=3`/`ClientFinished=4` 独立） |
 | `7` / `65535` | `Disconnect` / Error | 断开原因或协议错误 |

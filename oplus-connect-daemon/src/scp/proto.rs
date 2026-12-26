@@ -32,6 +32,9 @@ pub const MSG_UKEY2_FINISHED: i32 = 4;
 pub const MSG_DISCONNECT: i32 = 7;
 pub const MSG_ERROR: i32 = 0xFFFF;
 
+/// SCP Sync link type (`1` = WLAN; `2` = CLOUD, which drops on cellular switch).
+pub const LINK_TYPE_WLAN: u64 = 1;
+
 /// `ScpWrapData` — the envelope every SCP payload uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScpWrapData {
@@ -136,7 +139,7 @@ impl ScpHelloData {
 ///
 /// The official PC encodes field 3 from `ScpOptions.custom_sync_data` and field
 /// 6 from `ScpOptions.model_id`. The captured tablet Sync omits field 3.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScpSyncData {
     pub device_name: String,
     pub key_type: u64,
@@ -161,7 +164,7 @@ impl ScpSyncData {
             device_type,
             active_trigger_mode: 0,
             model_id: model_id.into(),
-            link_type: 2,
+            link_type: LINK_TYPE_WLAN,
         }
     }
 
@@ -194,7 +197,7 @@ impl ScpSyncData {
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
         let mut buf = buf;
-        let mut msg = Self::new(String::new(), Vec::new(), 0, String::new());
+        let mut msg = Self::default();
         while let Some(key) = read_varint(&mut buf) {
             let field = (key >> 3) as u32;
             match (key & 7) as u8 {
@@ -328,8 +331,9 @@ mod tests {
     #[test]
     fn sync_reply_round_trip() {
         let ours = ScpSyncData::new("yukonga-msi", Vec::new(), 6, "1");
+        assert_eq!(ours.link_type, LINK_TYPE_WLAN);
         let encoded = ours.encode();
-        assert_eq!(encoded, hex("0a0b79756b6f6e67612d6d736920063201313802"));
+        assert_eq!(encoded, hex("0a0b79756b6f6e67612d6d736920063201313801"));
         assert_eq!(ScpSyncData::decode(&encoded).unwrap(), ours);
 
         let wrap = ScpWrapData::new(MSG_SYNC, encoded);
