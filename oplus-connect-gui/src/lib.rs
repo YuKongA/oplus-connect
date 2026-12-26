@@ -27,7 +27,7 @@ mod webrtc_net;
 rust_i18n::i18n!("locales", fallback = "en");
 
 /// Version shown in the title bar and settings.
-pub const APP_VERSION: &str = "v1.0.0";
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 use client::DaemonClient;
 use gpui_kit::*;

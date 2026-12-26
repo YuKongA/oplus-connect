@@ -1,6 +1,6 @@
 # Maintainer: OPLUS Connect contributors
 pkgname=oplus-connect
-pkgver=1.0.0.r0.g0000000
+pkgver=1.1.0.r0.g0000000
 pkgrel=1
 pkgdesc='Linux client for OPPO, OnePlus, and realme device connectivity'
 arch=('x86_64')
@@ -27,7 +27,7 @@ sha256sums=('SKIP' '6d69f5ba64146cd642df010ae421b6ac519197509d6b5bc8644f638a7213
 
 pkgver() {
   cd "$srcdir/$_source_name"
-  printf '1.0.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  printf '1.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 prepare() {

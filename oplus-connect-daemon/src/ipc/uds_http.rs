@@ -1093,7 +1093,7 @@ async fn handle_client(
         ("GET", "/status") => {
             let dev_count = state.devices.read().await.len();
             let resp = ApiResponse::success(serde_json::json!({
-                "daemon_version": "1.0.0",
+                "daemon_version": env!("CARGO_PKG_VERSION"),
                 "running": true,
                 "active_devices": dev_count,
             }));
