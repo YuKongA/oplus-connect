@@ -22,6 +22,7 @@ impl WindowFrame {
     /// is needed.
     pub fn render_sidebar(
         state: &AppState,
+        inner: Corners<Pixels>,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
@@ -34,6 +35,8 @@ impl WindowFrame {
             .w(px(SIDEBAR_WIDTH_PX))
             .flex_shrink_0()
             .h_full()
+            .rounded_tl(inner.top_left)
+            .rounded_bl(inner.bottom_left)
             .bg(palette.sidebar_surface())
             .pb(px(SIDEBAR_PADDING_X_PX))
             .flex()
@@ -343,72 +346,5 @@ impl WindowFrame {
                         .aria_label(locale.text(label_key)),
                 )
             })
-    }
-
-    /// 8-way resize hit zones for client-decorated windows on Linux / Windows.
-    #[cfg(not(target_os = "macos"))]
-    pub fn render_resize_handles() -> [Stateful<Div>; 8] {
-        let edge_strip = |id: &'static str,
-                          edge: ResizeEdge,
-                          cursor: CursorStyle,
-                          builder: fn(Stateful<Div>) -> Stateful<Div>| {
-            builder(div().id(id).absolute().cursor(cursor).on_mouse_down(
-                MouseButton::Left,
-                move |_, window, cx| {
-                    cx.stop_propagation();
-                    window.start_window_resize(edge);
-                },
-            ))
-        };
-        [
-            edge_strip(
-                "resize-top",
-                ResizeEdge::Top,
-                CursorStyle::ResizeUpDown,
-                |d| d.top_0().left(px(10.0)).right(px(10.0)).h(px(5.0)),
-            ),
-            edge_strip(
-                "resize-bottom",
-                ResizeEdge::Bottom,
-                CursorStyle::ResizeUpDown,
-                |d| d.bottom_0().left(px(10.0)).right(px(10.0)).h(px(5.0)),
-            ),
-            edge_strip(
-                "resize-left",
-                ResizeEdge::Left,
-                CursorStyle::ResizeLeftRight,
-                |d| d.left_0().top(px(10.0)).bottom(px(10.0)).w(px(5.0)),
-            ),
-            edge_strip(
-                "resize-right",
-                ResizeEdge::Right,
-                CursorStyle::ResizeLeftRight,
-                |d| d.right_0().top(px(10.0)).bottom(px(10.0)).w(px(5.0)),
-            ),
-            edge_strip(
-                "resize-tl",
-                ResizeEdge::TopLeft,
-                CursorStyle::ResizeUpLeftDownRight,
-                |d| d.top_0().left_0().w(px(10.0)).h(px(10.0)),
-            ),
-            edge_strip(
-                "resize-tr",
-                ResizeEdge::TopRight,
-                CursorStyle::ResizeUpRightDownLeft,
-                |d| d.top_0().right_0().w(px(10.0)).h(px(10.0)),
-            ),
-            edge_strip(
-                "resize-bl",
-                ResizeEdge::BottomLeft,
-                CursorStyle::ResizeUpRightDownLeft,
-                |d| d.bottom_0().left_0().w(px(10.0)).h(px(10.0)),
-            ),
-            edge_strip(
-                "resize-br",
-                ResizeEdge::BottomRight,
-                CursorStyle::ResizeUpLeftDownRight,
-                |d| d.bottom_0().right_0().w(px(10.0)).h(px(10.0)),
-            ),
-        ]
     }
 }

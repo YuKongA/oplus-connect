@@ -21,8 +21,7 @@ impl NotificationView {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let width = f32::from(window.bounds().size.width);
-        let layout = PageLayout::for_records(width);
+        let layout = PageLayout::for_records(window, cx);
         let rows = state.notification_list_state(window.rem_size());
         let total_count = state.notification_history.len();
         let confirming_clear = state.is_confirming("clear_notifications");

@@ -229,6 +229,14 @@ impl Theme {
             None,
             cx,
         );
+        Self::apply_window_chrome(initial_dark, cx);
+    }
+
+    fn apply_window_chrome(is_dark: bool, cx: &mut App) {
+        let palette = ThemePalette::for_dark(is_dark);
+        let theme = KitTheme::global_mut(cx);
+        theme.window_radius = gpui_kit::px(12.0);
+        theme.colors.window_border = palette.border;
     }
 
     /// Prefer one family covering Latin and CJK so fallback metrics cannot
@@ -288,6 +296,7 @@ impl Theme {
                 None,
                 cx,
             );
+            Self::apply_window_chrome(is_dark, cx);
         }
     }
 }

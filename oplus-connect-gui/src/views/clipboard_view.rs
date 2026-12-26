@@ -21,8 +21,7 @@ impl ClipboardView {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let width = f32::from(window.bounds().size.width);
-        let layout = PageLayout::for_records(width);
+        let layout = PageLayout::for_records(window, cx);
         let rows = state.clipboard_list_state(window.rem_size());
         let has_clearable_records = state
             .clipboard_history

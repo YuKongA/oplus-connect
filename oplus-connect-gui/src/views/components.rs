@@ -209,6 +209,18 @@ pub fn ui_floating_window_controls(
         .child(ui_window_controls(id_prefix, palette, window))
 }
 
+/// Corner radii for content surfaces sitting inside `WindowBorder`'s 1px frame.
+pub fn inner_window_radii(window: &Window, cx: &App) -> Corners<Pixels> {
+    let outer = gpui_kit::component::window_corner_radii(window, cx);
+    let inset = |r: Pixels| if r > px(1.0) { r - px(1.0) } else { px(0.0) };
+    Corners {
+        top_left: inset(outer.top_left),
+        top_right: inset(outer.top_right),
+        bottom_left: inset(outer.bottom_left),
+        bottom_right: inset(outer.bottom_right),
+    }
+}
+
 // ── PageLayout ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
@@ -216,6 +228,8 @@ pub struct PageLayout {
     pub inset: Pixels,
     pub title_inset: Pixels,
     pub content_width: f32,
+    pub top_right: Pixels,
+    pub bottom_right: Pixels,
 }
 
 impl PageLayout {
@@ -225,15 +239,23 @@ impl PageLayout {
             inset: px(inset),
             title_inset: px(inset),
             content_width: (window_width - SIDEBAR_WIDTH_PX - 2.0 - 2.0 * inset).max(0.0),
+            top_right: px(0.0),
+            bottom_right: px(0.0),
         }
     }
 
     /// Aligns page title & leading filter text with the inner left edge of
-    /// record cards (`inset + 16px`).
-    pub fn for_records(window_width: f32) -> Self {
-        let layout = Self::new(window_width);
+    /// record cards (`inset + 16px`), subtracting client-side shadow insets and
+    /// capturing the right-edge corner radii for GPUI background clipping.
+    pub fn for_records(window: &Window, cx: &App) -> Self {
+        let paddings = gpui_kit::component::window_paddings(window);
+        let visible_width = f32::from(window.bounds().size.width - paddings.left - paddings.right);
+        let layout = Self::new(visible_width);
+        let corners = inner_window_radii(window, cx);
         Self {
             title_inset: layout.inset + px(RECORD_SIDE_PADDING_PX),
+            top_right: corners.top_right,
+            bottom_right: corners.bottom_right,
             ..layout
         }
     }
@@ -242,6 +264,8 @@ impl PageLayout {
         div()
             .relative()
             .size_full()
+            .rounded_tr(self.top_right)
+            .rounded_br(self.bottom_right)
             .bg(palette.bg_canvas)
             .flex()
             .flex_col()

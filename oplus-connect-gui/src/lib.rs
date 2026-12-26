@@ -93,7 +93,11 @@ pub fn open_main_window(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(820.0), px(560.0))),
         window_decorations: (!cfg!(target_os = "macos")).then_some(WindowDecorations::Client),
-        window_background: WindowBackgroundAppearance::Opaque,
+        window_background: if cfg!(target_os = "linux") {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         app_id: Some("oplus-connect".into()),
         titlebar: Some(TitlebarOptions {
             title: Some(Locale::current(cx).text("app.title").into()),
@@ -1785,11 +1789,17 @@ impl Render for RootView {
             .map(|msg| msg.render(locale))
             .filter(|s| !s.is_empty());
 
+        let inner = views::components::inner_window_radii(window, cx);
         div()
             .id("root-drop-zone")
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
+            .overflow_hidden()
+            .rounded_tl(inner.top_left)
+            .rounded_tr(inner.top_right)
+            .rounded_bl(inner.bottom_left)
+            .rounded_br(inner.bottom_right)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if this.state.confirm_action.take().is_some() {

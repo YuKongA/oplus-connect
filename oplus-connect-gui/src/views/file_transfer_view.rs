@@ -25,8 +25,7 @@ impl FileTransferView {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let width = f32::from(window.bounds().size.width);
-        let layout = PageLayout::for_records(width);
+        let layout = PageLayout::for_records(window, cx);
         let target = state.resolved_file_transfer_target();
         let target_id = target.map(|d| d.device_id.clone());
         let can_send = target.is_some_and(|d| state.is_file_share_ready(&d.device_id));

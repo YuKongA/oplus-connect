@@ -69,6 +69,7 @@ impl ConfirmModal {
             return None;
         }
         let locale = Locale::current(cx);
+        let inner = crate::views::components::inner_window_radii(window, cx);
         let paddings = window_paddings(window);
         let view_size = window.viewport_size()
             - size(
@@ -158,6 +159,10 @@ impl ConfirmModal {
                     .id("approval-closing")
                     .absolute()
                     .inset_0()
+                    .rounded_tl(inner.top_left)
+                    .rounded_tr(inner.top_right)
+                    .rounded_bl(inner.bottom_left)
+                    .rounded_br(inner.bottom_right)
                     .bg(palette.scrim_light.opacity(progress))
                     .flex()
                     .items_center()
@@ -298,6 +303,10 @@ impl ConfirmModal {
                 .absolute()
                 .inset_0()
                 .occlude()
+                .rounded_tl(inner.top_left)
+                .rounded_tr(inner.top_right)
+                .rounded_bl(inner.bottom_left)
+                .rounded_br(inner.bottom_right)
                 .bg(palette.scrim_light.opacity(progress))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(dialog)

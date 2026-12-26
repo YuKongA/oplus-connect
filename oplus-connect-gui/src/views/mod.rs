@@ -95,18 +95,21 @@ impl MainContainer {
             }
         };
 
-        let root = div()
+        let inner = components::inner_window_radii(window, cx);
+
+        div()
             .relative()
             .size_full()
+            .rounded_tl(inner.top_left)
+            .rounded_tr(inner.top_right)
+            .rounded_bl(inner.bottom_left)
+            .rounded_br(inner.bottom_right)
             .bg(palette.bg_canvas)
-            .when(!cfg!(target_os = "macos"), |el| {
-                el.border_1().border_color(palette.border)
-            })
             .flex()
             .flex_row()
             .overflow_hidden()
             .child(window_frame::WindowFrame::render_sidebar(
-                state, palette, cx,
+                state, inner, palette, cx,
             ))
             .child(
                 div()
@@ -114,6 +117,8 @@ impl MainContainer {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .rounded_tr(inner.top_right)
+                    .rounded_br(inner.bottom_right)
                     .bg(palette.bg_canvas)
                     .flex()
                     .flex_col()
@@ -148,11 +153,6 @@ impl MainContainer {
                 el.when(toast_t > 0.01, |el| {
                     el.child(components::render_feedback_toast(msg, toast_t, palette))
                 })
-            });
-
-        #[cfg(not(target_os = "macos"))]
-        let root = root.children(window_frame::WindowFrame::render_resize_handles());
-
-        root
+            })
     }
 }

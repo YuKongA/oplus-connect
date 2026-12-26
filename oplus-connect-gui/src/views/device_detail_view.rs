@@ -43,8 +43,7 @@ impl DeviceDetailView {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let width = f32::from(window.bounds().size.width);
-        let layout = PageLayout::for_records(width);
+        let layout = PageLayout::for_records(window, cx);
         let hub_devices = state.hub_devices();
         let empty = hub_devices.is_empty();
         let selected_idx = Self::resolve_selected_index(state, &hub_devices);
@@ -109,15 +108,17 @@ impl DeviceDetailView {
             .relative()
             .size_full()
             .overflow_hidden()
+            .rounded_tr(layout.top_right)
+            .rounded_br(layout.bottom_right)
             .bg(palette.bg_canvas)
             .when(!empty, |root| {
                 root.child(
                     img("devices/ambient_glow.svg")
                         .absolute()
-                        .left(relative(-0.01))
-                        .top(relative(-0.01))
-                        .w(relative(1.02))
-                        .h(relative(1.02))
+                        .inset_0()
+                        .size_full()
+                        .rounded_tr(layout.top_right)
+                        .rounded_br(layout.bottom_right)
                         .object_fit(ObjectFit::Fill)
                         .when(palette.is_dark, |sky| sky.opacity(0.45)),
                 )

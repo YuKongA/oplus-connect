@@ -68,12 +68,17 @@ impl SettingsView {
 
         let language_menu_open =
             interactive && state.language_menu_open && active_tab == SettingsTab::General;
+        let inner = crate::views::components::inner_window_radii(window, cx);
 
         div()
             .id("settings-modal-backdrop")
             .when(interactive, |el| el.occlude())
             .absolute()
             .inset_0()
+            .rounded_tl(inner.top_left)
+            .rounded_tr(inner.top_right)
+            .rounded_bl(inner.bottom_left)
+            .rounded_br(inner.bottom_right)
             .bg(palette.scrim_light.opacity(progress))
             .flex()
             .flex_col()
