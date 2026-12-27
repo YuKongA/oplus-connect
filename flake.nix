@@ -64,6 +64,7 @@
           cargoRoot = "oplus-connect-gui";
           buildAndTestSubdir = "oplus-connect-gui";
           cargoLock.lockFile = ./oplus-connect-gui/Cargo.lock;
+          doCheck = false;
 
           buildInputs = nativeDeps pkgs;
           nativeBuildInputs = [ pkgs.makeWrapper ] ++ buildDeps pkgs;

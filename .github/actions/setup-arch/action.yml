@@ -6,9 +6,6 @@ inputs:
     description: Check Rust formatting and install the PKGBUILD checkdepends for tests.
     required: false
     default: 'false'
-  lock-hash:
-    description: Hash of Cargo lockfiles used for the shared Cargo downloads cache key.
-    required: true
 
 outputs:
   rustc:
@@ -106,7 +103,7 @@ runs:
           /home/builder/.cargo/registry/index
           /home/builder/.cargo/registry/cache
           /home/builder/.cargo/git/db
-        key: ${{ runner.os }}-arch-cargo-v2-${{ inputs.lock-hash }}
+        key: ${{ runner.os }}-arch-cargo-v2-${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-arch-cargo-v2-
 

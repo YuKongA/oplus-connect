@@ -12,6 +12,14 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Only trusted default-branch runs publish artifacts and write shared caches.
+  PUBLISH: &publish ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
@@ -22,11 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: archlinux:base-devel
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: Configure pacman and install build tools
+      - &arch-bootstrap
+        name: Configure pacman and install build tools
         run: |
           if grep -q '^#*ParallelDownloads' /etc/pacman.conf; then
             sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 16/' /etc/pacman.conf
@@ -45,7 +51,6 @@ jobs:
         uses: ./.github/actions/setup-arch
         with:
           for-tests: 'true'
-          lock-hash: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
 
       - name: Restore test artifacts
         id: cargo-test
@@ -64,27 +69,24 @@ jobs:
           fi
 
       - name: Test GUI
-        run: |
+        env:
+          CRATE: oplus-connect-gui
+        run: &test-crate |
           sudo -u builder env HOME=/home/builder \
             CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             CARGO_INCREMENTAL=0 \
             CARGO_PROFILE_DEV_DEBUG=0 \
             RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
             SOURCE_DATE_EPOCH=1 \
-            cargo test --locked --manifest-path oplus-connect-gui/Cargo.toml
+            cargo test --locked --manifest-path "$CRATE/Cargo.toml"
 
       - name: Test daemon
-        run: |
-          sudo -u builder env HOME=/home/builder \
-            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            CARGO_INCREMENTAL=0 \
-            CARGO_PROFILE_DEV_DEBUG=0 \
-            RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
-            SOURCE_DATE_EPOCH=1 \
-            cargo test --locked --manifest-path oplus-connect-daemon/Cargo.toml
+        env:
+          CRATE: oplus-connect-daemon
+        run: *test-crate
 
       - name: Save Cargo downloads
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.arch.outputs.cargo-downloads-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.arch.outputs.cargo-downloads-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -94,7 +96,7 @@ jobs:
           key: ${{ steps.arch.outputs.cargo-downloads-primary-key }}
 
       - name: Prune test artifacts before caching
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-test.outputs.cache-hit != 'true'
         run: |
           sudo -u builder env HOME=/home/builder \
             cargo clean --target-dir "$GITHUB_WORKSPACE/target" \
@@ -106,7 +108,7 @@ jobs:
               -p oplus-connect-daemon
 
       - name: Save test artifacts
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-test.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: target
@@ -117,22 +119,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: archlinux:base-devel
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: Configure pacman and install build tools
-        run: |
-          if grep -q '^#*ParallelDownloads' /etc/pacman.conf; then
-            sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 16/' /etc/pacman.conf
-          else
-            sed -i '/^\[options\]/a ParallelDownloads = 16' /etc/pacman.conf
-          fi
-          pacman -Syu --needed --noconfirm git sudo rust zstd mold
+      - *arch-bootstrap
 
       - name: Configure makepkg
         env:
-          ZSTD_LEVEL: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && '15' || '3' }}
+          ZSTD_LEVEL: ${{ env.PUBLISH == 'true' && '15' || '3' }}
         run: |
           install -d /etc/makepkg.conf.d
           cat <<EOF > /etc/makepkg.conf.d/zz-ci.conf
@@ -140,7 +132,8 @@ jobs:
           COMPRESSZST=(zstd -c -T0 -${ZSTD_LEVEL} -)
           EOF
 
-      - name: Check out source
+      - &checkout-history
+        name: Check out source
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -149,8 +142,6 @@ jobs:
       - name: Setup Arch build environment
         id: arch
         uses: ./.github/actions/setup-arch
-        with:
-          lock-hash: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
 
       - name: Fetch package sources
         run: |
@@ -184,22 +175,23 @@ jobs:
             makepkg --nodeps --noextract --nocheck --noconfirm --nosign
 
       - name: Checksum package
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: *publish
         run: sha256sum -- *.pkg.tar.zst > SHA256SUMS
 
       - name: Upload package
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: *publish
         uses: actions/upload-artifact@v7
         with:
           name: oplus-connect-arch-x86_64-${{ github.sha }}
           path: |
             *.pkg.tar.zst
             SHA256SUMS
+          compression-level: 0
           if-no-files-found: error
           overwrite: true
 
       - name: Prune compiled artifacts before caching
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-build.outputs.cache-hit != 'true'
         run: |
           sudo -u builder env HOME=/home/builder \
             cargo clean --release --target-dir "$GITHUB_WORKSPACE/src/target" \
@@ -207,7 +199,7 @@ jobs:
               -p oplus-connect-gui -p oplus-connect-daemon
 
       - name: Save compiled artifacts
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: src/target
@@ -218,11 +210,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      - *checkout-history
 
       - name: Install Nix
         uses: cachix/install-nix-action@v32
@@ -240,14 +228,17 @@ jobs:
       - name: Check Nix formatting
         run: nix fmt -- --check flake.nix nix/nixos-module.nix
 
-      - name: Check and build Nix flake
+      - name: Check flake outputs and NixOS module
         run: nix flake check --print-build-logs
 
+      - name: Build Nix package
+        if: *publish
+        run: nix build .# --print-build-logs
+
       - name: Export Nix package closure
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: *publish
         run: |
           set -euo pipefail
-          nix build .# --print-build-logs
           base_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("oplus-connect-gui/Cargo.toml", "rb"))["package"]["version"])')
           pkgver="${base_ver}.r$(git rev-list --count HEAD).g$(git rev-parse --short=7 HEAD)"
           archive="oplus-connect-${pkgver}-nix-x86_64.nar.zst"
@@ -259,13 +250,14 @@ jobs:
           (cd nix-artifact && sha256sum -- "${archive}" > SHA256SUMS)
 
       - name: Upload Nix package
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: *publish
         uses: actions/upload-artifact@v7
         with:
           name: oplus-connect-nix-x86_64-${{ github.sha }}
           path: |
             nix-artifact/*.nar.zst
             nix-artifact/SHA256SUMS
+          compression-level: 0
           if-no-files-found: error
           overwrite: true
 
@@ -278,11 +270,7 @@ jobs:
       APPLE_CODESIGN_VERSION: "0.29.0"
       APPLE_CODESIGN_SHA256: "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f"
     steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      - *checkout-history
 
       - name: Provision Apple Xcode on ARM64 Linux (iDroid)
         id: xcode
@@ -295,7 +283,6 @@ jobs:
 
       - name: Resolve latest stable Rust toolchain for aarch64-apple-darwin
         id: rust-meta
-        shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -318,14 +305,13 @@ jobs:
         id: rust-tools
         uses: actions/cache/restore@v6
         with:
-          path: |
+          path: &macos-tools |
             /tmp/idroid-work/root/opt/rust
             ${{ runner.temp }}/rcodesign
           key: macos-idroid-rust-v1-${{ steps.rust-meta.outputs.version }}-rcodesign-${{ env.APPLE_CODESIGN_VERSION }}
 
       - name: Install macOS arm64 Rust toolchain and rcodesign
         if: steps.rust-tools.outputs.cache-hit != 'true'
-        shell: bash
         env:
           RUST_XZ_URL: ${{ steps.rust-meta.outputs.xz_url }}
           RUST_XZ_HASH: ${{ steps.rust-meta.outputs.xz_hash }}
@@ -355,19 +341,17 @@ jobs:
           install -m 0755 "$RCODESIGN_SRC" "$RUNNER_TEMP/rcodesign/rcodesign"
 
       - name: Save Rust toolchain and rcodesign
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rust-tools.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.rust-tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            /tmp/idroid-work/root/opt/rust
-            ${{ runner.temp }}/rcodesign
+          path: *macos-tools
           key: ${{ steps.rust-tools.outputs.cache-primary-key }}
 
       - name: Restore Cargo downloads
         id: cargo-downloads
         uses: actions/cache/restore@v6
         with:
-          path: |
+          path: &macos-cargo |
             /tmp/idroid-work/root/work/cargo-home/registry/index
             /tmp/idroid-work/root/work/cargo-home/registry/cache
             /tmp/idroid-work/root/work/cargo-home/registry/src
@@ -378,7 +362,6 @@ jobs:
 
       - name: Pre-fetch Cargo dependencies on Linux host
         if: steps.cargo-downloads.outputs.cache-hit != 'true'
-        shell: bash
         env:
           CARGO_HOME: /tmp/idroid-work/root/work/cargo-home
         run: |
@@ -402,9 +385,8 @@ jobs:
             macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-
 
       - name: Build oplus-connect-gui inside macOS guest (ikernel)
-        shell: bash
         env:
-          PRUNE_TARGET: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true' && '1' || '0' }}
+          PRUNE_TARGET: ${{ env.PUBLISH == 'true' && steps.cargo-target.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           {
@@ -481,7 +463,6 @@ jobs:
 
       - name: Stage macOS app bundle
         id: stage-macos
-        shell: bash
         run: |
           set -euo pipefail
           BIN="dist-bin/oplus-connect-gui"
@@ -542,7 +523,7 @@ jobs:
           verify: "true"
 
       - name: Checksum macOS package
-        shell: bash
+        if: *publish
         env:
           DMG_NAME: ${{ steps.stage-macos.outputs.dmg_name }}
         run: |
@@ -551,29 +532,26 @@ jobs:
           ls -lh release-macos/
 
       - name: Upload macOS package
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: *publish
         uses: actions/upload-artifact@v7
         with:
           name: oplus-connect-macos-arm64-${{ github.sha }}
           path: |
             release-macos/*.dmg
             release-macos/SHA256SUMS
+          compression-level: 0
           if-no-files-found: error
           overwrite: true
 
       - name: Save Cargo downloads
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            /tmp/idroid-work/root/work/cargo-home/registry/index
-            /tmp/idroid-work/root/work/cargo-home/registry/cache
-            /tmp/idroid-work/root/work/cargo-home/registry/src
-            /tmp/idroid-work/root/work/cargo-home/git/db
+          path: *macos-cargo
           key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
 
       - name: Save compiled artifacts
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
+        if: env.PUBLISH == 'true' && steps.cargo-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: target-macos
@@ -581,7 +559,7 @@ jobs:
 
   pre-release:
     name: Publish pre-release
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: *publish
     needs: [test, build, nix, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -611,7 +589,6 @@ jobs:
           path: macos-artifact
 
       - name: Publish build assets
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -648,9 +625,7 @@ jobs:
             -f sha="$GITHUB_SHA" -F force=true --silent
 
       - name: Prune superseded caches
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         continue-on-error: true
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
