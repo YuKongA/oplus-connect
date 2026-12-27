@@ -238,6 +238,28 @@ async fn connect_tls(
         .map_err(|e| format!("TLS handshake failed with {ip}:{port}: {e}"))
 }
 
+/// Server-start retransmits are coalesced by ACTIVE_RECEIVES. Every accepted
+/// offer (including a peer retry) is a new local download attempt.
+fn incoming_record(device_id: &str, offer: &DownloadFileInfo, dir: &Path) -> FileTransferRecord {
+    let names = offer
+        .files
+        .iter()
+        .filter(|f| !f.is_folder)
+        .map(|f| f.name.clone())
+        .collect();
+    let mut record = FileTransferRecord::new(
+        format!("in-{}", uuid::Uuid::new_v4()),
+        device_id.to_owned(),
+        "incoming",
+        "receiving",
+        names,
+        offer.total_size.max(0) as u64,
+        Some(dir.display().to_string()),
+    );
+    record.remote_task_id = Some(offer.task_id.clone());
+    record
+}
+
 async fn receive_session(
     registry: &Arc<FileShareRegistry>,
     device_id: &str,
@@ -333,25 +355,7 @@ async fn receive_session(
                     .await
                     .map_err(|e| format!("cannot create download dir {}: {e}", dir.display()))?;
 
-                let offered_names: Vec<String> = offer
-                    .files
-                    .iter()
-                    .filter(|f| !f.is_folder)
-                    .map(|f| f.name.clone())
-                    .collect();
-                let total_bytes = offer.total_size.max(0) as u64;
-                let record_id = format!("in-{}", offer.task_id);
-                let dest_dir_str = dir.display().to_string();
-
-                let mut record = FileTransferRecord::new(
-                    record_id,
-                    device_id.to_string(),
-                    "incoming",
-                    "receiving",
-                    offered_names.clone(),
-                    total_bytes,
-                    Some(dest_dir_str.clone()),
-                );
+                let mut record = incoming_record(device_id, &offer, &dir);
                 registry.record_update(record.clone());
 
                 let mut ok = true;
@@ -437,7 +441,7 @@ async fn receive_session(
                     if !saved_names.is_empty() {
                         record.files = saved_names.clone();
                     }
-                    notify_received(&saved_names, &dest_dir_str);
+                    notify_received(&saved_names, &dir.to_string_lossy());
                 } else {
                     record.state = "failed".to_string();
                     record.error = last_error;
@@ -804,6 +808,40 @@ pub fn extract_zip(zip_path: &Path, dir: &Path) -> Result<Vec<(PathBuf, u64)>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_remote_ids_are_independent_attempts_across_devices_and_retries() {
+        let offer = DownloadFileInfo {
+            task_id: "123".into(),
+            ..Default::default()
+        };
+        let registry = FileShareRegistry::new();
+        for id in ["phone", "tablet", "phone"] {
+            let mut record = incoming_record(id, &offer, Path::new("/downloads"));
+            registry.record_update(record.clone());
+            record.state = "done".into();
+            registry.record_update(record);
+        }
+        let records = registry.list_transfers();
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<HashSet<_>>()
+                .len(),
+            3
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.device_id.as_str())
+                .collect::<Vec<_>>(),
+            ["phone", "tablet", "phone"]
+        );
+        assert!(records.iter().all(|r| r.revision == 2
+            && r.remote_task_id.as_deref() == Some("123")
+            && r.state == "done"));
+    }
 
     #[test]
     fn sanitizes_traversal_and_bidi_filenames() {

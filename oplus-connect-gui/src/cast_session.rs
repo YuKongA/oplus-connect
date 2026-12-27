@@ -1,9 +1,9 @@
 //! GUI-owned cast lifecycle. Only signaling crosses IPC; decoded frames are
 //! handed to the GPUI cast window, which sizes itself from the phone's own
 //! resolution.
-use crate::cast_input::{InputFrame, InputRouter};
+use crate::cast_input::{ControlPermission, InputFrame, InputPermit};
 use crate::cast_media::{
-    CastPeerRole, FrameSender, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig,
+    CastPeerRole, FrameSender, MediaCommand, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig,
     SignalingMessage, probe_config, spawn_receiver,
 };
 use crate::client::{CastRequestRejected, DaemonClient};
@@ -18,7 +18,25 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
-type ShutdownSignal = (watch::Sender<bool>, watch::Receiver<bool>);
+#[derive(Clone)]
+struct SessionControl {
+    permission: ControlPermission,
+    cancel: watch::Sender<bool>,
+}
+
+impl SessionControl {
+    fn stop(&self) {
+        self.permission.stop();
+        let _ = self.cancel.send(true);
+    }
+
+    fn abort(&self) {
+        self.permission.abort();
+        let _ = self.cancel.send(true);
+    }
+}
+
+type ShutdownSignal = (SessionControl, watch::Receiver<bool>);
 static ACTIVE_SESSION: std::sync::Mutex<Option<ShutdownSignal>> = std::sync::Mutex::new(None);
 
 pub async fn shutdown() {
@@ -26,8 +44,8 @@ pub async fn shutdown() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
-    if let Some((cancel, mut done)) = active {
-        let _ = cancel.send(true);
+    if let Some((control, mut done)) = active {
+        control.stop();
         loop {
             if *done.borrow() {
                 break;
@@ -40,13 +58,18 @@ pub async fn shutdown() {
 }
 
 pub struct CastSessionHandle {
-    cancel: watch::Sender<bool>,
+    control: SessionControl,
     done: watch::Receiver<bool>,
 }
 
 impl CastSessionHandle {
     pub fn stop(&self) {
-        let _ = self.cancel.send(true);
+        self.control.stop();
+    }
+
+    /// The device is gone: do not wait for SCTP acknowledgements.
+    pub(crate) fn abort(&self) {
+        self.control.abort();
     }
     pub fn completion(&self) -> watch::Receiver<bool> {
         self.done.clone()
@@ -55,31 +78,73 @@ impl CastSessionHandle {
 
 const INPUT_CAPACITY: usize = 128;
 
+type QueuedFrame = (InputPermit, InputFrame);
+
+struct SessionInputs {
+    receiver: mpsc::Receiver<QueuedFrame>,
+    permission: ControlPermission,
+}
+
 /// Bounded UI input transport. Overflow stops the session instead of silently
 /// losing a release and leaving a key or touch held on the phone.
 #[derive(Clone)]
 pub struct InputSender {
-    sender: mpsc::Sender<InputFrame>,
-    cancel: watch::Sender<bool>,
+    control: SessionControl,
+    sender: mpsc::Sender<QueuedFrame>,
 }
 
 impl InputSender {
+    pub(crate) fn channel(
+        enabled: bool,
+        cancel: watch::Sender<bool>,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        let (sender, receiver) = mpsc::channel(INPUT_CAPACITY);
+        let control = SessionControl {
+            cancel,
+            permission: ControlPermission::new(enabled),
+        };
+        (Self { control, sender }, receiver)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.control.stop();
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.control.permission.enabled()
+    }
+    pub(crate) fn allowed(&self) -> bool {
+        self.control.permission.allowed()
+    }
+    pub(crate) fn set_preference(&self, enabled: bool) {
+        self.control.permission.set_preference(enabled);
+    }
+    pub(crate) fn toggle_pause(&self) {
+        self.control.permission.toggle_pause();
+    }
+
     pub fn send(
         &self,
         frame: InputFrame,
     ) -> std::result::Result<(), mpsc::error::TrySendError<InputFrame>> {
+        use mpsc::error::TrySendError;
+        let Some(permit) = self.control.permission.permit() else {
+            return Err(TrySendError::Closed(frame));
+        };
         if self.is_closed() {
-            return Err(mpsc::error::TrySendError::Closed(frame));
+            return Err(TrySendError::Closed(frame));
         }
-        let result = self.sender.try_send(frame);
-        if result.is_err() {
-            let _ = self.cancel.send(true);
-        }
-        result
+        self.sender.try_send((permit, frame)).map_err(|error| {
+            self.stop();
+            match error {
+                TrySendError::Full((_, frame)) => TrySendError::Full(frame),
+                TrySendError::Closed((_, frame)) => TrySendError::Closed(frame),
+            }
+        })
     }
 
     pub fn is_closed(&self) -> bool {
-        self.sender.is_closed() || *self.cancel.borrow()
+        self.sender.is_closed() || *self.control.cancel.borrow()
     }
 }
 
@@ -93,18 +158,20 @@ pub fn start(
     device_id: String,
     events: mpsc::Sender<CastEvent>,
     frames: FrameSender,
+    input_enabled: bool,
 ) -> (CastSessionHandle, InputSender) {
     let (cancel, cancel_rx) = watch::channel(false);
     let (done_tx, done) = watch::channel(false);
-    let (input_tx, inputs) = mpsc::channel(INPUT_CAPACITY);
-    let input = InputSender {
-        sender: input_tx,
-        cancel: cancel.clone(),
+    let (input, receiver) = InputSender::channel(input_enabled, cancel);
+    let control = input.control.clone();
+    let inputs = SessionInputs {
+        receiver,
+        permission: control.permission.clone(),
     };
     let config = ReceiverConfig::default();
     *ACTIVE_SESSION
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some((cancel.clone(), done.clone()));
+        .unwrap_or_else(|error| error.into_inner()) = Some((control.clone(), done.clone()));
     crate::TOKIO_RT.spawn(async move {
         let result = run_session(&device_id, &events, &frames, inputs, config, cancel_rx).await;
         let event = match result {
@@ -120,7 +187,7 @@ pub fn start(
         let _ = done_tx.send(true);
         let _ = events.send(event).await;
     });
-    (CastSessionHandle { cancel, done }, input)
+    (CastSessionHandle { control, done }, input)
 }
 
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
@@ -138,7 +205,7 @@ async fn run_session(
     device_id: &str,
     events: &mpsc::Sender<CastEvent>,
     frames: &FrameSender,
-    inputs: mpsc::Receiver<InputFrame>,
+    inputs: SessionInputs,
     config: ReceiverConfig,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -216,8 +283,11 @@ fn should_isolate_audio_peer_exit(
 
 impl Peer {
     fn queue_input(&mut self, input: MediaInput) -> Result<()> {
-        self.inputs
-            .try_send(input)
+        if !input.permit.is_current() {
+            return Ok(());
+        }
+        input
+            .enqueue(&self.inputs)
             .localized("diagnostics.cast.input_queue_unavailable")?;
         self.input_used = true;
         Ok(())
@@ -244,17 +314,26 @@ enum PeerEvent {
     Ended(u64, Result<()>),
 }
 
-fn queue_wake(
-    request: Option<u64>,
-    handled: &mut Option<u64>,
-    input_enabled: bool,
-    displayed: Option<u64>,
-    peers: &mut HashMap<u64, Peer>,
-) -> Result<()> {
-    let Some(request) = request.filter(|request| Some(*request) != *handled) else {
-        return Ok(());
-    };
-    if input_enabled {
+/// The daemon repeats a wake request until unlock. Never grant a fresh permit
+/// to an old request, even if the video channel only opens after resume.
+#[derive(Default)]
+struct WakeRequest {
+    id: Option<u64>,
+    pending: Option<InputPermit>,
+}
+
+impl WakeRequest {
+    fn observe(&mut self, id: Option<u64>, permit: Option<InputPermit>) {
+        if self.id != id {
+            self.id = id;
+            self.pending = id.and(permit);
+        }
+    }
+
+    fn queue(&mut self, displayed: Option<u64>, peers: &mut HashMap<u64, Peer>) -> Result<()> {
+        let Some(permit) = self.pending.take() else {
+            return Ok(());
+        };
         let ready_video = |peer: &Peer| peer.input_status.ready && peer.input_status.sends_video;
         // When there is no picture yet, use SDP to exclude audio peers. Once
         // a peer owns the picture, keep wake and ordinary input on that peer.
@@ -267,12 +346,14 @@ fn queue_wake(
                 .map(|(_, peer)| peer),
         };
         let Some(target) = target else {
+            self.pending = Some(permit);
             return Ok(());
         };
-        target.queue_input(MediaInput::WakeLockScreen)?;
+        target.queue_input(MediaInput {
+            permit,
+            command: MediaCommand::WakeLockScreen,
+        })
     }
-    *handled = Some(request);
-    Ok(())
 }
 
 async fn stop_peer(peer: Peer) {
@@ -284,7 +365,7 @@ async fn pump_session(
     device_id: &str,
     events: &mpsc::Sender<CastEvent>,
     frames: &FrameSender,
-    mut inputs: mpsc::Receiver<InputFrame>,
+    mut inputs: SessionInputs,
     config: ReceiverConfig,
     client: &DaemonClient,
     cancel: &mut watch::Receiver<bool>,
@@ -292,14 +373,13 @@ async fn pump_session(
     let (peer_tx, mut peer_rx) = mpsc::channel(16);
     let mut peers: HashMap<u64, Peer> = HashMap::new();
     let mut retired_audio_peers: HashSet<u64> = HashSet::new();
-    let mut input_router = InputRouter::default();
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut has_frame = false;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_progress = None;
     let mut lock = CastLockStatus::default();
-    let mut handled_wake = None;
+    let mut wake = WakeRequest::default();
     let result = loop {
         tokio::select! {
             _ = cancelled(cancel) => break Ok(()),
@@ -307,12 +387,17 @@ async fn pump_session(
                 if frames.video_peer().is_some() { has_frame = true; continue; }
                 break Err(diagnostic::error("diagnostics.cast.connection_timeout"));
             },
-            input = inputs.recv() => {
-                let Some(input) = input else { break Ok(()); };
+            input = inputs.receiver.recv() => {
+                let Some((permit, frame)) = input else {
+                    inputs.permission.stop();
+                    break Ok(());
+                };
                 if let Some(peer) = frames.video_peer().and_then(|id| peers.get_mut(&id))
                     && peer.input_status.ready
-                    && let Some(input) = input_router.route(input, lock.locked)
-                    && let Err(error) = peer.queue_input(MediaInput::Frame(input))
+                    && let Err(error) = peer.queue_input(MediaInput {
+                        permit,
+                        command: MediaCommand::Frame { frame, locked: lock.locked },
+                    })
                 {
                     break Err(error);
                 }
@@ -364,12 +449,15 @@ async fn pump_session(
                 }
             }
             _ = poll.tick() => {
+                // Revoking input during the RPC must also revoke its wake.
+                let permit = inputs.permission.permit();
                 let status = tokio::select! {
                     _ = cancelled(cancel) => break Ok(()),
                     status = client.cast_status(device_id) => status,
                 };
                 let status = match status { Ok(status) => status, Err(error) => break Err(error) };
                 lock = status.lock;
+                wake.observe(lock.wake_request, permit);
                 let Some(status) = status.status else { break Err(diagnostic::error("diagnostics.cast.listener_closed")); };
                 if status.state == "closed" {
                     break Err(diagnostic::remote_error(status.last_error, "diagnostics.cast.connection_closed"));
@@ -424,13 +512,7 @@ async fn pump_session(
             }
         }
         let video_peer = frames.video_peer();
-        if let Err(error) = queue_wake(
-            lock.wake_request,
-            &mut handled_wake,
-            crate::cast_settings::input(),
-            video_peer,
-            &mut peers,
-        ) {
+        if let Err(error) = wake.queue(video_peer, &mut peers) {
             break Err(error);
         }
         has_frame |= video_peer.is_some();
@@ -447,12 +529,16 @@ async fn pump_session(
             };
             tokio::select! {
                 _ = cancelled(cancel) => break Ok(()),
-                sent = events.send(event) => if sent.is_err() { break Ok(()); },
+                sent = events.send(event) => if sent.is_err() {
+                    inputs.permission.stop();
+                    break Ok(());
+                },
             }
         }
     };
-    // Signal every peer first, then join. No detached media workers may outlive
-    // stop, device disconnection, or destruction of the controlling GUI.
+    inputs.permission.abort_if_running();
+    // Signal every peer first, then join. Each media thread drains within the
+    // same budget before disconnecting, and all joins precede the stop RPC.
     for peer in peers.values() {
         let _ = peer.cancel.send(true);
     }
@@ -598,7 +684,7 @@ async fn pump_peer(
         // kept the answer unapplied for seconds.
         for _ in 0..INPUT_CAPACITY {
             let Ok(input) = inputs.try_recv() else { break };
-            // Once routed, input must not be silently lost (especially releases).
+            // The media worker releases already-sent input on revocation.
             receiver
                 .send_input(input)
                 .localized("diagnostics.cast.input_send_failed")?;
@@ -723,15 +809,73 @@ mod tests {
     use crate::cast_input::key;
 
     #[test]
+    fn paused_or_disabled_controls_cannot_send_navigation_or_wake() {
+        let (cancel, _) = watch::channel(false);
+        let (input, mut rx) = InputSender::channel(true, cancel);
+        let permission = input.control.permission.clone();
+        input.send(key(3, 0, true)).unwrap();
+        input.toggle_pause();
+        assert!(!permission.enabled());
+        assert!(input.send(key(3, 0, true)).is_err());
+        input.set_preference(false);
+        input.toggle_pause();
+        assert!(!permission.enabled());
+        assert!(input.send(key(4, 0, true)).is_err());
+        input.set_preference(true);
+        input.send(key(3, 0, true)).unwrap();
+        assert!(!rx.try_recv().unwrap().0.is_current());
+        let (permit, frame) = rx.try_recv().unwrap();
+        assert!(permit.is_current());
+        assert_eq!(frame, key(3, 0, true));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn input_overflow_stops_instead_of_losing_a_release() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let input = InputSender { sender, cancel };
+        let input = InputSender {
+            sender,
+            control: SessionControl {
+                cancel,
+                permission: ControlPermission::new(true),
+            },
+        };
         input.send(key(8, 0, true)).unwrap();
         assert!(input.send(key(8, 0, false)).is_err());
         assert!(*cancelled.borrow());
         assert!(input.is_closed());
-        assert_eq!(receiver.try_recv().unwrap(), key(8, 0, true));
+        let (permit, frame) = receiver.try_recv().unwrap();
+        assert_eq!(frame, key(8, 0, true));
+        assert!(!permit.is_current());
+        assert!(permit.drain_deadline().is_some());
+    }
+
+    #[test]
+    fn local_stop_revokes_queued_input_before_cancellation_and_cannot_be_undone() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (input, mut receiver) = InputSender::channel(true, cancel);
+        let (_, done) = watch::channel(false);
+        let handle = CastSessionHandle {
+            control: input.control.clone(),
+            done,
+        };
+        input.send(key(8, 0, true)).unwrap();
+        handle.stop();
+        let (permit, _) = receiver.try_recv().unwrap();
+        assert!(*cancelled.borrow());
+        assert!(!permit.is_current());
+        let deadline = permit.drain_deadline().unwrap();
+        input.set_preference(true);
+        input.toggle_pause();
+        assert!(!input.enabled());
+        assert!(input.send(key(29, 0, true)).is_err());
+        input.stop();
+        assert_eq!(permit.drain_deadline(), Some(deadline));
+        handle.abort();
+        drop(handle);
+        assert_eq!(permit.drain_deadline(), None);
+        assert!(!permit.is_current());
     }
 
     #[tokio::test]
@@ -760,20 +904,38 @@ mod tests {
         let (audio, mut audio_inputs) = peer(true, false);
         let (video, mut video_inputs) = peer(false, true);
         let mut peers = HashMap::from([(1, audio), (2, video)]);
-        let mut handled = None;
-
-        queue_wake(Some(1), &mut handled, true, None, &mut peers).unwrap();
+        let permission = ControlPermission::new(true);
+        let mut wake = WakeRequest::default();
+        wake.observe(Some(1), permission.permit());
+        wake.queue(None, &mut peers).unwrap();
         assert!(video_inputs.try_recv().is_err());
         assert!(audio_inputs.try_recv().is_err());
 
+        // Neither a waiting wake nor a wake observed while disabled should
+        // reach a peer when the user enables input again.
+        permission.toggle_pause();
+        permission.toggle_pause();
         peers.get_mut(&2).unwrap().input_status.ready = true;
-        queue_wake(Some(1), &mut handled, true, None, &mut peers).unwrap();
-        assert!(matches!(
-            video_inputs.try_recv(),
-            Ok(MediaInput::WakeLockScreen)
-        ));
+        wake.observe(Some(1), permission.permit());
+        wake.queue(None, &mut peers).unwrap();
+        permission.set_preference(false);
+        wake.observe(Some(2), permission.permit());
+        permission.set_preference(true);
+        wake.observe(Some(2), permission.permit());
+        wake.queue(None, &mut peers).unwrap();
+        assert!(video_inputs.try_recv().is_err());
+        assert!(!peers[&2].input_used);
+
+        wake.observe(Some(3), permission.permit());
+        wake.queue(None, &mut peers).unwrap();
+        let input = video_inputs.try_recv().unwrap();
+        assert!(matches!(input.command, MediaCommand::WakeLockScreen));
         assert!(audio_inputs.try_recv().is_err());
-        queue_wake(Some(1), &mut handled, true, Some(2), &mut peers).unwrap();
+        permission.toggle_pause();
+        permission.toggle_pause();
+        assert!(!input.permit.is_current());
+        wake.observe(Some(3), permission.permit());
+        wake.queue(Some(2), &mut peers).unwrap();
         assert!(video_inputs.try_recv().is_err());
 
         // A disappearing audio channel is harmless. Losing the wake channel

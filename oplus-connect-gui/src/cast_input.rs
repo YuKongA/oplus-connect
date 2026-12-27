@@ -3,6 +3,11 @@
 //! Big-endian frames recovered from the official client's debug log:
 //! 20-byte key frames, 34-byte touch frames, and 31-byte scroll frames.
 
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
 /// `ACTION_DOWN`
 pub const ACTION_DOWN: u8 = 0;
 /// `ACTION_UP`
@@ -41,9 +46,177 @@ pub const KEYCODE_APP_SWITCH: u8 = 187;
 /// Height of the cast window's three-button navigation bar below the picture.
 pub const NAV_BAR_HEIGHT: f32 = 44.0;
 
+// One budget for all peers, starting at revocation, not at worker teardown.
+const INPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlMode {
+    Disabled,
+    Paused,
+    Enabled,
+    Stopping(Instant),
+    Aborted,
+}
+
+struct ControlState {
+    mode: ControlMode,
+    epoch: u64,
+}
+
+impl ControlState {
+    fn finished(&self) -> bool {
+        matches!(self.mode, ControlMode::Stopping(_) | ControlMode::Aborted)
+    }
+
+    fn abort(&mut self) {
+        self.epoch += 1;
+        self.mode = ControlMode::Aborted;
+    }
+}
+
+/// One gate per cast session, shared by the UI, signaling and media workers.
+/// Only the nonblocking data-channel write runs under this lock, never an RPC.
+#[derive(Clone)]
+pub(crate) struct ControlPermission(Arc<Mutex<ControlState>>);
+
+pub(crate) struct InputPermit {
+    permission: ControlPermission,
+    epoch: u64,
+}
+
+impl ControlPermission {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self(Arc::new(Mutex::new(ControlState {
+            mode: if enabled {
+                ControlMode::Enabled
+            } else {
+                ControlMode::Disabled
+            },
+            epoch: 0,
+        })))
+    }
+
+    fn state(&self) -> MutexGuard<'_, ControlState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.state().mode == ControlMode::Enabled
+    }
+
+    pub(crate) fn allowed(&self) -> bool {
+        matches!(
+            self.state().mode,
+            ControlMode::Enabled | ControlMode::Paused
+        )
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut state = self.state();
+        if !state.finished() {
+            state.epoch += 1;
+            state.mode = ControlMode::Stopping(Instant::now() + INPUT_DRAIN_TIMEOUT);
+        }
+    }
+
+    pub(crate) fn abort(&self) {
+        self.state().abort();
+    }
+
+    /// An unexpected exit must invalidate queued commands before peer teardown,
+    /// but a local shutdown or queue overflow already has a drain in progress.
+    pub(crate) fn abort_if_running(&self) {
+        let mut state = self.state();
+        if !state.finished() {
+            state.abort();
+        }
+    }
+
+    pub(crate) fn set_preference(&self, enabled: bool) {
+        let mut state = self.state();
+        if state.finished() {
+            return;
+        }
+        if enabled {
+            state.mode = ControlMode::Enabled;
+        } else {
+            state.epoch += 1;
+            state.mode = ControlMode::Disabled;
+        }
+    }
+
+    pub(crate) fn toggle_pause(&self) {
+        let mut state = self.state();
+        match state.mode {
+            ControlMode::Enabled => {
+                state.epoch += 1;
+                state.mode = ControlMode::Paused;
+            }
+            ControlMode::Paused => state.mode = ControlMode::Enabled,
+            ControlMode::Disabled | ControlMode::Stopping(_) | ControlMode::Aborted => {}
+        }
+    }
+
+    pub(crate) fn permit(&self) -> Option<InputPermit> {
+        let state = self.state();
+        (state.mode == ControlMode::Enabled).then(|| InputPermit {
+            permission: self.clone(),
+            epoch: state.epoch,
+        })
+    }
+}
+
+pub(crate) enum InputWrite {
+    Command,
+    Release,
+}
+
+impl InputPermit {
+    pub(crate) fn stop(&self) {
+        self.permission.stop();
+    }
+
+    pub(crate) fn drain_deadline(&self) -> Option<Instant> {
+        match self.permission.state().mode {
+            ControlMode::Stopping(deadline) => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.permission.state().epoch == self.epoch
+    }
+
+    /// Serialize str0m acceptance with revocation. A release can outlive its
+    /// epoch, but a failed transport write ends even an in-progress drain.
+    pub(crate) fn submit<T, E>(
+        &self,
+        kind: InputWrite,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        let mut state = self.permission.state();
+        let allowed = match kind {
+            InputWrite::Command => state.epoch == self.epoch,
+            InputWrite::Release => match state.mode {
+                ControlMode::Aborted => false,
+                ControlMode::Stopping(deadline) => Instant::now() < deadline,
+                _ => true,
+            },
+        };
+        if !allowed {
+            return Ok(None);
+        }
+        let result = write();
+        if result.is_err() {
+            state.abort();
+        }
+        result.map(Some)
+    }
+}
+
 /// Encoded UIBC payload with inline space for the ODMF timestamp. Only the
 /// encoders below can construct frames, so routing can rely on their layout.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputFrame {
     bytes: [u8; TOUCH_LEN + TIMESTAMP_LEN],
     len: usize,
@@ -61,8 +234,7 @@ impl InputFrame {
         self.bytes[self.len - 4..self.len].copy_from_slice(&display.to_be_bytes());
     }
 
-    #[cfg(test)]
-    pub(crate) fn display(&self) -> u32 {
+    fn display(&self) -> u32 {
         u32::from_be_bytes(self.bytes[self.len - 4..self.len].try_into().unwrap())
     }
 
@@ -84,7 +256,8 @@ impl AsRef<[u8]> for InputFrame {
 #[derive(Default)]
 pub(crate) struct InputRouter {
     keys: smallvec::SmallVec<(u32, u32), 8>,
-    touch_display: Option<u32>,
+    // Retain only the latest forwarded coordinates, never queued motion.
+    touch: Option<InputFrame>,
 }
 
 impl InputRouter {
@@ -105,16 +278,33 @@ impl InputRouter {
                 }
             }
             CLASS_TOUCH => match frame.bytes[10] {
-                ACTION_DOWN => *self.touch_display.get_or_insert(current),
-                ACTION_MOVE => self.touch_display?,
-                ACTION_UP => self.touch_display.take()?,
+                ACTION_DOWN => self.touch.as_ref().map_or(current, InputFrame::display),
+                ACTION_MOVE => self.touch.as_ref()?.display(),
+                ACTION_UP => self.touch.take()?.display(),
                 ACTION_HOVER_MOVE if locked => return None,
                 _ => current,
             },
             _ => current,
         };
         frame.set_display(display);
+        if frame.bytes[6] == CLASS_TOUCH && matches!(frame.bytes[10], ACTION_DOWN | ACTION_MOVE) {
+            self.touch = Some(frame.clone());
+        }
         Some(frame)
+    }
+
+    pub(crate) fn has_held_input(&self) -> bool {
+        self.touch.is_some() || !self.keys.is_empty()
+    }
+
+    pub(crate) fn release_one(&mut self) -> Option<InputFrame> {
+        if let Some(mut touch) = self.touch.take() {
+            touch.bytes[10] = ACTION_UP;
+            return Some(touch);
+        }
+        self.keys
+            .pop()
+            .map(|(code, display)| key_for_display(code, 0, false, display))
     }
 }
 

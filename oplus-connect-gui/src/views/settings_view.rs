@@ -1,48 +1,39 @@
-use crate::RootView;
-use crate::i18n::{LanguagePreference, Locale};
+use crate::app::settings::{LANGUAGES, SettingsAction, SettingsPanel, language_index};
+use crate::i18n::{Locale, tr};
 use crate::kms_settings::ExitDirection;
 use crate::state::{AppState, SettingsTab};
 use crate::theme::{Theme, ThemeMode, ThemePalette};
+use crate::views::components::ControlExt;
 use crate::views::components::{
-    FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX,
-    RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_DIALOG, SegmentedOption, SegmentedSize, UiButtonSize,
-    UiButtonVariant, WindowDragExt, ui_button, ui_control_row, ui_grouped_card, ui_icon_button,
-    ui_kv_row, ui_popover_backdrop, ui_popover_menu_row, ui_popover_surface, ui_section_label,
+    DIALOG_HEADER_HEIGHT_PX, DIALOG_INSET_PX, FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM,
+    FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_DIALOG,
+    SegmentedOption, SegmentedSize, UiButtonSize, UiButtonVariant, WindowDragExt, dialog_bg,
+    dialog_header, dialog_title, ui_button, ui_control_row, ui_grouped_card, ui_kv_row,
+    ui_popover_backdrop, ui_popover_menu_row, ui_popover_surface, ui_section_label,
     ui_segmented_control, ui_switch_row, ui_window_controls,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-
-const MODAL_HEADER_PX: f32 = 56.0;
-const MODAL_INSET_PX: f32 = 20.0;
 
 pub struct SettingsView;
 
 impl SettingsView {
-    pub fn render(
+    pub(crate) fn render(
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         progress: f32,
         palette: ThemePalette,
         window: &mut Window,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let active_tab = state.settings_tab;
-        let interactive = state.settings_open;
-        let panel = Self::render_panel(
-            state,
-            controls,
-            active_tab,
-            progress,
-            interactive,
-            locale,
-            palette,
-            cx,
-        );
+        let active_tab = controls.tab;
+        let panel = Self::render_panel(state, controls, active_tab, progress, locale, palette, cx);
 
         let top_strip = {
             let strip = div()
@@ -54,26 +45,25 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .justify_end()
-                .when(interactive, |el| {
-                    el.on_mouse_down(MouseButton::Right, |e, window, cx| {
-                        cx.stop_propagation();
-                        window.show_window_menu(e.position);
-                    })
+                .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                    cx.stop_propagation();
+                    window.show_window_menu(e.position);
                 });
             #[cfg(target_os = "macos")]
             let strip = strip.pl(px(88.0));
             strip
                 .child(div().flex_1().h_full().window_drag_area())
-                .child(ui_window_controls("settings-win", palette, window))
+                .child(ui_window_controls("settings-win", palette, window, locale))
         };
 
-        let language_menu_open =
-            interactive && state.language_menu_open && active_tab == SettingsTab::General;
+        let language_menu_open = controls.language_menu_open && active_tab == SettingsTab::General;
         let inner = crate::views::components::inner_window_radii(window, cx);
 
         div()
             .id("settings-modal-backdrop")
-            .when(interactive, |el| el.occlude())
+            .role(Role::Dialog)
+            .aria_label(locale.text("settings.title"))
+            .occlude()
             .absolute()
             .inset_0()
             .rounded_tl(inner.top_left)
@@ -83,9 +73,7 @@ impl SettingsView {
             .bg(palette.scrim_light.opacity(progress))
             .flex()
             .flex_col()
-            .when(interactive, |el| {
-                el.on_scroll(|_, _, cx| cx.stop_propagation())
-            })
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(top_strip)
             .child(
                 div()
@@ -99,40 +87,31 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(interactive, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.close_settings(window, cx);
-                            }),
-                        )
-                    })
-                    .child(panel),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close(window, cx)),
+                    )
+                    .child(panel.test_support()),
             )
             .when(language_menu_open, |root| {
                 let weak = cx.entity().downgrade();
                 root.child(deferred(ui_popover_backdrop(
                     "settings-lang-backdrop",
-                    move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.state.language_menu_open = false;
-                            cx.notify();
-                        });
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.dismiss_language_menu(window, cx));
                     },
                 )))
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_panel(
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         active_tab: SettingsTab,
         progress: f32,
-        interactive: bool,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> Stateful<Div> {
         let tab_title = match active_tab {
             SettingsTab::General => locale.text("settings.tab.general"),
@@ -142,7 +121,7 @@ impl SettingsView {
 
         let content: AnyElement = match active_tab {
             SettingsTab::General => {
-                Self::render_general_tab(state, controls, locale, palette, cx).into_any_element()
+                Self::render_general_tab(controls, locale, palette, cx).into_any_element()
             }
             SettingsTab::Sharing => {
                 Self::render_sharing_tab(state, controls, locale, palette, cx).into_any_element()
@@ -150,31 +129,20 @@ impl SettingsView {
             SettingsTab::About => Self::render_about_tab(state, locale, palette).into_any_element(),
         };
 
-        let header = div()
-            .id("settings-panel-header")
-            .flex_shrink_0()
-            .px(px(MODAL_INSET_PX))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .child(Self::heading(tab_title, palette).ml(px(16.0)).flex_1())
-            .child(
-                ui_icon_button(
-                    "settings-modal-close",
-                    IconName::X,
-                    palette.text_secondary,
-                    locale.text("approval.close"),
-                    false,
-                    palette,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.close_settings(window, cx);
-                })),
-            );
+        let header = dialog_header(
+            tab_title,
+            "settings-modal-close",
+            false,
+            locale,
+            palette,
+            cx.listener(|this, _, window, cx| this.close(window, cx)),
+        )
+        .pl(px(DIALOG_INSET_PX + 16.))
+        .id("settings-panel-header");
 
         div()
             .id("settings-modal-card")
-            .when(interactive, |el| el.occlude())
+            .occlude()
             .mt(px((1.0 - progress) * 12.0))
             .opacity(progress)
             .w(px(664.0))
@@ -182,11 +150,7 @@ impl SettingsView {
             .h(px(472.0))
             .max_h_full()
             .rounded(px(RADIUS_DIALOG))
-            .bg(if palette.is_dark {
-                palette.bg_canvas
-            } else {
-                palette.card_bg
-            })
+            .bg(dialog_bg(palette))
             .shadow(vec![BoxShadow {
                 color: palette.shadow_lg.opacity(progress),
                 blur_radius: px(24.0),
@@ -194,11 +158,9 @@ impl SettingsView {
                 offset: point(px(0.0), px(6.0)),
                 inset: false,
             }])
-            .when(interactive, |el| {
-                el.on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            })
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .flex()
             .overflow_hidden()
             .child(Self::render_sidebar(active_tab, locale, palette, cx))
@@ -217,30 +179,18 @@ impl SettingsView {
                             .min_h_0()
                             .w_full()
                             .overflow_y_scroll()
-                            .px(px(MODAL_INSET_PX))
-                            .pb(px(20.0))
+                            .px(px(DIALOG_INSET_PX))
+                            .pb(px(DIALOG_INSET_PX))
                             .child(content),
                     ),
             )
-    }
-
-    fn heading(title: &'static str, palette: ThemePalette) -> Div {
-        div()
-            .h(px(MODAL_HEADER_PX))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .text_color(palette.text_primary)
-            .text_size(px(17.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title)
     }
 
     fn render_sidebar(
         active: SettingsTab,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> Div {
         div()
             .w(px(152.0))
@@ -251,7 +201,14 @@ impl SettingsView {
             .px(px(10.0))
             .flex()
             .flex_col()
-            .child(Self::heading(locale.text("settings.title"), palette).pl(px(12.0)))
+            .child(
+                dialog_title(locale.text("settings.title"), palette)
+                    .h(px(DIALOG_HEADER_HEIGHT_PX))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pl(px(12.0)),
+            )
             .child(
                 div()
                     .flex()
@@ -297,10 +254,12 @@ impl SettingsView {
         label: &'static str,
         selected: bool,
         palette: ThemePalette,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> impl IntoElement {
         div()
             .id(id)
+            .control(label, true, palette)
+            .aria_selected(selected)
             .h(px(38.0))
             .rounded(px(RADIUS_CARD_SM))
             .px(px(12.0))
@@ -318,9 +277,8 @@ impl SettingsView {
                 item.hover(move |s| s.bg(palette.sidebar_item_hover_bg))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.state.settings_tab != tab {
-                    this.state.settings_tab = tab;
-                    this.state.language_menu_open = false;
+                if this.tab != tab {
+                    this.tab = tab;
                     cx.notify();
                 }
             }))
@@ -328,13 +286,12 @@ impl SettingsView {
     }
 
     fn render_general_tab(
-        state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> impl IntoElement {
-        let current_mode = Theme::mode();
+        let current_mode = Theme::mode(cx);
         let theme_options = ThemeMode::ALL
             .into_iter()
             .enumerate()
@@ -342,35 +299,30 @@ impl SettingsView {
                 id: ("settings-theme-seg", idx).into(),
                 label: locale.text(mode.label_key()).into(),
                 selected: current_mode == mode,
-                on_click: Box::new(cx.listener(move |this, _, window, cx| {
-                    this.state.language_menu_open = false;
-                    this.set_theme_mode(mode, window, cx);
+                on_click: Box::new(cx.listener(move |_, _, window, cx| {
+                    if Theme::mode(cx) != mode {
+                        Theme::set_mode(mode, window, cx);
+                        cx.emit(SettingsAction::Theme(mode));
+                    }
+                    cx.notify();
                 })),
             })
             .collect();
 
-        let lang_options: [(LanguagePreference, &'static str); 3] = [
-            (LanguagePreference::System, "settings.language.system"),
-            (LanguagePreference::English, "settings.language.english"),
-            (
-                LanguagePreference::SimplifiedChinese,
-                "settings.language.simplified_chinese",
-            ),
-        ];
         let current_lang = controls.language;
-        let current_lang_label = lang_options
-            .iter()
-            .find(|(pref, _)| *pref == current_lang)
-            .map(|(_, key)| locale.text(key))
-            .unwrap_or_else(|| locale.text("settings.language.system"));
-        let open = state.language_menu_open;
-        let lang_t = state.ui_transitions.progress("popover:settings-lang");
+        let selected_index = language_index(current_lang);
+        let current_lang_label = locale.text(LANGUAGES[selected_index].1);
+        let open = controls.language_menu_open;
+        let lang_t = controls.language_progress;
 
         let language_dropdown = div()
             .relative()
             .child(
                 div()
                     .id("settings-lang-trigger")
+                    .control(current_lang_label, true, palette)
+                    .track_focus(controls.language_trigger)
+                    .aria_expanded(open)
                     .h(px(30.0))
                     .px(px(8.0))
                     .rounded(px(RADIUS_CONTROL))
@@ -378,9 +330,10 @@ impl SettingsView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(palette.surface_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.language_menu_open = !this.state.language_menu_open;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.dismiss_language_menu(window, cx) {
+                            this.open_language_menu(selected_index, window, cx);
+                        }
                     }))
                     .flex()
                     .items_center()
@@ -401,30 +354,33 @@ impl SettingsView {
                         .text_color(palette.text_secondary),
                     ),
             )
-            .when(lang_t > 0.01, |el| {
+            .when(open, |el| {
                 let mut menu = ui_popover_surface("settings-lang-menu", palette)
                     .absolute()
                     .top(px(30.0 + 6.0 * lang_t))
                     .right_0()
                     .w(px(148.0))
                     .opacity(lang_t);
-                for (idx, (pref, key)) in lang_options.into_iter().enumerate() {
-                    menu = menu.child(ui_popover_menu_row(
-                        ("settings-lang-opt", idx),
-                        locale.text(key),
-                        current_lang == pref,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            if !this.state.language_menu_open {
-                                return;
-                            }
-                            this.state.language_menu_open = false;
-                            this.set_language_preference(pref, cx);
-                            cx.notify();
-                        }),
-                    ));
+                for (idx, (pref, key)) in LANGUAGES.into_iter().enumerate() {
+                    menu = menu.child(
+                        ui_popover_menu_row(
+                            ("settings-lang-opt", idx),
+                            locale.text(key),
+                            current_lang == pref,
+                            palette,
+                            cx.listener(move |this, _, window, cx| {
+                                if this.dismiss_language_menu(window, cx) {
+                                    cx.emit(SettingsAction::Language(pref));
+                                }
+                            }),
+                        )
+                        .track_focus(&controls.language_options[idx]),
+                    );
                 }
-                el.child(deferred(menu).with_priority(1))
+                el.child(
+                    deferred(menu.focus_trap("settings-lang-menu", controls.language_scope))
+                        .with_priority(1),
+                )
             });
 
         div().w_full().flex().flex_col().gap(px(14.0)).child(
@@ -453,12 +409,61 @@ impl SettingsView {
         )
     }
 
+    fn receive_paths(
+        state: &AppState,
+        controls: crate::views::SettingsControls<'_>,
+        locale: Locale,
+        palette: ThemePalette,
+    ) -> Div {
+        let path = |id: &'static str, text: SharedString| {
+            div()
+                .id(id)
+                .truncate()
+                .text_size(px(FONT_CAPTION))
+                .text_color(palette.text_secondary)
+                .child(text.clone())
+                .tooltip(move |window, cx| {
+                    Theme::apply_ui_font(Tooltip::new(text.clone()), cx).build(window, cx)
+                })
+        };
+        let default = locale.text("settings.file_share.default_path");
+        let effective = match state.download_dir.as_deref() {
+            Some(dir) => tr!(locale, "settings.file_share.active", dir = dir).into(),
+            None => locale.text("settings.file_share.unknown").into(),
+        };
+        let saved = state.download_dir_setting.as_deref().unwrap_or(default);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(FONT_BODY_LG))
+                    .text_color(palette.text_primary)
+                    .child(locale.text("settings.file_share.download_dir")),
+            )
+            .child(path("settings-dir-active", effective))
+            .child(path(
+                "settings-dir-saved",
+                tr!(locale, "settings.file_share.saved", dir = saved).into(),
+            ))
+            .when(controls.saving_download_dir, |list| {
+                let target = controls.download_dir_setting.unwrap_or(default);
+                list.child(path(
+                    "settings-dir-saving",
+                    tr!(locale, "settings.file_share.saving", dir = target).into(),
+                ))
+            })
+    }
+
     fn render_sharing_tab(
         state: &AppState,
         controls: crate::views::SettingsControls<'_>,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<RootView>,
+        cx: &Context<SettingsPanel>,
     ) -> impl IntoElement {
         let codec_options = [false, true]
             .into_iter()
@@ -467,11 +472,8 @@ impl SettingsView {
                 id: ("settings-codec-seg", idx).into(),
                 label: if h265 { "H.265" } else { "H.264" }.into(),
                 selected: state.cast_h265 == h265,
-                on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    if this.state.cast_h265 != h265 {
-                        this.set_cast_h265(h265);
-                        cx.notify();
-                    }
+                on_click: Box::new(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::Codec(h265));
                 })),
             })
             .collect();
@@ -483,8 +485,8 @@ impl SettingsView {
                 id: ("settings-dir-seg", idx).into(),
                 label: locale.text(dir.label_key()).into(),
                 selected: controls.kms_direction == dir,
-                on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.set_kms_direction(dir, cx);
+                on_click: Box::new(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::Direction(dir));
                 })),
             })
             .collect();
@@ -510,44 +512,26 @@ impl SettingsView {
                                 locale.text("settings.cast.input"),
                                 Some(locale.text("settings.cast.input_description")),
                                 state.cast_input,
-                                state
-                                    .switch_springs
+                                controls
+                                    .switches
                                     .visual("toggle-cast-input", state.cast_input),
                                 false,
                                 palette,
                                 cx,
-                                |this, _, _, cx| {
-                                    let next = !this.state.cast_input;
-                                    this.set_cast_input(next, cx);
-                                    this.state.set_toast(if next {
-                                        "settings.feedback.input_on"
-                                    } else {
-                                        "settings.feedback.input_off"
-                                    });
-                                    cx.notify();
-                                },
+                                SettingsAction::ToggleInput,
                             ))
                             .child(ui_switch_row(
                                 "toggle-cast-audio",
                                 locale.text("settings.cast.audio"),
                                 Some(locale.text("settings.cast.audio_description")),
                                 state.cast_audio,
-                                state
-                                    .switch_springs
+                                controls
+                                    .switches
                                     .visual("toggle-cast-audio", state.cast_audio),
                                 false,
                                 palette,
                                 cx,
-                                |this, _, _, cx| {
-                                    let next = !this.state.cast_audio;
-                                    this.set_cast_audio(next);
-                                    this.state.set_toast(if next {
-                                        "settings.feedback.audio_on"
-                                    } else {
-                                        "settings.feedback.audio_off"
-                                    });
-                                    cx.notify();
-                                },
+                                SettingsAction::ToggleAudio,
                             ))
                             .child(ui_control_row(
                                 locale.text("settings.cast.codec"),
@@ -585,6 +569,7 @@ impl SettingsView {
                                     .items_center()
                                     .child(
                                         Input::new(controls.expand_cast_fps)
+                                            .aria_label(locale.text("settings.tablet.fps"))
                                             .appearance(false)
                                             .w_full()
                                             .text_size(px(FONT_BODY_SM))
@@ -607,6 +592,7 @@ impl SettingsView {
                                     .items_center()
                                     .child(
                                         Input::new(controls.expand_cast_bitrate)
+                                            .aria_label(locale.text("settings.tablet.bitrate"))
                                             .appearance(false)
                                             .w_full()
                                             .text_size(px(FONT_BODY_SM))
@@ -618,19 +604,13 @@ impl SettingsView {
                                 locale.text("settings.tablet.adaptive"),
                                 Some(locale.text("settings.tablet.adaptive_description")),
                                 controls.adaptive,
-                                state
-                                    .switch_springs
+                                controls
+                                    .switches
                                     .visual("toggle-expand-cast-adaptive", controls.adaptive),
                                 true,
                                 palette,
                                 cx,
-                                |this, _, _, cx| {
-                                    let current = this
-                                        .settings_writer
-                                        .desired_tablet(this.state.expand_cast_settings)
-                                        .adaptive_bitrate;
-                                    this.update_expand_cast_adaptive(!current, cx);
-                                },
+                                SettingsAction::ToggleAdaptive,
                             ))
                             .children(controls.validation.into_iter().flatten().map(|message| {
                                 div()
@@ -688,39 +668,7 @@ impl SettingsView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(16.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_BODY_LG))
-                                                .text_color(palette.text_primary)
-                                                .child(
-                                                    locale.text("settings.file_share.download_dir"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(FONT_CAPTION))
-                                                .text_color(palette.text_secondary)
-                                                .child(
-                                                    controls
-                                                        .download_dir_setting
-                                                        .or(state.download_dir.as_deref())
-                                                        .unwrap_or_else(|| {
-                                                            locale.text(
-                                                                "settings.file_share.default_path",
-                                                            )
-                                                        })
-                                                        .to_owned(),
-                                                ),
-                                        ),
-                                )
+                                .child(Self::receive_paths(state, controls, locale, palette))
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -737,8 +685,8 @@ impl SettingsView {
                                                 palette,
                                             )
                                             .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.pick_download_dir(cx);
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.emit(SettingsAction::ChooseDirectory);
                                                 }),
                                             ),
                                         )
@@ -752,8 +700,8 @@ impl SettingsView {
                                                     false,
                                                     palette,
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.reset_download_dir(cx);
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(SettingsAction::ResetDirectory);
                                                 })),
                                             )
                                         }),

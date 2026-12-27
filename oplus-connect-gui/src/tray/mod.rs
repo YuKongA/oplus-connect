@@ -5,6 +5,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub enum TrayCommand {
     ToggleMainWindow,
     ShowMainWindow,
+    ApprovalPending,
     Quit,
 }
 

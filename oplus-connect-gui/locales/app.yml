@@ -6,6 +6,19 @@ app:
   cast_title:
     en: "OPLUS Connect · Phone Mirroring"
     zh-CN: "OPLUS 互联 · 投屏"
+window:
+  minimize:
+    en: "Minimize"
+    zh-CN: "最小化"
+  maximize:
+    en: "Maximize"
+    zh-CN: "最大化"
+  restore:
+    en: "Restore"
+    zh-CN: "还原"
+  close:
+    en: "Close window"
+    zh-CN: "关闭窗口"
 tray:
   show:
     en: "Show Window"
@@ -70,6 +83,12 @@ history:
     zh-CN: "已清空"
 session:
   cast:
+    failed:
+      en: "Screen mirroring failed: %{detail}"
+      zh-CN: "投屏失败：%{detail}"
+    open_failed:
+      en: "Could not open the mirroring window. Try again: %{detail}"
+      zh-CN: "无法打开投屏窗口，请重试：%{detail}"
     idle:
       en: "No active phone mirroring session"
       zh-CN: "尚未投屏"
@@ -175,12 +194,12 @@ session:
       en: "Extended virtual display is not yet supported on this platform."
       zh-CN: "当前平台暂不支持虚拟扩展屏。"
 file_share:
-  connect_first:
-    en: "Connect a device before sending files"
-    zh-CN: "请先连接设备后再发送文件"
-  connect_first_image:
-    en: "Connect a device before sending a clipboard image"
-    zh-CN: "请先连接设备后再发送剪贴板图片"
+  choose_recipient:
+    en: "Choose a device to send to"
+    zh-CN: "选择接收设备"
+  not_ready:
+    en: "File transfer is unavailable. Wait for the device to connect and try again."
+    zh-CN: "文件传输暂不可用，请等待设备连接就绪后重试"
   sending_one:
     en: "Sending 1 item — confirm on your device"
     zh-CN: "正在发送 1 个项目，请在设备上确认"
@@ -193,6 +212,27 @@ file_share:
   picker_failed:
     en: "Could not open file picker: %{detail}"
     zh-CN: "无法打开文件选择器：%{detail}"
+  send_unconfirmed:
+    en: "Transfer not confirmed. Check transfer history before trying again."
+    zh-CN: "无法确认发送结果，请先查看传输记录，再决定是否重试。"
+  previous_images:
+    en: "Previous images"
+    zh-CN: "上一组图片"
+  next_images:
+    en: "Next images"
+    zh-CN: "下一组图片"
+  clipboard_busy:
+    en: "Clipboard reader is busy. Try again."
+    zh-CN: "剪贴板正在读取中，请稍后重试。"
+  reading_clipboard:
+    en: "Reading clipboard…"
+    zh-CN: "正在读取剪贴板…"
+  confirm_clipboard:
+    en: "Choose a device to send these images"
+    zh-CN: "选择接收设备以发送以下图片"
+  clipboard_timeout:
+    en: "Reading the clipboard timed out. Copy the image and try again."
+    zh-CN: "读取剪贴板超时，请重新复制图片后再试。"
   no_clipboard_image:
     en: "No image found in clipboard. Copy an image or take a screenshot first."
     zh-CN: "剪贴板中未找到图片，请先截图或复制图片"

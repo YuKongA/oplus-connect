@@ -4,11 +4,14 @@ use super::linux::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 #[cfg(target_os = "macos")]
 use super::macos::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 use super::{
-    CastPeerRole, DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaEvent, MediaInput,
-    PeerFrames, ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage, flush_pending_ice,
-    normalize_offer, offer_mids,
+    CastPeerRole, DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaCommand, MediaEvent,
+    MediaInput, PeerFrames, ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage,
+    flush_pending_ice, normalize_offer, offer_mids,
 };
-use crate::cast_input::{KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY, key_for_display};
+use crate::cast_input::{
+    InputFrame, InputPermit, InputRouter, InputWrite, KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY,
+    key_for_display,
+};
 use crate::webrtc_net::{
     BoundSocket, bind_udp_sockets, parse_remote_candidate, poll_readable_socket,
 };
@@ -291,13 +294,13 @@ impl MediaReceiver {
 
     /// Queue reverse-control bytes for the pipeline worker.
     pub(crate) fn send_input(&self, input: MediaInput) -> Result<()> {
+        if !input.permit.is_current() {
+            return Ok(());
+        }
         if !self.status.input_ready.load(Ordering::Acquire) {
             bail!("cast data channel is not open");
         }
-        self.inputs
-            .try_send(input)
-            .map_err(|_| anyhow!("cast input queue is closed or full"))?;
-        Ok(())
+        input.enqueue(&self.inputs)
     }
 
     /// Join from a background thread, never from a GUI event handler.
@@ -432,6 +435,147 @@ fn normalize_str0m_offer(sdp: &str) -> String {
     text
 }
 
+fn input_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn write_input(rtc: &mut Rtc, cid: ChannelId, frame: InputFrame, millis: u64) -> Result<()> {
+    let mut channel = rtc.channel(cid).context("cast data channel closed")?;
+    if !channel.write(true, frame.timestamped(millis).as_ref())? {
+        bail!("cast data channel send buffer full");
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrainStep {
+    Finished,
+    Written,
+    WaitUntil(Instant),
+}
+
+/// Track gestures at the actual write boundary, not when the UI queues them.
+/// A revoked epoch owes releases only for downs accepted by this peer.
+#[derive(Default)]
+struct PendingDcWrites {
+    router: InputRouter,
+    last_submitted: Option<InputPermit>,
+    next: Option<MediaInput>,
+    wake_up: Option<u64>,
+    buffered: bool,
+}
+
+impl PendingDcWrites {
+    fn release_one(&mut self, write: impl FnOnce(InputFrame, u64) -> Result<()>) -> Result<bool> {
+        let (frame, millis) = if let Some(millis) = self.wake_up.take() {
+            // Only a successfully written wake down arms this mandatory up.
+            (
+                key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, false, LOCK_DISPLAY),
+                millis,
+            )
+        } else if let Some(frame) = self.router.release_one() {
+            (frame, input_timestamp())
+        } else {
+            return Ok(false);
+        };
+        let permit = self
+            .last_submitted
+            .as_ref()
+            .expect("release without a down");
+        if permit
+            .submit(InputWrite::Release, || write(frame, millis))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.buffered = true;
+        Ok(true)
+    }
+
+    /// Called only after polling all output from the preceding mutation.
+    /// Bypass both the queue and the prefetched command, even if they are full.
+    fn drain_one(
+        &mut self,
+        now: Instant,
+        write: impl FnOnce(InputFrame, u64) -> Result<()>,
+    ) -> Result<DrainStep> {
+        let Some(deadline) = self
+            .last_submitted
+            .as_ref()
+            .and_then(InputPermit::drain_deadline)
+        else {
+            return Ok(DrainStep::Finished);
+        };
+        if now >= deadline {
+            return Ok(DrainStep::Finished);
+        }
+        if self.release_one(write)? {
+            return Ok(DrainStep::Written);
+        }
+        Ok(if self.buffered {
+            DrainStep::WaitUntil(deadline)
+        } else {
+            DrainStep::Finished
+        })
+    }
+
+    /// Process at most one command per str0m drain cycle. The worker also
+    /// calls this when idle so a pause doesn't need space in an input queue.
+    fn write_one(
+        &mut self,
+        inputs: &mut mpsc::Receiver<MediaInput>,
+        write: impl FnOnce(InputFrame, u64) -> Result<()>,
+    ) -> Result<bool> {
+        if self.wake_up.is_some() {
+            return self.release_one(write);
+        }
+
+        // Take the next command *before* checking for revocation: a rapid
+        // pause/resume must release the old epoch before a new down can run.
+        if self.next.is_none() {
+            self.next = inputs.try_recv().ok();
+        }
+        if self.router.has_held_input()
+            && self
+                .last_submitted
+                .as_ref()
+                .is_some_and(|p| !p.is_current())
+        {
+            return self.release_one(write);
+        }
+        let Some(MediaInput { permit, command }) = self.next.take() else {
+            return Ok(false);
+        };
+        let accepted = permit.submit(InputWrite::Command, || -> Result<bool> {
+            match command {
+                MediaCommand::Frame { frame, locked } => {
+                    let Some(routed) = self.router.route(frame, locked) else {
+                        return Ok(false);
+                    };
+                    write(routed, input_timestamp())?;
+                }
+                MediaCommand::WakeLockScreen => {
+                    let millis = input_timestamp();
+                    write(
+                        key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, true, LOCK_DISPLAY),
+                        millis,
+                    )?;
+                    self.wake_up = Some(millis);
+                }
+            }
+            Ok(true)
+        })?;
+        if accepted == Some(true) {
+            self.last_submitted = Some(permit);
+            self.buffered = true;
+        }
+        Ok(true)
+    }
+}
+
 fn run_pipeline(
     mut incoming: mpsc::Receiver<SignalingMessage>,
     mut inputs: mpsc::Receiver<MediaInput>,
@@ -509,7 +653,7 @@ fn run_pipeline(
 
     let mut pending_offer: Option<SdpPendingOffer> = Some(pending_offer);
     let mut remote_ice_pending: VecDeque<String> = VecDeque::with_capacity(MAX_PENDING_ICE);
-    let mut pending_dc_writes: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut pending_dc_writes = PendingDcWrites::default();
     let mut data_channel: Option<ChannelId> = None;
     let video_decoder = if wants_video {
         Some(VideoDecodeWorker::spawn(
@@ -531,7 +675,7 @@ fn run_pipeline(
     let mut active_socket: usize = 0;
     let description_deadline = Instant::now() + DESCRIPTION_TIMEOUT;
 
-    while !stop.load(Ordering::Acquire) && rtc.is_alive() {
+    while rtc.is_alive() {
         // 1. Drain str0m outputs until Timeout (required single-mutation invariant).
         let timeout = loop {
             match rtc.poll_output().context("polling str0m output")? {
@@ -562,13 +706,20 @@ fn run_pipeline(
                         data_channel = Some(cid);
                         status.input_ready.store(true, Ordering::Release);
                     }
-                    Event::ChannelClose(cid) => {
-                        if data_channel == Some(cid) {
-                            data_channel = None;
-                            status.input_ready.store(false, Ordering::Release);
+                    Event::ChannelClose(cid) if data_channel == Some(cid) => {
+                        status.input_ready.store(false, Ordering::Release);
+                        if pending_dc_writes.last_submitted.is_some() {
+                            // Never replay old gestures on a replacement channel.
+                            return Ok(());
                         }
+                        data_channel = None;
                     }
-                    Event::MediaData(media) => {
+                    Event::ChannelBufferedAmountLow(cid) if data_channel == Some(cid) => {
+                        // The default SCTP low threshold is zero. This includes
+                        // releases written by a pause just before a local stop.
+                        pending_dc_writes.buffered = false;
+                    }
+                    Event::MediaData(media) if !stop.load(Ordering::Acquire) => {
                         if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_ref())
                             && media.mid == vmid
                         {
@@ -598,6 +749,28 @@ fn run_pipeline(
                 },
             }
         };
+
+        // A stop never waits for a channel to open. While an existing one
+        // drains, only service SCTP and its timers, not queued input/signaling.
+        if stop.load(Ordering::Acquire) {
+            let Some(cid) = data_channel else { break };
+            match pending_dc_writes.drain_one(Instant::now(), |frame, millis| {
+                write_input(&mut rtc, cid, frame, millis)
+            })? {
+                DrainStep::Finished => break,
+                DrainStep::Written => continue,
+                DrainStep::WaitUntil(deadline) => {
+                    service_network(
+                        &mut rtc,
+                        &sockets,
+                        &mut active_socket,
+                        &mut udp_buf,
+                        timeout.min(deadline),
+                    )?;
+                    continue;
+                }
+            }
+        }
 
         flush_pending_ice(&outgoing, &ice_pending)?;
 
@@ -674,42 +847,14 @@ fn run_pipeline(
             continue;
         }
 
-        // 4. Send at most ONE queued reverse-control DataChannel frame per drain cycle
-        //    (preserves str0m's single-mutation invariant even when WakeLockScreen emits down + up).
-        if let Some(cid) = data_channel {
-            if pending_dc_writes.is_empty()
-                && let Ok(input) = inputs.try_recv()
-            {
-                let millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                match input {
-                    MediaInput::Frame(frame) => {
-                        pending_dc_writes.push_back(frame.timestamped(millis).as_ref().to_vec());
-                    }
-                    MediaInput::WakeLockScreen => {
-                        pending_dc_writes.push_back(
-                            key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, true, LOCK_DISPLAY)
-                                .timestamped(millis)
-                                .as_ref()
-                                .to_vec(),
-                        );
-                        pending_dc_writes.push_back(
-                            key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, false, LOCK_DISPLAY)
-                                .timestamped(millis)
-                                .as_ref()
-                                .to_vec(),
-                        );
-                    }
-                }
-            }
-            if let Some(bytes) = pending_dc_writes.pop_front()
-                && let Some(mut channel) = rtc.channel(cid)
-            {
-                let _ = channel.write(true, &bytes);
-                continue;
-            }
+        // 4. Return to poll_output after each channel mutation, even between
+        // the two halves of a wake or multiple releases owed on pause.
+        if let Some(cid) = data_channel
+            && pending_dc_writes.write_one(&mut inputs, |frame, millis| {
+                write_input(&mut rtc, cid, frame, millis)
+            })?
+        {
+            continue;
         }
 
         // 4b. Forward any keyframe request raised on discontinuity or decode error.
@@ -725,53 +870,319 @@ fn run_pipeline(
             continue;
         }
 
-        // 5. Never starve str0m RTCP/STUN timers during continuous UDP bursts.
-        let now = Instant::now();
-        let wait = timeout
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(10));
-        if wait.is_zero() {
-            rtc.handle_input(Input::Timeout(now))
-                .context("handling str0m timeout")?;
-            continue;
-        }
-
-        // 6. Fast-path non-blocking UDP receive before sleeping in poll() so bursts
-        //    drain without per-packet poll() syscalls while keeping str0m's
-        //    single-mutation invariant.
-        let mut received_packet = false;
-        for offset in 0..sockets.len() {
-            let idx = (active_socket + offset) % sockets.len();
-            if try_recv_into_rtc(&sockets[idx], &mut udp_buf, &mut rtc)? {
-                active_socket = idx;
-                received_packet = true;
-                break;
-            }
-        }
-        if received_packet {
-            continue;
-        }
-
-        // 7. Wait for an incoming UDP packet or next timeout slice.
-        if let Some(index) = poll_readable_socket(&sockets, wait)? {
-            active_socket = index;
-            if !try_recv_into_rtc(&sockets[index], &mut udp_buf, &mut rtc)? {
-                rtc.handle_input(Input::Timeout(Instant::now()))
-                    .context("handling str0m timeout")?;
-            }
-        } else {
-            rtc.handle_input(Input::Timeout(Instant::now()))
-                .context("handling str0m timeout")?;
-        }
+        service_network(
+            &mut rtc,
+            &sockets,
+            &mut active_socket,
+            &mut udp_buf,
+            timeout,
+        )?;
     }
 
     rtc.disconnect();
     Ok(())
 }
 
+/// Feed exactly one datagram or timer tick before returning to poll_output.
+fn service_network(
+    rtc: &mut Rtc,
+    sockets: &[BoundSocket],
+    active_socket: &mut usize,
+    udp_buf: &mut [u8],
+    timeout: Instant,
+) -> Result<()> {
+    // Never starve str0m RTCP/STUN timers during continuous UDP bursts.
+    let wait = timeout
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(10));
+    if !wait.is_zero() {
+        // Drain bursts without a poll() syscall per packet.
+        for offset in 0..sockets.len() {
+            let idx = (*active_socket + offset) % sockets.len();
+            if try_recv_into_rtc(&sockets[idx], udp_buf, rtc)? {
+                *active_socket = idx;
+                return Ok(());
+            }
+        }
+        if let Some(index) = poll_readable_socket(sockets, wait)? {
+            *active_socket = index;
+            if try_recv_into_rtc(&sockets[index], udp_buf, rtc)? {
+                return Ok(());
+            }
+        }
+    }
+    rtc.handle_input(Input::Timeout(Instant::now()))
+        .context("handling str0m timeout")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cast_input::{
+        ACTION_DOWN, ACTION_MOVE, ACTION_UP, ControlPermission, key, scroll, touch,
+    };
+
+    fn write_step(
+        pending: &mut PendingDcWrites,
+        inputs: &mut mpsc::Receiver<MediaInput>,
+        written: &mut Vec<InputFrame>,
+    ) -> bool {
+        pending
+            .write_one(inputs, |frame, _| {
+                written.push(frame);
+                Ok(())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn revocation_discards_backlog_but_releases_only_forwarded_gestures() {
+        for disable in [false, true] {
+            let permission = ControlPermission::new(true);
+            let (tx, mut inputs) = mpsc::channel(16);
+            let enqueue = |command| {
+                tx.try_send(MediaInput {
+                    permit: permission.permit().unwrap(),
+                    command,
+                })
+                .unwrap();
+            };
+            let frame = |frame, locked| enqueue(MediaCommand::Frame { frame, locked });
+            let mut pending = PendingDcWrites::default();
+            let mut written = Vec::new();
+            frame(key(29, 0, true), true);
+            frame(key(29, 0, true), false); // repeat keeps the locked display
+            frame(touch(ACTION_DOWN, 1, 2, 100, 200), false);
+            frame(touch(ACTION_MOVE, 3, 4, 100, 200), true);
+            for _ in 0..4 {
+                assert!(write_step(&mut pending, &mut inputs, &mut written));
+            }
+            assert_eq!(
+                written,
+                [
+                    key_for_display(29, 0, true, LOCK_DISPLAY),
+                    key_for_display(29, 0, true, LOCK_DISPLAY),
+                    touch(ACTION_DOWN, 1, 2, 100, 200),
+                    touch(ACTION_MOVE, 3, 4, 100, 200),
+                ]
+            );
+            written.clear();
+            frame(touch(ACTION_MOVE, 5, 6, 100, 200), false);
+            frame(touch(ACTION_UP, 5, 6, 100, 200), false);
+            frame(key(29, 0, false), false);
+            frame(key(3, 0, true), false);
+            frame(key(3, 0, false), false);
+            frame(scroll(0, 1, 5, 6, 100, 200), false);
+            enqueue(MediaCommand::WakeLockScreen);
+            if disable {
+                permission.set_preference(false);
+                permission.set_preference(true);
+            } else {
+                permission.toggle_pause();
+                permission.toggle_pause();
+            }
+            frame(key(29, 0, true), false);
+            frame(key(29, 0, false), true);
+            while write_step(&mut pending, &mut inputs, &mut written) {}
+            assert_eq!(
+                written,
+                [
+                    touch(ACTION_UP, 3, 4, 100, 200),
+                    key_for_display(29, 0, false, LOCK_DISPLAY),
+                    key(29, 0, true),
+                    key(29, 0, false),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn idle_pause_balances_wake_and_key_down_without_waiting_for_new_input() {
+        let permission = ControlPermission::new(true);
+        let (tx, mut inputs) = mpsc::channel(2);
+        let mut pending = PendingDcWrites::default();
+        let mut written = Vec::new();
+        for command in [
+            MediaCommand::Frame {
+                frame: key(8, 0, true),
+                locked: false,
+            },
+            MediaCommand::WakeLockScreen,
+        ] {
+            tx.try_send(MediaInput {
+                permit: permission.permit().unwrap(),
+                command,
+            })
+            .unwrap();
+            assert!(write_step(&mut pending, &mut inputs, &mut written));
+        }
+        permission.toggle_pause();
+        assert!(write_step(&mut pending, &mut inputs, &mut written));
+        assert!(write_step(&mut pending, &mut inputs, &mut written));
+        assert!(!write_step(&mut pending, &mut inputs, &mut written));
+        assert_eq!(
+            written,
+            [
+                key(8, 0, true),
+                key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, true, LOCK_DISPLAY),
+                key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, false, LOCK_DISPLAY),
+                key(8, 0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_stop_balances_only_submitted_downs_even_mid_pause_or_wake() {
+        for pause_steps in 0..=2 {
+            let permission = ControlPermission::new(true);
+            let (tx, mut inputs) = mpsc::channel(8);
+            let enqueue = |command| {
+                MediaInput {
+                    permit: permission.permit().unwrap(),
+                    command,
+                }
+                .enqueue(&tx)
+                .unwrap();
+            };
+            let frame = |frame, locked| enqueue(MediaCommand::Frame { frame, locked });
+            let mut pending = PendingDcWrites::default();
+            let mut written = Vec::new();
+            frame(key(8, 0, true), true);
+            frame(key(8, 0, true), false);
+            frame(touch(ACTION_DOWN, 2, 3, 100, 200), false);
+            frame(touch(ACTION_MOVE, 4, 5, 100, 200), true);
+            enqueue(MediaCommand::WakeLockScreen);
+            for _ in 0..5 {
+                assert!(write_step(&mut pending, &mut inputs, &mut written));
+            }
+            written.clear();
+            frame(touch(ACTION_UP, 6, 7, 100, 200), true);
+            frame(key(8, 0, false), false);
+            enqueue(MediaCommand::WakeLockScreen);
+            if pause_steps > 0 {
+                permission.toggle_pause();
+                permission.toggle_pause();
+                // A new epoch can be queued or even prefetched, not submitted.
+                frame(key(29, 0, true), false);
+                for _ in 0..pause_steps {
+                    assert!(write_step(&mut pending, &mut inputs, &mut written));
+                }
+            }
+            let now = Instant::now();
+            permission.stop();
+            for _ in pause_steps..3 {
+                assert_eq!(
+                    pending
+                        .drain_one(now, |frame, _| {
+                            written.push(frame);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    DrainStep::Written
+                );
+            }
+            assert_eq!(
+                written,
+                [
+                    key_for_display(KEYCODE_WAKE_LOCK_SCREEN, 0, false, LOCK_DISPLAY),
+                    touch(ACTION_UP, 4, 5, 100, 200),
+                    key_for_display(8, 0, false, LOCK_DISPLAY),
+                ]
+            );
+            let unexpected = |_, _| -> Result<()> { panic!("replayed a release or a stale frame") };
+            let DrainStep::WaitUntil(deadline) = pending.drain_one(now, unexpected).unwrap() else {
+                panic!("closed before flushing the final release");
+            };
+            assert!(deadline.duration_since(now) < Duration::from_secs(1));
+            assert_eq!(
+                pending.drain_one(deadline, unexpected).unwrap(),
+                DrainStep::Finished
+            );
+            pending.buffered = false;
+            assert_eq!(
+                pending.drain_one(now, unexpected).unwrap(),
+                DrainStep::Finished
+            );
+        }
+    }
+
+    #[test]
+    fn full_media_queue_can_drain_but_inactive_or_disconnected_peers_do_not_wait() {
+        let permission = ControlPermission::new(true);
+        let (tx, mut inputs) = mpsc::channel(1);
+        let enqueue = |pressed| {
+            MediaInput {
+                permit: permission.permit().unwrap(),
+                command: MediaCommand::Frame {
+                    frame: key(8, 0, pressed),
+                    locked: false,
+                },
+            }
+            .enqueue(&tx)
+        };
+        let mut pending = PendingDcWrites::default();
+        let mut written = Vec::new();
+        let unexpected = |_, _| -> Result<()> { panic!("cannot release without an active peer") };
+        let now = Instant::now();
+        enqueue(true).unwrap();
+        assert_eq!(
+            pending.drain_one(now, unexpected).unwrap(),
+            DrainStep::Finished
+        );
+        assert!(write_step(&mut pending, &mut inputs, &mut written));
+        enqueue(true).unwrap();
+        assert!(enqueue(false).is_err());
+        assert!(!inputs.try_recv().unwrap().permit.is_current());
+        assert_eq!(
+            pending
+                .drain_one(now, |frame, _| {
+                    written.push(frame);
+                    Ok(())
+                })
+                .unwrap(),
+            DrainStep::Written
+        );
+        assert_eq!(written, [key(8, 0, true), key(8, 0, false)]);
+        permission.abort();
+        assert_eq!(
+            pending.drain_one(now, unexpected).unwrap(),
+            DrainStep::Finished
+        );
+    }
+
+    #[test]
+    fn transport_failure_revokes_backlog_and_abandons_the_drain() {
+        let permission = ControlPermission::new(true);
+        let (tx, mut inputs) = mpsc::channel(2);
+        let mut pending = PendingDcWrites::default();
+        for code in [8, 29] {
+            MediaInput {
+                permit: permission.permit().unwrap(),
+                command: MediaCommand::Frame {
+                    frame: key(code, 0, true),
+                    locked: false,
+                },
+            }
+            .enqueue(&tx)
+            .unwrap();
+        }
+        let mut written = Vec::new();
+        assert!(write_step(&mut pending, &mut inputs, &mut written));
+        assert!(
+            pending
+                .write_one(&mut inputs, |_, _| bail!("channel closed"))
+                .is_err()
+        );
+        assert!(!permission.enabled());
+        permission.stop();
+        assert_eq!(
+            pending
+                .drain_one(Instant::now(), |_, _| panic!("channel closed"))
+                .unwrap(),
+            DrainStep::Finished
+        );
+        assert_eq!(written, [key(8, 0, true)]);
+    }
 
     #[test]
     fn parses_remote_media_roles_from_sdp() {

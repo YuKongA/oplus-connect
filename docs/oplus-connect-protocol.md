@@ -243,7 +243,9 @@ DBS 外层 JSON envelope 包含 `dbs_msg_topic`（`dbs_topic_name`、`dbs_topic_
 - **Panta 通道建立**：从对端 `0x0008 sub=02` 选择 `app:oshare.win.agent` 的 provider handle（`role & 3 == 0`），响应 `sub=05` 认证，打开双通道 `[104, 110]`（QoS `(5,1)/(4,1)`，列式 `0x0004 sub=01` 编码）。业务帧采用 TL-mode-2 可靠传输（回发 `BLOCK_ACK`，64 位滑窗防重放，AES-128-GCM 加密，手机上行负载支持 gzip 压缩）。
 - **手机 → PC（`file_share/receive.rs`）**：监听 `init.connected` 下发的客户端证书/私钥与 `websocket.request { method: "serverstart", ip, port }`，通过 mTLS（`rustls` + 首次证书 SHA-256 pinning）连接对端 WebSocket 控制通道（`<kind>:<id>:<taskName>?<json>`）并经 HTTPS 下载至 GUI 设置的目录（`POST /file/download_dir`），未设置时用 `OPLUS_DOWNLOAD_DIR`（默认 `~/Downloads/OPlusConnect`），文件名经路径穿越与双向控制符清理并自动去重。
 - **PC → 手机（`file_share/send.rs`）**：在 TCP `46890`（`OPLUS_FILE_PORT` 可配，冲突自动回退）监听自签名 P-256 TLS WebSocket + HTTPS 服务，仅允许已认证对端 IP 访问；普通文件以 stored ZIP 下发，文件夹以 `folder-stream` 下发，等待对端连接超时 60 s 自动失败。
-- **私有 UDS 接口**：`POST /file/send`（`device_id`、`paths`、`cleanup_after_send`）、`POST /file/cancel`（`task_id`）、`POST /file/download_dir`（`download_dir` 绝对路径或 `null` 恢复默认）、`GET /file/transfers`（返回聚合 `ready`、按设备就绪列表 `ready_device_ids`、`download_dir`、`transfers`），状态变更通过 `file_transfer_update` 事件实时广播。
+- **私有 UDS 接口**：`POST /file/send` 必须指定 `device_id`，并且只能提交 `paths`（普通文件或目录）或 `staged_images`（剪贴板图片）其中一项。守护服务在入队前接管暂存图片，不接受 `cleanup_after_send: true`。若发送结果未确认，先查传输记录，避免重复发送。
+- **接收目录**：`POST /file/download_dir` 接受 `download_dir` 绝对路径或 `null`（恢复默认）。如果服务已应用后接入的更新，迟到的旧请求返回 `409`，不会覆盖新目录。`GET /file/transfers` 返回 `ready`、`ready_device_ids`、当前生效的 `download_dir` 和 `transfers`。
+- **传输记录**：`transfers` 先列出全部进行中的任务，再按结束顺序从新到旧列出最近 50 条终态记录。入站 `id` 每次接收时独立分配，`remote_task_id` 保留对端的 `taskId`；不同设备或重试可以复用同一远端编号。`POST /file/cancel` 的 `task_id` 使用出站记录的 `id`。同一任务的快照与 `file_transfer_update` 事件共用递增的 `revision`，不能用不同任务的版本号判断先后。
 
 ---
 

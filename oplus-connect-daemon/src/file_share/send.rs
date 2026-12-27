@@ -58,31 +58,27 @@ pub struct ZipItem {
 #[derive(Clone)]
 pub struct SendFile {
     pub file_id: String,
-    pub path: PathBuf,
     pub name: String,
     pub size: u64,
     pub mime_type: String,
-    pub cleanup_after_send: bool,
     pub is_folder: bool,
     pub items: Vec<ZipItem>,
     pub folder: Vec<FolderEntry>,
 }
 
 impl SendFile {
-    pub fn file(path: PathBuf, name: String, size: u64, cleanup_after_send: bool) -> Self {
+    pub fn file(path: PathBuf, name: String, size: u64) -> Self {
         let mime_type = guess_mime(&name).to_string();
         let items = vec![ZipItem {
             zip_name: name.clone(),
-            path: path.clone(),
+            path,
             size,
         }];
         Self {
             file_id: uuid::Uuid::new_v4().to_string(),
-            path,
             name,
             size,
             mime_type,
-            cleanup_after_send,
             is_folder: false,
             items,
             folder: Vec::new(),
@@ -94,11 +90,9 @@ impl SendFile {
         let size = folder.iter().map(|e| e.size).sum();
         Ok(Self {
             file_id: uuid::Uuid::new_v4().to_string(),
-            path,
             name,
             size,
             mime_type: "application/octet-stream".to_string(),
-            cleanup_after_send: false,
             is_folder: true,
             items: Vec::new(),
             folder,
@@ -211,8 +205,10 @@ fn collect_folder(root: &Path, top: &str) -> Result<Vec<FolderEntry>, String> {
     Ok(out)
 }
 
-#[derive(Clone)]
 struct ActiveTask {
+    // Only these daemon-created links are removed when a task ends. Never unlink
+    // a pathname supplied in an IPC request, even if it passes validation.
+    staging: Option<tempfile::TempDir>,
     device_id: String,
     peer_ip: IpAddr,
     generation: u64,
@@ -308,10 +304,10 @@ pub fn detach_link(device_id: &str, generation: u64) {
 pub fn is_ready_for(device_id: Option<&str>) -> bool {
     let guard = ACTIVE_LINKS.lock().unwrap_or_else(|p| p.into_inner());
     match device_id {
-        Some(want) if !want.is_empty() => guard
+        Some(want) => guard
             .get(&want.to_ascii_lowercase())
             .is_some_and(|l| !l.win_tx.is_closed()),
-        _ => guard.values().any(|l| !l.win_tx.is_closed()),
+        None => guard.values().any(|l| !l.win_tx.is_closed()),
     }
 }
 
@@ -326,50 +322,147 @@ pub fn ready_device_ids() -> Vec<String> {
     ids
 }
 
-/// Only allows `cleanup_after_send` deletion of regular, non-symlink files owned by
-/// the current user strictly inside a private `0700` staging directory.
-fn is_safe_cleanup_target(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid takes no pointers and has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return false;
-        };
-        if !meta.file_type().is_file() || meta.uid() != uid {
-            return false;
-        }
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
-            return false;
-        };
-        if !parent_meta.file_type().is_dir()
-            || parent_meta.uid() != uid
-            || parent_meta.mode() & 0o077 != 0
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SEND_PATHS: usize = 512;
+const MAX_STAGED_TASKS: usize = 8;
+const STAGE_PREFIX: &str = ".oplus-clipboard-";
+const STAGE_SUFFIX_LEN: usize = 24;
+
+/// The GUI and daemon each own a different private directory under the same
+/// runtime root. This makes handoff independent of HTTP response delivery.
+#[cfg(unix)]
+pub fn new_clipboard_stage(root: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_SUFFIX_LEN)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+}
+
+#[cfg(unix)]
+fn private_stage(root: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.parent() == Some(root)
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(STAGE_PREFIX))
+            .is_some_and(|id| {
+                id.len() == STAGE_SUFFIX_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| {
+            m.is_dir() && m.uid() == crate::ipc::runtime::effective_uid() && m.mode() & 0o077 == 0
+        })
+}
+
+#[cfg(unix)]
+fn staged_image(path: &Path) -> Option<(&str, std::fs::Metadata)> {
+    use std::os::unix::fs::MetadataExt;
+    let name = path.file_name()?.to_str()?;
+    let (stamp, ext) = name.strip_prefix("screenshot-")?.split_once('.')?;
+    let (date, rest) = stamp.split_once('-')?;
+    let time = if let Some((time, index)) = rest.split_once('-') {
+        if index.starts_with('0')
+            || !index.bytes().all(|b| b.is_ascii_digit())
+            || !(1..MAX_SEND_PATHS).contains(&index.parse::<usize>().ok()?)
         {
-            return false;
+            return None;
         }
-        let Ok(canon_parent) = std::fs::canonicalize(parent) else {
-            return false;
-        };
-        let mut allowed_dirs = Vec::new();
-        if let Some(runtime_dir) = crate::ipc::runtime::default_runtime_dir() {
-            allowed_dirs.push(runtime_dir);
-        }
-        allowed_dirs.push(std::env::temp_dir().join(format!("oplus-connect-clipboard-{uid}")));
-        allowed_dirs
-            .into_iter()
-            .filter_map(|dir| std::fs::canonicalize(dir).ok())
-            .any(|allowed| canon_parent == allowed)
-    }
-    #[cfg(not(unix))]
+        time
+    } else {
+        rest
+    };
+    if !matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp")
+        || date.len() != 8
+        || time.len() != 6
+        || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
     {
-        let _ = path;
-        false
+        return None;
     }
+    let m = std::fs::symlink_metadata(path).ok()?;
+    (m.is_file() && m.uid() == crate::ipc::runtime::effective_uid() && m.mode() & 0o077 == 0)
+        .then_some((name, m))
+}
+
+/// Recover only our own abandoned stage entries after a process crash. Active
+/// transfers have a much shorter, bounded lease; unknown entries are untouched.
+#[cfg(unix)]
+pub(crate) fn reap_clipboard_stages(root: &Path, now: std::time::SystemTime) {
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in dirs.flatten() {
+        let dir = entry.path();
+        if !private_stage(root, &dir)
+            || !entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| {
+                    now.duration_since(modified)
+                        .is_ok_and(|age| age >= Duration::from_secs(24 * 3600))
+                })
+        {
+            continue;
+        }
+        // Do not rely on wall time alone: a clock adjustment or resume from
+        // suspend must not remove the links of an accepted transfer.
+        if queue().tasks.values().any(|task| {
+            task.staging
+                .as_ref()
+                .is_some_and(|stage| stage.path() == dir)
+        }) {
+            continue;
+        }
+        if let Ok(files) = std::fs::read_dir(&dir) {
+            for file in files.flatten() {
+                let path = file.path();
+                if staged_image(&path).is_some() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Hard links preserve the exact staged bytes without copying the batch or
+/// reserving up to 512 descriptors while we wait for the phone. On any failure,
+/// dropping the private directory rolls back all links created so far.
+#[cfg(unix)]
+fn adopt_images(
+    root: &Path,
+    paths: &[PathBuf],
+) -> Result<(Vec<SendFile>, tempfile::TempDir), String> {
+    use std::os::unix::fs::MetadataExt;
+    const INVALID: &str = "Invalid clipboard image batch";
+    let source = paths.first().and_then(|p| p.parent()).ok_or(INVALID)?;
+    if paths.len() > MAX_SEND_PATHS || !private_stage(root, source) {
+        return Err(INVALID.into());
+    }
+    let stage = new_clipboard_stage(root).map_err(|e| e.to_string())?;
+    let mut remaining = MAX_CLIPBOARD_BYTES as u64;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.parent() != Some(source) {
+            return Err(INVALID.into());
+        }
+        let (name, original) = staged_image(path).ok_or(INVALID)?;
+        if original.nlink() != 1 || original.len() == 0 || original.len() > remaining {
+            return Err(INVALID.into());
+        }
+        let target = stage.path().join(name);
+        std::fs::hard_link(path, &target).map_err(|e| e.to_string())?;
+        let (_, linked) = staged_image(&target).ok_or(INVALID)?;
+        if (linked.dev(), linked.ino(), linked.len())
+            != (original.dev(), original.ino(), original.len())
+        {
+            return Err(INVALID.into());
+        }
+        remaining -= linked.len();
+        files.push(SendFile::file(target, name.into(), linked.len()));
+    }
+    Ok((files, stage))
 }
 
 /// Ensures the persistent TLS file server is running and returns its listening port.
@@ -460,12 +553,15 @@ pub async fn queue_paths(
     registry: Arc<FileShareRegistry>,
     device_id: Option<&str>,
     paths: &[PathBuf],
-    cleanup_after_send: bool,
+    staged_images: bool,
 ) -> Result<String, String> {
+    if staged_images && device_id.is_none() || device_id.is_some_and(|id| id.trim().is_empty()) {
+        return Err("A file transfer recipient is required".into());
+    }
     let port = ensure_server_started().await?;
     let (active_device_id, peer_ip, local_ip, generation, win_tx) = {
         let guard = ACTIVE_LINKS.lock().unwrap_or_else(|p| p.into_inner());
-        let link = if let Some(want) = device_id.filter(|s| !s.is_empty()) {
+        let link = if let Some(want) = device_id {
             match guard
                 .get(&want.to_ascii_lowercase())
                 .filter(|l| !l.win_tx.is_closed())
@@ -497,39 +593,19 @@ pub async fn queue_paths(
         )
     };
 
-    let mut files = Vec::new();
-    for path in paths {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return Err(format!(
-                "Cannot send path without a filename: {}",
-                path.display()
-            ));
+    let (files, staging) = if staged_images {
+        #[cfg(unix)]
+        {
+            let root =
+                crate::ipc::runtime::default_runtime_dir().ok_or("No IPC runtime directory")?;
+            let (files, stage) = adopt_images(&root, paths)?;
+            (files, Some(stage))
         }
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("Cannot read \"{}\": {e}", path.display()))?;
-        if meta.is_dir() {
-            files.push(SendFile::folder(path.clone(), name)?);
-        } else if meta.is_file() {
-            if meta.len() > MAX_FILE_SIZE {
-                return Err(format!("\"{name}\" exceeds the 4 GiB transfer limit"));
-            }
-            if cleanup_after_send && !is_safe_cleanup_target(path) {
-                return Err("cleanup_after_send is only permitted for private staged files".into());
-            }
-            files.push(SendFile::file(
-                path.clone(),
-                name,
-                meta.len(),
-                cleanup_after_send,
-            ));
-        } else {
-            return Err(format!("\"{name}\" is not a regular file or folder"));
-        }
-    }
+        #[cfg(not(unix))]
+        return Err("Clipboard image staging requires Unix".into());
+    } else {
+        (collect_paths(paths)?, None)
+    };
     if files.is_empty() {
         return Err("No files selected".into());
     }
@@ -539,10 +615,25 @@ pub async fn queue_paths(
     let task_id = (u64::from_be_bytes(rand_bytes) >> 1).to_string();
 
     {
+        // Synchronize admission with detach_link, including a disconnect or
+        // replacement while the selected paths were being prepared.
+        let links = ACTIVE_LINKS.lock().unwrap_or_else(|p| p.into_inner());
+        if !links
+            .get(&active_device_id.to_ascii_lowercase())
+            .is_some_and(|link| link.generation == generation && !link.win_tx.is_closed())
+        {
+            return Err("Phone disconnected before transfer could start".into());
+        }
         let mut q = queue();
+        if staged_images
+            && q.tasks.values().filter(|t| t.staging.is_some()).count() >= MAX_STAGED_TASKS
+        {
+            return Err("Too many pending clipboard transfers".into());
+        }
         q.tasks.insert(
             task_id.clone(),
             ActiveTask {
+                staging,
                 device_id: active_device_id.clone(),
                 peer_ip,
                 generation,
@@ -589,9 +680,51 @@ pub async fn queue_paths(
                     "Phone did not connect to file transfer port {port} within 60 s (check firewall)"
                 )),
             );
+        } else if staged_images && queue().tasks.contains_key(&watchdog_task_id) {
+            // A phone can claim the task but never answer the offer or finish
+            // the download. Don't leave clipboard data on disk indefinitely.
+            tokio::time::sleep(Duration::from_secs(59 * 60)).await;
+            let cancel = queue().cancels.get(&watchdog_task_id).cloned();
+            if let Some(cancel) = cancel {
+                cancel.notify_one();
+                finish_task(
+                    &watchdog_task_id,
+                    "failed",
+                    Some("Clipboard transfer expired".into()),
+                );
+            }
         }
     });
     Ok(task_id)
+}
+
+fn collect_paths(paths: &[PathBuf]) -> Result<Vec<SendFile>, String> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!(
+                "Cannot send path without a filename: {}",
+                path.display()
+            ));
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("Cannot read \"{}\": {e}", path.display()))?;
+        if meta.is_dir() {
+            files.push(SendFile::folder(path.clone(), name)?);
+        } else if meta.is_file() {
+            if meta.len() > MAX_FILE_SIZE {
+                return Err(format!("\"{name}\" exceeds the 4 GiB transfer limit"));
+            }
+            files.push(SendFile::file(path.clone(), name, meta.len()));
+        } else {
+            return Err(format!("\"{name}\" is not a regular file or folder"));
+        }
+    }
+    Ok(files)
 }
 
 pub fn cancel_task(task_id: &str) -> Result<(), String> {
@@ -628,9 +761,15 @@ fn emit_task(task_id: &str, state: &str, error: Option<String>) {
         );
         rec.transferred_bytes = served.min(total);
         rec.error = error;
+        // Commit while the task is still in the queue. Otherwise a preempted
+        // progress thread can recreate a finished task after history eviction.
+        // Never invoke an external broadcaster under the queue lock.
+        if !task.registry.commit_transfer(&mut rec) {
+            return;
+        }
         (Arc::clone(&task.registry), rec)
     };
-    snapshot.0.record_update(snapshot.1);
+    snapshot.0.broadcast_transfer(snapshot.1);
 }
 
 fn finish_task(task_id: &str, final_state: &str, error: Option<String>) {
@@ -643,13 +782,8 @@ fn finish_task(task_id: &str, final_state: &str, error: Option<String>) {
         q.messages.retain(|_, (t, _)| t != task_id);
         q.tasks.remove(task_id)
     };
-    if let Some(task) = task {
-        for file in task.files.into_iter().filter(|f| f.cleanup_after_send) {
-            if is_safe_cleanup_target(&file.path) {
-                let _ = std::fs::remove_file(&file.path);
-            }
-        }
-    }
+    // Drop the staging directory outside the queue lock.
+    drop(task);
 }
 
 async fn handle_connection(
@@ -1351,7 +1485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("screenshot.png");
         std::fs::write(&src, b"fake png bytes").unwrap();
-        let sf = SendFile::file(src, "screenshot.png".into(), 14, false);
+        let sf = SendFile::file(src, "screenshot.png".into(), 14);
         assert_eq!(sf.mime_type, "image/png");
         let zp = dir.path().join("out.zip");
         std::fs::write(&zp, build_zip_bytes(&sf)).unwrap();
@@ -1416,39 +1550,71 @@ mod tests {
         assert_eq!(query_param("/download?taskId=12", "fileId"), None);
     }
 
+    #[cfg(unix)]
+    fn staged_file(dir: &Path, index: usize) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("screenshot-20260203-010203-{index}.png"));
+        std::fs::write(&path, b"original image").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn cleanup_target_rejects_arbitrary_files_and_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let regular = dir.path().join("user-file.png");
-        std::fs::write(&regular, b"important").unwrap();
-        assert!(!is_safe_cleanup_target(&regular));
+    fn lost_response_does_not_remove_adopted_images() {
+        let root = tempfile::tempdir().unwrap();
+        let gui = new_clipboard_stage(root.path()).unwrap();
+        let image = staged_file(gui.path(), 1);
+        let (files, daemon) = adopt_images(root.path(), std::slice::from_ref(&image)).unwrap();
+        drop(gui);
+        assert!(!image.exists());
+        let adopted = &files[0].items[0].path;
+        assert_eq!(std::fs::read(adopted).unwrap(), b"original image");
+        drop(daemon);
+        assert!(!adopted.exists());
+    }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            // SAFETY: geteuid has no preconditions.
-            let uid = unsafe { libc::geteuid() };
-            let staging = std::env::temp_dir().join(format!("oplus-connect-clipboard-{uid}"));
-            let _ = std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&staging);
-            let staged = staging.join(format!("test-staged-{}.png", uuid::Uuid::new_v4().simple()));
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staged)
-                .unwrap();
-            assert!(is_safe_cleanup_target(&staged));
-
-            let link = staging.join(format!("test-link-{}.png", uuid::Uuid::new_v4().simple()));
-            std::os::unix::fs::symlink(&regular, &link).unwrap();
-            assert!(!is_safe_cleanup_target(&link));
-
-            let _ = std::fs::remove_file(&link);
-            let _ = std::fs::remove_file(&staged);
+    #[cfg(unix)]
+    #[test]
+    fn failed_adoption_rolls_back_only_its_own_links() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let gui = new_clipboard_stage(root.path()).unwrap();
+        let first = staged_file(gui.path(), 1);
+        let ordinary = staged_file(root.path(), 2);
+        let link = gui.path().join("screenshot-20260203-010203-3.png");
+        std::os::unix::fs::symlink(&ordinary, &link).unwrap();
+        for bad in [&ordinary, &link, &first] {
+            assert!(adopt_images(root.path(), &[first.clone(), bad.clone()]).is_err());
+            assert_eq!(first.metadata().unwrap().nlink(), 1);
         }
+        assert!(adopt_images(root.path(), std::slice::from_ref(&ordinary)).is_err());
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"original image");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_cleanup_skips_recent_stages_and_unrelated_entries() {
+        use std::time::SystemTime;
+        let root = tempfile::tempdir().unwrap();
+        let gui = new_clipboard_stage(root.path()).unwrap();
+        let image = staged_file(gui.path(), 1);
+        let ordinary = staged_file(root.path(), 2);
+        let unrelated = gui.path().join("screenshot-123456789012345.png");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        std::fs::set_permissions(&unrelated, image.metadata().unwrap().permissions()).unwrap();
+        let link = gui.path().join("screenshot-20260203-010203-3.png");
+        std::os::unix::fs::symlink(&ordinary, &link).unwrap();
+        let now = SystemTime::now();
+        reap_clipboard_stages(root.path(), now);
+        assert!(image.exists());
+        reap_clipboard_stages(root.path(), now + Duration::from_secs(25 * 3600));
+        assert!(!image.exists());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(ordinary).unwrap(), b"original image");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
     }
 
     #[test]
@@ -1465,6 +1631,7 @@ mod tests {
 
         attach_link(101, dev_a.clone(), ip_a, local, tx_a1);
         attach_link(102, dev_b.clone(), ip_b, local, tx_b1);
+        assert!(!is_ready_for(Some("")));
         assert!(is_ready_for(Some(&dev_a)));
         assert!(is_ready_for(Some(&dev_b)));
 

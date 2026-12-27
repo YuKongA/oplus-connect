@@ -3,6 +3,7 @@ use crate::cast_media::VideoFrame;
 use crate::cast_session::InputSender;
 use crate::i18n::Locale;
 use crate::theme::ThemePalette;
+use crate::views::components::ControlExt;
 use crate::views::components::WindowDragExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 /// Height of the floating cast window's top toolbar (logical px).
 pub const CAST_TOP_BAR_HEIGHT: f32 = 38.0;
+const CAST_TOOL_SIZE: f32 = 24.0;
 /// Horizontal bezel margin around the rounded phone screen (logical px).
 pub const CAST_BEZEL_PAD_X: f32 = 2.0;
 /// Normal desktop window corner radius when chrome is expanded (logical px).
@@ -86,6 +88,7 @@ struct ChromeSpring {
     vel: f32,
     hovering_chrome: bool,
     pressed_chrome: bool,
+    keyboard_focus: bool,
     visible_until: Instant,
     last_tick: Instant,
 }
@@ -97,13 +100,17 @@ impl ChromeSpring {
             vel: 0.0,
             hovering_chrome: false,
             pressed_chrome: false,
+            keyboard_focus: false,
             visible_until: now + CHROME_INITIAL_HOLD,
             last_tick: now,
         }
     }
 
     fn should_show(&self, now: Instant) -> bool {
-        self.hovering_chrome || self.pressed_chrome || now < self.visible_until
+        self.keyboard_focus
+            || self.hovering_chrome
+            || self.pressed_chrome
+            || now < self.visible_until
     }
 
     fn target(&self, now: Instant) -> f32 {
@@ -116,7 +123,7 @@ impl ChromeSpring {
     }
 
     fn pending_hold_duration(&self, now: Instant) -> Option<Duration> {
-        if self.hovering_chrome || self.pressed_chrome {
+        if self.keyboard_focus || self.hovering_chrome || self.pressed_chrome {
             return None;
         }
         self.visible_until.checked_duration_since(now)
@@ -540,8 +547,7 @@ pub struct CastWindow {
     frame: Option<Arc<RenderImage>>,
     corner_mask: Option<SmoothCornerMask>,
     size: (u32, u32),
-    input: Option<InputSender>,
-    input_enabled: bool,
+    input: InputSender,
     #[cfg(target_os = "macos")]
     pinned: bool,
     chrome: ChromeSpring,
@@ -558,6 +564,9 @@ pub struct CastWindow {
     last_macos_shadow_expanded: Option<bool>,
     title_locale: Option<Locale>,
     focus: FocusHandle,
+    input_focus: FocusHandle,
+    // Pin on macOS, Close on Linux: always available even with input disabled.
+    window_tool_focus: FocusHandle,
     pressed: bool,
     // Throttle motion only; a release must never be dropped.
     last_pointer: Option<(u8, i32, i32, Instant)>,
@@ -569,14 +578,13 @@ pub struct CastWindow {
 }
 
 impl CastWindow {
-    pub fn new(input: Option<InputSender>, cx: &mut Context<Self>) -> Self {
+    pub fn new(input: InputSender, cx: &mut Context<Self>) -> Self {
         let now = Instant::now();
         let mut this = Self {
             frame: None,
             corner_mask: None,
             size: (720, 1560),
             input,
-            input_enabled: crate::cast_settings::input(),
             #[cfg(target_os = "macos")]
             pinned: false,
             chrome: ChromeSpring::new(now),
@@ -593,6 +601,8 @@ impl CastWindow {
             last_macos_shadow_expanded: None,
             title_locale: None,
             focus: cx.focus_handle(),
+            input_focus: cx.focus_handle().tab_stop(true),
+            window_tool_focus: cx.focus_handle().tab_stop(true),
             pressed: false,
             last_pointer: None,
             release_at: None,
@@ -606,11 +616,22 @@ impl CastWindow {
         this
     }
 
-    pub fn set_input_enabled(&mut self, enabled: bool) {
-        if !enabled {
-            self.release_input();
+    pub(crate) fn set_input_preference(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        self.input.set_preference(allowed);
+        if !allowed {
+            self.clear_revoked_input();
         }
-        self.input_enabled = enabled;
+        cx.notify();
+    }
+
+    // The media worker knows which downs made it onto the wire. Don't fill a
+    // backlogged (possibly full) UI queue with releases for a revoked epoch.
+    fn clear_revoked_input(&mut self) {
+        self.wheel.release();
+        self.keyboard = cast_input::KeyboardState::default();
+        self.pressed = false;
+        self.last_pointer = None;
+        self.release_at = None;
     }
 
     pub fn release_input(&mut self) {
@@ -621,13 +642,52 @@ impl CastWindow {
                 self.send_pointer(cast_input::ACTION_UP, x, y);
             }
         }
-        let input = self.input.as_ref();
+        let input = &self.input;
         self.keyboard.release(|frame| {
-            if let Some(input) = input {
-                let _ = input.send(frame);
-            }
+            let _ = input.send(frame);
         });
         self.last_pointer = None;
+    }
+
+    fn focus_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.chrome.keyboard_focus {
+            self.chrome.keyboard_focus = false;
+            self.chrome.visible_until = Instant::now() + CHROME_LEAVE_BAR_HOLD;
+            self.sync_chrome_state(cx);
+            cx.notify();
+        }
+    }
+
+    // This transparent window intentionally has no kit Root. Reserve F6 for
+    // local controls; only intercept Tab and Escape once focus has left video.
+    fn toolbar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let local = self.chrome.keyboard_focus;
+        match event.keystroke.key.as_str() {
+            "f6" if event.is_held => {}
+            "f6" if !local => {
+                self.release_input();
+                // A hidden toolbar isn't in the previous frame's tab map. Reveal
+                // it immediately and focus a stable handle on the first paint.
+                self.chrome.keyboard_focus = true;
+                self.chrome.pos = 1.0;
+                self.chrome.vel = 0.0;
+                self.sync_chrome_state(cx);
+                let first = if self.input.allowed() {
+                    &self.input_focus
+                } else {
+                    &self.window_tool_focus
+                };
+                window.focus(first, cx);
+                cx.notify();
+            }
+            "f6" | "escape" if local => self.focus_video(window, cx),
+            "tab" if local && event.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" if local => window.focus_next(cx),
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     fn handle_chrome_pointer_move(
@@ -704,7 +764,8 @@ impl CastWindow {
     }
 
     fn queue_scroll(&mut self, lines: f32, point: (i32, i32), cx: &mut Context<Self>) {
-        let Some(input) = self.input.as_ref().filter(|input| !input.is_closed()) else {
+        let input = &self.input;
+        if !input.enabled() || input.is_closed() {
             return;
         };
         self.wheel.accumulate(lines, point, self.size);
@@ -738,7 +799,7 @@ impl CastWindow {
     }
 
     fn key_changed(&mut self, event: &Keystroke, pressed: bool) {
-        if !self.input_enabled {
+        if !self.input.enabled() {
             return;
         }
         let meta = cast_input::meta_state(
@@ -746,15 +807,13 @@ impl CastWindow {
             event.modifiers.control,
             event.modifiers.alt,
         );
-        let input = self.input.as_ref();
+        let input = &self.input;
         self.keyboard.key_changed(
             cast_input::android_keycode(&event.key),
             meta,
             pressed,
             |frame| {
-                if let Some(input) = input {
-                    let _ = input.send(frame);
-                }
+                let _ = input.send(frame);
             },
         );
     }
@@ -787,9 +846,7 @@ impl CastWindow {
     }
 
     fn send(&self, frame: InputFrame) {
-        if let Some(input) = &self.input {
-            let _ = input.send(frame);
-        }
+        let _ = self.input.send(frame);
     }
 
     /// Exact logical `(left, top, video_w, video_h)` of the rounded phone screen
@@ -827,7 +884,7 @@ impl CastWindow {
 
     /// Press and release once with an Android navigation keycode.
     fn send_nav_key(&self, keycode: u8) {
-        let Some(input) = &self.input else { return };
+        let input = &self.input;
         let _ = input.send(cast_input::key(keycode.into(), 0, true));
         let _ = input.send(cast_input::key(keycode.into(), 0, false));
     }
@@ -838,40 +895,44 @@ impl CastWindow {
         stop_propagation: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        el.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                if stop_propagation {
-                    cx.stop_propagation();
-                }
-                if this.chrome.is_interactive() {
-                    this.set_chrome_pressed(true, cx);
-                }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.set_chrome_pressed(false, cx);
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.set_chrome_pressed(false, cx);
-            }),
-        )
+        // Clicks (especially Android navigation) must not move keyboard
+        // focus away from the video. Keyboard activation still uses GPUI.
+        el.capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if stop_propagation {
+                        cx.stop_propagation();
+                    }
+                    if this.chrome.is_interactive() {
+                        this.set_chrome_pressed(true, cx);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.set_chrome_pressed(false, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.set_chrome_pressed(false, cx);
+                }),
+            )
     }
 
     fn tool_circle_button(
         id: &'static str,
         active: bool,
         interactive: bool,
-        tooltip_label: &'static str,
+        tooltip: (&'static str, Option<&'static str>),
         palette: ThemePalette,
         icon: AnyElement,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let (tooltip_label, hint) = tooltip;
         let bg = if active {
             palette.accent_bg
         } else {
@@ -885,7 +946,7 @@ impl CastWindow {
         Self::bind_chrome_press(
             div()
                 .id(id)
-                .size(px(24.0))
+                .size(px(CAST_TOOL_SIZE))
                 .rounded_full()
                 .bg(bg)
                 .when(interactive, |el| {
@@ -894,10 +955,13 @@ impl CastWindow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .aria_label(tooltip_label)
+                .control(tooltip_label, interactive, palette)
                 .tooltip(move |window, cx| {
-                    crate::theme::Theme::apply_ui_font(Tooltip::new(tooltip_label), cx)
-                        .build(window, cx)
+                    let tooltip = match hint {
+                        Some(hint) => Tooltip::new(format!("{tooltip_label}\n{hint}")),
+                        None => Tooltip::new(tooltip_label),
+                    };
+                    crate::theme::Theme::apply_ui_font(tooltip, cx).build(window, cx)
                 }),
             true,
             cx,
@@ -913,20 +977,22 @@ impl CastWindow {
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let input_tip = locale.text(if self.input_enabled {
+        let input_tip = locale.text(if !self.input.allowed() {
+            "cast.input_disabled"
+        } else if self.input.enabled() {
             "cast.input_on"
         } else {
             "cast.input_off"
         });
         let input_btn = Self::tool_circle_button(
             "cast-tool-input",
-            self.input_enabled,
-            interactive,
-            input_tip,
+            self.input.enabled(),
+            interactive && self.input.allowed(),
+            (input_tip, Some(locale.text("cast.keyboard_hint"))),
             palette,
             Icon::new(IconName::Keyboard)
                 .size(px(13.0))
-                .text_color(if self.input_enabled {
+                .text_color(if self.input.enabled() {
                     palette.accent
                 } else {
                     palette.text_secondary
@@ -934,11 +1000,17 @@ impl CastWindow {
                 .into_any_element(),
             cx,
         )
+        .when(interactive && self.input.allowed(), |el| {
+            el.track_focus(&self.input_focus)
+        })
         .on_click(cx.listener(|this, _, _, cx| {
-            if !this.chrome.is_interactive() {
+            if !this.chrome.is_interactive() || !this.input.allowed() {
                 return;
             }
-            this.set_input_enabled(!this.input_enabled);
+            this.input.toggle_pause();
+            if !this.input.enabled() {
+                this.clear_revoked_input();
+            }
             cx.notify();
         }));
 
@@ -954,7 +1026,7 @@ impl CastWindow {
                     "cast-tool-pin",
                     self.pinned,
                     interactive,
-                    pin_tip,
+                    (pin_tip, None),
                     palette,
                     Icon::default()
                         .data(PIN_GLYPH)
@@ -967,6 +1039,7 @@ impl CastWindow {
                         .into_any_element(),
                     cx,
                 )
+                .when(interactive, |el| el.track_focus(&self.window_tool_focus))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.chrome.is_interactive() {
                         return;
@@ -983,7 +1056,9 @@ impl CastWindow {
             Self::bind_chrome_press(
                 div()
                     .id("cast-win-close")
-                    .size(px(24.0))
+                    .control(locale.text("window.close"), interactive, palette)
+                    .when(interactive, |el| el.track_focus(&self.window_tool_focus))
+                    .size(px(CAST_TOOL_SIZE))
                     .rounded_full()
                     .bg(palette.subtle_btn_bg)
                     .when(interactive, |el| {
@@ -999,6 +1074,7 @@ impl CastWindow {
             )
             .on_click(cx.listener(|this, _, window, _| {
                 if this.chrome.is_interactive() {
+                    this.input.stop();
                     window.remove_window();
                 }
             }))
@@ -1012,7 +1088,11 @@ impl CastWindow {
             .h(px(CAST_TOP_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .px(px(10.0))
+            .px(px(if cfg!(target_os = "macos") {
+                10.
+            } else {
+                (CAST_TOP_BAR_HEIGHT - CAST_TOOL_SIZE) / 2.
+            }))
             .flex()
             .items_center()
             .justify_between()
@@ -1056,7 +1136,7 @@ impl CastWindow {
                     .items_center()
                     .justify_center()
                     .when(interactive, |el| el.cursor_pointer())
-                    .aria_label(label)
+                    .control(label, interactive, palette)
                     .tooltip(move |window, cx| {
                         crate::theme::Theme::apply_ui_font(Tooltip::new(label), cx)
                             .build(window, cx)
@@ -1065,7 +1145,7 @@ impl CastWindow {
                 cx,
             )
             .on_click(cx.listener(move |this, _, _, _| {
-                if this.chrome.is_interactive() {
+                if this.chrome.is_interactive() && this.input.enabled() {
                     this.send_nav_key(keycode);
                 }
             }))
@@ -1160,7 +1240,9 @@ impl CastWindow {
 
 impl Drop for CastWindow {
     fn drop(&mut self) {
-        self.release_input();
+        // Native close can precede the root's deferred close notification.
+        // The media worker, not this window's queue, owns final releases.
+        self.input.stop();
     }
 }
 
@@ -1174,6 +1256,12 @@ impl Render for CastWindow {
             self.title_locale = Some(locale);
         }
         if self.subscriptions.is_empty() {
+            window.focus(&self.focus, cx);
+            self.subscriptions
+                .push(cx.on_focus_lost(window, |this, window, cx| {
+                    // For example, settings disabled the focused nav button.
+                    this.focus_video(window, cx);
+                }));
             self.subscriptions
                 .push(cx.on_blur(&self.focus, window, |this, _, cx| {
                     this.release_input();
@@ -1197,7 +1285,15 @@ impl Render for CastWindow {
         // (120Hz on ProMotion / 60Hz on standard displays) via request_animation_frame.
         let now = Instant::now();
         if self.chrome_animating || self.chrome.needs_animation(now) {
-            match self.chrome.step(now) {
+            let step = if cx.reduce_motion() {
+                self.chrome.pos = self.chrome.target(now);
+                self.chrome.vel = 0.0;
+                self.chrome.last_tick = now;
+                SpringStep::Settled
+            } else {
+                self.chrome.step(now)
+            };
+            match step {
                 SpringStep::Animating => {
                     self.chrome_animating = true;
                     window.request_animation_frame();
@@ -1279,11 +1375,14 @@ impl Render for CastWindow {
             .w(px(video_w))
             .h(px(video_h))
             .track_focus(&self.focus)
+            .aria_label(locale.text("cast.title"))
+            .aria_description(locale.text("cast.keyboard_hint"))
+            .aria_keyshortcuts("F6")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus, cx);
-                    if !this.input_enabled || this.pressed {
+                    this.focus_video(window, cx);
+                    if !this.input.enabled() || this.pressed {
                         return;
                     }
                     this.pressed = true;
@@ -1305,7 +1404,7 @@ impl Render for CastWindow {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _cx| {
-                if !this.input_enabled {
+                if !this.input.enabled() {
                     return;
                 }
                 let (x, y) = this.phone_point(event.position, window);
@@ -1334,7 +1433,7 @@ impl Render for CastWindow {
                 }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                if !this.input_enabled {
+                if !this.input.enabled() {
                     return;
                 }
                 // Three desktop lines make one phone scroll unit.
@@ -1352,11 +1451,13 @@ impl Render for CastWindow {
                 this.key_changed(&event.keystroke, true);
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, _cx| {
-                this.key_changed(&event.keystroke, false);
+                if event.keystroke.key != "f6" {
+                    this.key_changed(&event.keystroke, false);
+                }
             }))
             .on_modifiers_changed(cx.listener(
                 |this, event: &ModifiersChangedEvent, _window, _cx| {
-                    if !this.input_enabled {
+                    if !this.input.enabled() {
                         return;
                     }
                     let meta = cast_input::meta_state(
@@ -1364,11 +1465,9 @@ impl Render for CastWindow {
                         event.modifiers.control,
                         event.modifiers.alt,
                     );
-                    let input = this.input.as_ref();
+                    let input = &this.input;
                     this.keyboard.modifiers_changed(meta, |frame| {
-                        if let Some(input) = input {
-                            let _ = input.send(frame);
-                        }
+                        let _ = input.send(frame);
                     });
                 },
             ))
@@ -1411,9 +1510,14 @@ impl Render for CastWindow {
                     Some((1.0, shell_border.opacity(shell_alpha))),
                 ))
                 .child(self.top_bar(locale, palette, controls_alpha, interactive, cx))
-                .child(self.nav_bar(locale, palette, controls_alpha, interactive, cx))
+                .child(self.nav_bar(
+                    locale,
+                    palette,
+                    controls_alpha,
+                    interactive && self.input.enabled(),
+                    cx,
+                ))
         });
-
         let stage = div()
             .id("cast-stage")
             .relative()
@@ -1432,6 +1536,7 @@ impl Render for CastWindow {
                 .justify_center(),
             cx,
         )
+        .capture_key_down(cx.listener(Self::toolbar_key))
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
             this.handle_chrome_pointer_move(event.position, window, cx);
         }))
@@ -1522,6 +1627,74 @@ mod tests {
         build_smooth_corner_path, cast_input, is_pointer_in_chrome_edge, point, px,
         screen_corner_radius, shell_corner_radius, size,
     };
+
+    #[test]
+    fn cast_focus_routes_remote_tab_and_keeps_local_navigation_on_the_toolbar() {
+        use super::{CastWindow, InputSender};
+        use gpui_kit::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let (input, mut rx) = InputSender::channel(true, cancel);
+        let mut app = TestAppContext::single();
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            crate::i18n::init_with_preference(Default::default(), cx);
+            crate::theme::Theme::init_with_mode(Default::default(), cx);
+            cx.set_reduce_motion(true);
+        });
+        let handle = app.open_window(size(px(364.), px(862.)), |_, cx| {
+            let mut view = CastWindow::new(input.clone(), cx);
+            view.chrome.visible_until = Instant::now();
+            view
+        });
+        let view = handle.root(&mut app).unwrap();
+        let mut ui = VisualTestContext::from_window(handle.into(), &app);
+        ui.run_until_parked();
+        let key = |ui: &mut VisualTestContext, name: &'static str| {
+            ui.simulate_keystrokes(name);
+            ui.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(name).unwrap(),
+            });
+        };
+        let mut assert_remote_key = |code| {
+            for pressed in [true, false] {
+                assert_eq!(rx.try_recv().unwrap().1, cast_input::key(code, 0, pressed));
+            }
+        };
+        ui.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert!(!view.chrome.is_interactive());
+        });
+        key(&mut ui, "tab");
+        assert_remote_key(61);
+        key(&mut ui, "f6");
+        ui.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.input_focus.is_focused(window));
+            assert!(
+                view.chrome
+                    .should_show(Instant::now() + Duration::from_secs(10))
+            );
+        });
+        key(&mut ui, "tab");
+        ui.update(|window, cx| assert!(!view.read(cx).input_focus.is_focused(window)));
+        key(&mut ui, "shift-tab");
+        key(&mut ui, "enter");
+        assert!(!input.enabled());
+        key(&mut ui, "space");
+        assert!(input.enabled());
+        key(&mut ui, "escape");
+        ui.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
+        ui.simulate_click(point(px(182.), px(840.)), Modifiers::default());
+        assert_remote_key(cast_input::KEYCODE_HOME.into());
+        key(&mut ui, "tab");
+        assert_remote_key(61);
+        key(&mut ui, "f6");
+        key(&mut ui, "f6");
+        ui.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn chrome_edge_trigger_ignores_middle_of_phone_screen() {

@@ -6,17 +6,20 @@ use crate::kms_session::{KmsPhase, KmsViewState};
 use crate::state::*;
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_LG, FONT_TITLE, FONT_XS, PageLayout, RADIUS_CARD_SM,
-    RADIUS_DIALOG, ui_icon_button,
+    ControlExt, DIALOG_INSET_PX, DIALOG_WIDTH_PX, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_LG,
+    FONT_TITLE, FONT_XS, PageLayout, RADIUS_CARD_SM, RADIUS_DIALOG, UiButtonSize, UiButtonVariant,
+    dialog_bg, ui_button, ui_icon_button,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 const PAGE_SIZE: usize = 4;
 const NODE_WIDTH: f32 = 224.0;
+const PEER_INSET: f32 = 0.19;
+const TOOLBAR_PADDING: f32 = 6.0;
 const HOST_DIAMETER: f32 = 152.0;
 const SCAN_FAB_HOVER_KEY: &str = "hover:scan-fab";
 
@@ -46,10 +49,10 @@ impl DeviceDetailView {
         let layout = PageLayout::for_records(window, cx);
         let hub_devices = state.hub_devices();
         let empty = hub_devices.is_empty();
-        let selected_idx = Self::resolve_selected_index(state, &hub_devices);
+        let selected_idx = state.selected_hub_index();
 
         let pager =
-            selected_idx.and_then(|idx| Self::render_pager(&hub_devices, idx, locale, palette, cx));
+            selected_idx.and_then(|idx| Self::render_pager(hub_devices, idx, locale, palette, cx));
 
         let tools = div().when_some(pager, |row, pager| {
             row.child(PageLayout::actions().ml_auto().child(pager))
@@ -67,10 +70,11 @@ impl DeviceDetailView {
                     .items_center()
                     .child(Self::render_hub(
                         state,
-                        &hub_devices,
+                        hub_devices,
                         kms,
                         expand_cast,
                         selected_idx,
+                        layout.content_width,
                         locale,
                         palette,
                         cx,
@@ -148,6 +152,7 @@ impl DeviceDetailView {
 
         div()
             .id("devices-scan-fab")
+            .control(label.clone(), !refreshing, palette)
             .occlude()
             .absolute()
             .right(px(20.0))
@@ -206,20 +211,6 @@ impl DeviceDetailView {
                     .size(px(17.0))
                     .text_color(icon_color),
             )
-    }
-
-    fn resolve_selected_index(state: &AppState, devices: &[HubDevice]) -> Option<usize> {
-        if let Some(selected_id) = state.selected_device_id.as_deref()
-            && let Some(idx) = devices
-                .iter()
-                .position(|d| d.device.device_id.eq_ignore_ascii_case(selected_id))
-        {
-            return Some(idx);
-        }
-        devices
-            .iter()
-            .position(|d| d.device.is_connected)
-            .or_else(|| (!devices.is_empty()).then_some(0))
     }
 
     fn render_pager(
@@ -292,7 +283,11 @@ impl DeviceDetailView {
             (_, 0 | 1) => (0.20, false),
             _ => (0.66, true),
         };
-        let x = if slot.is_multiple_of(2) { 0.19 } else { 0.81 };
+        let x = if slot.is_multiple_of(2) {
+            PEER_INSET
+        } else {
+            1.0 - PEER_INSET
+        };
         (x, y, above)
     }
 
@@ -303,6 +298,7 @@ impl DeviceDetailView {
         kms: &KmsViewState,
         expand_cast: &ExpandCastViewState,
         selected_idx: Option<usize>,
+        content_width: f32,
         locale: Locale,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
@@ -312,6 +308,7 @@ impl DeviceDetailView {
         let dense = page_devices.len() > 2;
         let diameter = if dense { 78.0 } else { 104.0 };
         let icon_size = diameter * 0.56;
+        let toolbar_span = content_width * PEER_INSET * 2.0;
 
         div()
             .relative()
@@ -344,6 +341,8 @@ impl DeviceDetailView {
                 let hover_t = state.ui_transitions.progress(&hover_key);
                 let picture = Self::bubble(diameter, is_selected, hover_t, palette)
                     .id(SharedString::from(format!("hub-peer-{}", device.device_id)))
+                    .control(device.device_name.clone(), true, palette)
+                    .aria_expanded(expanded)
                     .occlude()
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -356,12 +355,7 @@ impl DeviceDetailView {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let same = this
-                            .state
-                            .selected_device_id
-                            .as_deref()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(&click_id));
-                        if same {
+                        if is_selected {
                             this.state.device_actions_collapsed =
                                 !this.state.device_actions_collapsed;
                         } else {
@@ -420,6 +414,7 @@ impl DeviceDetailView {
                         expand_cast,
                         waiting,
                         expanded,
+                        toolbar_span,
                         toolbar_t,
                         locale,
                         palette,
@@ -429,6 +424,62 @@ impl DeviceDetailView {
 
                 Self::positioned(cx_rel, cy_rel, NODE_WIDTH, diameter)
                     .child(picture)
+                    .when(
+                        state.cast.phase == CastPhase::Failed
+                            && state.cast.device_id.eq_ignore_ascii_case(&device.device_id),
+                        |node| {
+                            let detail = state.cast.detail.render(locale);
+                            let offset = (NODE_WIDTH - diameter) * 0.5 - 4.0;
+                            node.child(
+                                ui_icon_button(
+                                    SharedString::from(format!(
+                                        "hub-cast-error-{}",
+                                        device.device_id
+                                    )),
+                                    IconName::TriangleAlert,
+                                    palette.danger,
+                                    locale.text("devices.cast_error_details"),
+                                    false,
+                                    palette,
+                                )
+                                .absolute()
+                                .top(px(-4.0))
+                                .right(px(offset))
+                                .bg(palette.elevated_bg)
+                                .aria_description(detail.clone())
+                                .on_click(move |_, window, cx| {
+                                    let detail = detail.clone();
+                                    window.open_alert_dialog(cx, move |alert, window, cx| {
+                                        let locale = Locale::current(cx);
+                                        let palette = crate::theme::Theme::palette(window, cx);
+                                        alert
+                                            .centered()
+                                            .width(px(DIALOG_WIDTH_PX))
+                                            .p(px(DIALOG_INSET_PX))
+                                            .rounded(px(RADIUS_DIALOG))
+                                            .bg(dialog_bg(palette))
+                                            .title(locale.text("devices.cast_failed"))
+                                            .description(detail.clone())
+                                            .footer(
+                                                div().flex().justify_end().child(
+                                                    ui_button(
+                                                        "cast-details-close",
+                                                        locale.text("approval.close"),
+                                                        UiButtonVariant::Subtle,
+                                                        UiButtonSize::Md,
+                                                        false,
+                                                        palette,
+                                                    )
+                                                    .on_click(|_, window, cx| {
+                                                        window.close_dialog(cx)
+                                                    }),
+                                                ),
+                                            )
+                                    });
+                                }),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .mt(px(if dense { 6.0 } else { 10.0 }))
@@ -462,11 +513,18 @@ impl DeviceDetailView {
                             .child(div().truncate().child(status_label)),
                     )
                     .when_some(toolbar, |node, bar| {
-                        node.child(bar.when(toolbar_above, |b| {
-                            b.absolute()
-                                .top(px(lerp(-64.0, -72.0, toolbar_t)))
-                                .mt(px(0.0))
-                        }))
+                        // Center short rows. When the captions need more room, auto margins
+                        // collapse and the row grows inward, never past the page edge.
+                        node.child(
+                            div()
+                                .w(px(toolbar_span))
+                                .flex()
+                                .when(cx_rel > 0.5, |slot| slot.justify_end())
+                                .when(toolbar_above, |slot| {
+                                    slot.absolute().top(px(lerp(-64.0, -72.0, toolbar_t)))
+                                })
+                                .child(bar.mx_auto().when(toolbar_above, |b| b.mt(px(0.0)))),
+                        )
                     })
             }))
     }
@@ -561,25 +619,52 @@ impl DeviceDetailView {
         expand_cast: &ExpandCastViewState,
         waiting: bool,
         interactive: bool,
+        toolbar_span: f32,
         progress: f32,
         locale: Locale,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> Div {
         let device = &hub.device;
-        let mut items: Vec<AnyElement> = Vec::new();
         let kind = device.kind();
-        let device_id = device.device_id.clone();
+        let device_id = &device.device_id;
+        let compact = device.is_connected && kind == DeviceKind::Tablet;
+        let ext_active = expand_cast.device_id == device.device_id && expand_cast.active();
+        let tile_width = if compact {
+            let count = if cfg!(target_os = "linux") && !ext_active {
+                5.0
+            } else {
+                4.0
+            };
+            ((toolbar_span - 2.0 * TOOLBAR_PADDING) / count).clamp(40.0, 54.0)
+        } else {
+            62.0
+        };
+        let busy = state.cast.active() || kms.active() || expand_cast.active();
+        let busy_hint = || busy.then(|| SharedString::from(locale.text("devices.share_busy")));
 
         let make_tile = |id: String,
-                         label: SharedString,
+                         (caption, action): (&'static str, &'static str),
+                         description: Option<SharedString>,
                          icon: IconName,
                          color: Hsla,
-                         disabled: bool,
-                         compact: bool| {
+                         disabled: bool| {
+            let action = locale.text(action);
             div()
                 .id(SharedString::from(id))
-                .w(px(if compact { 54.0 } else { 62.0 }))
+                .control(action, interactive && !disabled, palette)
+                .when_some(description.clone(), |tile, state| {
+                    tile.aria_description(state)
+                })
+                .tooltip(move |window, cx| {
+                    let text = match &description {
+                        Some(state) => SharedString::from(format!("{action}\n{state}")),
+                        None => action.into(),
+                    };
+                    crate::theme::Theme::apply_ui_font(Tooltip::new(text).max_w(px(360.0)), cx)
+                        .build(window, cx)
+                })
+                .min_w(px(tile_width))
                 .h(px(50.0))
                 .flex_shrink_0()
                 .flex()
@@ -587,18 +672,17 @@ impl DeviceDetailView {
                 .items_center()
                 .justify_center()
                 .gap(px(3.0))
-                .px(px(4.0))
+                .px(px(if compact { 3.0 } else { 4.0 }))
                 .rounded(px(RADIUS_CARD_SM))
                 .when(disabled, |el| el.opacity(0.4))
-                .when(!disabled, |el| {
+                .when(interactive && !disabled, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(color.opacity(0.10)))
                 })
                 .child(Icon::new(icon).size(px(18.0)).text_color(color))
                 .child(
                     div()
-                        .max_w_full()
-                        .truncate()
+                        .whitespace_nowrap()
                         .text_size(px(if compact {
                             FONT_XS
                         } else {
@@ -607,29 +691,28 @@ impl DeviceDetailView {
                         .line_height(px(15.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color)
-                        .child(label),
+                        .child(locale.text(caption)),
                 )
         };
 
+        let mut items = Vec::new();
         if device.is_connected {
-            let compact = kind == DeviceKind::Tablet;
-
             // 1. Phone screen mirroring
             if kind == DeviceKind::Phone {
                 let casting = state.cast.device_id == device.device_id && state.cast.active();
-                let disabled = (state.cast.active() && !casting)
-                    || kms.active()
-                    || expand_cast.active()
-                    || state.cast.phase == CastPhase::Stopping;
-                let label = locale.text(if casting {
+                let disabled = (busy && !casting) || state.cast.phase == CastPhase::Stopping;
+                let label = if casting {
                     match state.cast.phase {
-                        CastPhase::Stopping => "devices.stopping",
-                        CastPhase::Displaying => "devices.cast_stop",
-                        _ => "devices.cast_starting",
+                        CastPhase::Stopping => ("devices.stopping", "devices.cast_stopping"),
+                        CastPhase::Displaying => ("devices.cast_stop_short", "devices.cast_stop"),
+                        CastPhase::Waiting | CastPhase::Negotiating => {
+                            ("devices.waiting", "devices.cast_cancel")
+                        }
+                        _ => ("devices.starting", "devices.cast_cancel"),
                     }
                 } else {
-                    "devices.cast_start"
-                });
+                    ("devices.cast_start_short", "devices.cast_start")
+                };
                 let cast_id = device_id.clone();
                 let color = if casting {
                     palette.danger
@@ -638,21 +721,23 @@ impl DeviceDetailView {
                 };
                 items.push(
                     make_tile(
-                        format!("hub-cast-{}", device.device_id),
-                        label.into(),
+                        format!("hub-cast-{device_id}"),
+                        label,
+                        casting
+                            .then(|| state.cast.detail.render(locale))
+                            .or_else(busy_hint),
                         IconName::Monitor,
                         color,
                         disabled,
-                        compact,
                     )
                     .when(interactive && !disabled, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            if this.state.cast.active() {
-                                this.stop_cast(cx);
-                            } else {
+                            if !casting {
                                 this.start_cast(cast_id.clone(), cx);
+                            } else if this.state.cast.device_id == cast_id {
+                                this.stop_cast(cx);
+                                cx.notify();
                             }
-                            cx.notify();
                         }))
                     })
                     .into_any_element(),
@@ -662,19 +747,19 @@ impl DeviceDetailView {
             // 2. Tablet keyboard & mouse sharing (KMS)
             if device.kms_capable() {
                 let sharing = kms.device_id == device.device_id && kms.active();
-                let disabled = (kms.active() && !sharing)
-                    || kms.phase == KmsPhase::Stopping
-                    || state.cast.active()
-                    || expand_cast.active();
-                let label = locale.text(if sharing {
+                let disabled = (busy && !sharing) || kms.phase == KmsPhase::Stopping;
+                let label = if sharing {
                     match kms.phase {
-                        KmsPhase::Stopping => "devices.stopping",
-                        KmsPhase::Armed | KmsPhase::Sharing => "devices.input_share_stop_short",
-                        _ => "devices.share_starting",
+                        KmsPhase::Stopping => ("devices.stopping", "devices.input_share_stopping"),
+                        KmsPhase::Armed | KmsPhase::Sharing => {
+                            ("devices.input_share_stop_short", "devices.input_share_stop")
+                        }
+                        KmsPhase::Waiting => ("devices.waiting", "devices.input_share_cancel"),
+                        _ => ("devices.starting", "devices.input_share_cancel"),
                     }
                 } else {
-                    "devices.input_share_short"
-                });
+                    ("devices.input_share_short", "devices.input_share")
+                };
                 let kms_id = device_id.clone();
                 let color = if sharing {
                     palette.danger
@@ -683,19 +768,21 @@ impl DeviceDetailView {
                 };
                 items.push(
                     make_tile(
-                        format!("hub-kms-{}", device.device_id),
-                        label.into(),
+                        format!("hub-kms-{device_id}"),
+                        label,
+                        sharing
+                            .then(|| kms.detail.render(locale))
+                            .or_else(busy_hint),
                         IconName::Keyboard,
                         color,
                         disabled,
-                        compact,
                     )
                     .when(interactive && !disabled, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            if this.kms.active() {
-                                this.stop_kms(cx);
-                            } else {
+                            if !sharing {
                                 this.start_kms(kms_id.clone(), cx);
+                            } else if this.kms.device_id == kms_id {
+                                this.stop_kms(cx);
                             }
                         }))
                     })
@@ -705,26 +792,38 @@ impl DeviceDetailView {
 
             // 3. Tablet screen sharing (Extend / Mirror)
             if kind == DeviceKind::Tablet {
-                let ext_active = expand_cast.device_id == device.device_id && expand_cast.active();
                 if ext_active {
                     let disabled = expand_cast.phase == ExpandCastPhase::Stopping;
-                    let label = locale.text(match expand_cast.phase {
-                        ExpandCastPhase::Stopping => "devices.stopping",
+                    let cancel = match expand_cast.mode {
+                        Some(1) => "devices.extend_cancel",
+                        Some(2) => "devices.mirror_cancel",
+                        _ => "devices.share_cancel",
+                    };
+                    let label = match expand_cast.phase {
+                        ExpandCastPhase::Stopping => (
+                            "devices.stopping",
+                            match expand_cast.mode {
+                                Some(1) => "devices.extend_stopping",
+                                Some(2) => "devices.mirror_stopping",
+                                _ => "devices.share_stopping",
+                            },
+                        ),
                         ExpandCastPhase::Streaming => match expand_cast.mode {
-                            Some(1) => "devices.extend_stop",
-                            Some(2) => "devices.mirror_stop",
-                            _ => "devices.share_stop",
+                            Some(1) => ("devices.extend_stop_short", "devices.extend_stop"),
+                            Some(2) => ("devices.mirror_stop_short", "devices.mirror_stop"),
+                            _ => ("devices.share_stop_short", "devices.share_stop"),
                         },
-                        _ => "devices.share_starting",
-                    });
+                        ExpandCastPhase::WaitingForTablet => ("devices.waiting", cancel),
+                        _ => ("devices.starting", cancel),
+                    };
                     items.push(
                         make_tile(
-                            format!("hub-ext-stop-{}", device.device_id),
-                            label.into(),
+                            format!("hub-ext-stop-{device_id}"),
+                            label,
+                            Some(expand_cast.detail.render(locale)),
                             IconName::Monitor,
                             palette.danger,
                             disabled,
-                            compact,
                         )
                         .when(interactive && !disabled, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| {
@@ -734,20 +833,19 @@ impl DeviceDetailView {
                         .into_any_element(),
                     );
                 } else {
-                    let disabled = expand_cast.active() || state.cast.active() || kms.active();
                     #[cfg(target_os = "linux")]
                     {
                         let ext_id = device_id.clone();
                         items.push(
                             make_tile(
-                                format!("hub-ext-{}", device.device_id),
-                                locale.text("devices.extend").into(),
+                                format!("hub-ext-{device_id}"),
+                                ("devices.extend_short", "devices.extend"),
+                                busy_hint(),
                                 IconName::Monitor,
                                 palette.accent,
-                                disabled,
-                                compact,
+                                busy,
                             )
-                            .when(interactive && !disabled, |el| {
+                            .when(interactive && !busy, |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
                                     this.start_expand_cast(ext_id.clone(), 1, cx);
                                 }))
@@ -758,14 +856,14 @@ impl DeviceDetailView {
                     let mirror_id = device_id.clone();
                     items.push(
                         make_tile(
-                            format!("hub-mirror-{}", device.device_id),
-                            locale.text("devices.mirror").into(),
+                            format!("hub-mirror-{device_id}"),
+                            ("devices.mirror_short", "devices.mirror"),
+                            busy_hint(),
                             IconName::Monitor,
                             palette.accent,
-                            disabled,
-                            compact,
+                            busy,
                         )
-                        .when(interactive && !disabled, |el| {
+                        .when(interactive && !busy, |el| {
                             el.on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_expand_cast(mirror_id.clone(), 2, cx);
                             }))
@@ -780,16 +878,15 @@ impl DeviceDetailView {
             let send_id = device_id.clone();
             items.push(
                 make_tile(
-                    format!("hub-send-{}", device.device_id),
-                    locale.text("file_share.send_short").into(),
+                    format!("hub-send-{device_id}"),
+                    ("file_share.send_short", "file_share.send_files"),
+                    (!send_ready).then(|| locale.text("file_share.not_ready").into()),
                     IconName::FileUp,
                     palette.text_secondary,
                     !send_ready,
-                    compact,
                 )
                 .when(interactive && send_ready, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.file_transfer_target = Some(send_id.clone());
                         this.pick_and_send_files(send_id.clone(), false, cx);
                     }))
                 })
@@ -800,12 +897,12 @@ impl DeviceDetailView {
             let disconnect_id = device_id.clone();
             items.push(
                 make_tile(
-                    format!("hub-disconnect-{}", device.device_id),
-                    locale.text("devices.disconnect").into(),
+                    format!("hub-disconnect-{device_id}"),
+                    ("devices.disconnect", "devices.disconnect_action"),
+                    None,
                     IconName::X,
                     palette.text_secondary,
                     false,
-                    compact,
                 )
                 .when(interactive, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
@@ -826,11 +923,14 @@ impl DeviceDetailView {
                                 .spawn(async move { client.disconnect_device(&device_id).await })
                                 .await;
                             let _ = this.update(app, |view, cx| {
-                                view.state.set_toast(if result.is_ok() {
-                                    "devices.disconnecting"
-                                } else {
-                                    "devices.disconnect_failed"
-                                });
+                                view.toast(
+                                    cx,
+                                    if result.is_ok() {
+                                        "devices.disconnecting"
+                                    } else {
+                                        "devices.disconnect_failed"
+                                    },
+                                );
                                 cx.notify();
                             });
                         })
@@ -849,36 +949,37 @@ impl DeviceDetailView {
             };
 
             let connect_disabled = address.is_none() || state.connect_pending.is_some();
-            let missing_hint = address.is_none().then(|| {
-                tr!(
-                    locale,
-                    "devices.connect.missing_address",
-                    target = locale.text(target),
-                )
-            });
-            let connect_label: SharedString = if waiting {
-                locale.text("devices.connecting").into()
+            let connect_label = if waiting {
+                ("devices.connecting", "devices.connect.in_progress")
             } else {
-                locale.text("devices.connect.action").into()
+                ("devices.connect.action", "devices.connect.full_action")
+            };
+            let description = if waiting {
+                Some(locale.text(confirm).into())
+            } else if address.is_none() {
+                Some(
+                    tr!(
+                        locale,
+                        "devices.connect.missing_address",
+                        target = locale.text(target)
+                    )
+                    .into(),
+                )
+            } else {
+                connect_disabled.then(|| locale.text("devices.connect.busy").into())
             };
             let click_id = device.device_id.clone();
             let address_owned = address.map(str::to_owned);
             let connect_port = hub.discovered_port;
             items.push(
                 make_tile(
-                    format!("hub-connect-{}", device.device_id),
+                    format!("hub-connect-{device_id}"),
                     connect_label,
+                    description,
                     IconName::Wifi,
                     palette.accent,
                     connect_disabled,
-                    false,
                 )
-                .when_some(missing_hint, |el, hint| {
-                    el.tooltip(move |window, cx| {
-                        crate::theme::Theme::apply_ui_font(Tooltip::new(hint.clone()), cx)
-                            .build(window, cx)
-                    })
-                })
                 .when(interactive && !connect_disabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         let Some(addr) = address_owned.clone() else {
@@ -888,7 +989,7 @@ impl DeviceDetailView {
                             return;
                         }
                         this.state.connect_pending = Some(click_id.clone());
-                        this.state.set_toast(confirm);
+                        this.toast(cx, confirm);
                         let device_id = click_id.clone();
                         cx.notify();
                         cx.spawn(async move |this, app| {
@@ -898,9 +999,13 @@ impl DeviceDetailView {
                             if let Err(error) = result {
                                 let _ = this.update(app, |view, cx| {
                                     if view.state.take_pending_connect(&device_id) {
-                                        view.state.set_toast(diagnostic::message(
-                                            diagnostic::context("device.connection_failed", error),
-                                        ));
+                                        view.toast(
+                                            cx,
+                                            diagnostic::message(diagnostic::context(
+                                                "device.connection_failed",
+                                                error,
+                                            )),
+                                        );
                                         cx.notify();
                                     }
                                 });
@@ -916,11 +1021,11 @@ impl DeviceDetailView {
                 let forget_id = device.device_id.clone();
                 items.push(
                     make_tile(
-                        format!("hub-forget-{}", device.device_id),
-                        locale.text("devices.forget").into(),
+                        format!("hub-forget-{device_id}"),
+                        ("devices.forget", "devices.forget_action"),
+                        None,
                         IconName::Trash,
                         palette.danger,
-                        false,
                         false,
                     )
                     .when(interactive, |el| {
@@ -937,7 +1042,7 @@ impl DeviceDetailView {
             .when(interactive, |el| el.occlude())
             .flex_shrink_0()
             .mt(px(lerp(2.0, 10.0, progress)))
-            .p(px(6.0))
+            .p(px(TOOLBAR_PADDING))
             .opacity(progress)
             .bg(palette.elevated_bg.opacity(0.96))
             .rounded(px(RADIUS_DIALOG))

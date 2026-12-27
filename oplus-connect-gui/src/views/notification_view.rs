@@ -1,10 +1,11 @@
 use crate::i18n::Locale;
 use crate::state::*;
 use crate::theme::ThemePalette;
+use crate::views::components::ControlExt;
 use crate::views::components::{
     FONT_BODY_COMPACT, FONT_CAPTION, PageLayout, RADIUS_CARD_SM, RECORD_ICON_PX,
-    record_delete_button, record_meta, record_panel_header, record_row, record_surface,
-    record_text, record_title, ui_clear_history_button,
+    record_delete_button, record_list, record_meta, record_panel_header, record_row,
+    record_surface, record_text, record_title, ui_clear_history_button,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -22,7 +23,7 @@ impl NotificationView {
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
         let layout = PageLayout::for_records(window, cx);
-        let rows = state.notification_list_state(window.rem_size());
+        let rows = state.notification_list_state(window, cx);
         let total_count = state.notification_history.len();
         let confirming_clear = state.is_confirming("clear_notifications");
 
@@ -39,6 +40,7 @@ impl NotificationView {
                         cx.listener(|this, _, _, cx| {
                             if this.state.request_confirm("clear_notifications") {
                                 this.state.clear_notifications();
+                                this.toast(cx, "history.notifications_cleared");
                             }
                             cx.notify();
                         }),
@@ -78,12 +80,13 @@ impl NotificationView {
                 .overflow_hidden()
                 .child(panel_header)
                 .child(
-                    div().flex_1().min_h_0().w_full().child(
+                    record_list(cx).child(
                         list(
                             rows,
                             cx.processor(move |this, index, _, cx| {
-                                let row = this.state.notification_row(index);
-                                Self::render_card(row, index == 0, palette, cx).into_any_element()
+                                let (row, focus) = this.state.notification_row(index);
+                                Self::render_card(row, &focus, index == 0, palette, cx)
+                                    .into_any_element()
                             }),
                         )
                         .size_full(),
@@ -106,13 +109,14 @@ impl NotificationView {
 
     fn render_card(
         item: &NotificationRecord,
+        focus: &FocusHandle,
         first: bool,
         palette: ThemePalette,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let id_for_del = item.id.clone();
-        let id_for_copy = item.id.clone();
+        let key_for_del = item.key.clone();
+        let key_for_copy = item.key.clone();
         let app_label = if item.label.is_empty() {
             SharedString::new_static(locale.text("notification.default_app"))
         } else {
@@ -162,7 +166,8 @@ impl NotificationView {
                 .into_any_element(),
         };
 
-        record_row(item.key.clone(), first, palette)
+        record_row(item.key.clone(), focus, first, palette)
+            .control(title_text.clone(), true, palette)
             .py(px(10.0))
             .cursor_pointer()
             .when(has_body, |el| el.items_start())
@@ -172,7 +177,7 @@ impl NotificationView {
                     .state
                     .notification_history
                     .iter()
-                    .find(|r| r.id == id_for_copy)
+                    .find(|r| r.key == key_for_copy)
                 else {
                     return;
                 };
@@ -182,7 +187,7 @@ impl NotificationView {
                     format!("{}\n{}", row.title, row.content)
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                this.state.set_toast("common.copied");
+                this.toast(cx, "common.copied");
                 cx.notify();
             }))
             .child(div().when(has_body, |el| el.mt(px(2.0))).child(icon_el))
@@ -217,7 +222,7 @@ impl NotificationView {
                             )
                             .child(
                                 record_delete_button(
-                                    SharedString::from(format!("notif-del-{}", item.id)),
+                                    SharedString::from(format!("notif-del-{}", item.key)),
                                     locale.text("notification.delete"),
                                     palette,
                                 )
@@ -227,7 +232,7 @@ impl NotificationView {
                                     move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.state.clear_confirm();
-                                        this.state.delete_notification_record(&id_for_del);
+                                        this.state.delete_notification_by_key(&key_for_del);
                                         cx.notify();
                                     },
                                 )),

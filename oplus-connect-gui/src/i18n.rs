@@ -180,7 +180,16 @@ impl Language {
 }
 
 pub fn init(cx: &mut App) -> (Locale, mpsc::Receiver<Locale>) {
-    let preference = crate::persisted::load_language_preference();
+    init_with_preference(
+        crate::persisted::Store::user().load_language_preference(),
+        cx,
+    )
+}
+
+pub(crate) fn init_with_preference(
+    preference: LanguagePreference,
+    cx: &mut App,
+) -> (Locale, mpsc::Receiver<Locale>) {
     let locale = preference.resolve(Locale::system);
     let (tray, updates) = mpsc::channel();
     gpui_kit::component::set_locale(locale.code());

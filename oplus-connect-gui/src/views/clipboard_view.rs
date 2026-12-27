@@ -1,11 +1,12 @@
 use crate::i18n::{Locale, tr};
 use crate::state::*;
 use crate::theme::ThemePalette;
+use crate::views::components::ControlExt;
 use crate::views::components::{
     PageLayout, RADIUS_CARD_SM, RECORD_ICON_PX, SegmentedOption, SegmentedSize, UiButtonVariant,
-    record_delete_button, record_meta, record_panel_header, record_row, record_surface,
-    record_text, record_title, ui_clear_history_button, ui_icon_button, ui_pill_button,
-    ui_segmented_control,
+    record_delete_button, record_list, record_meta, record_panel_header, record_row,
+    record_surface, record_text, record_title, ui_clear_history_button, ui_icon_button,
+    ui_pill_button, ui_segmented_control,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -22,12 +23,12 @@ impl ClipboardView {
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
         let layout = PageLayout::for_records(window, cx);
-        let rows = state.clipboard_list_state(window.rem_size());
+        let rows = state.clipboard_list_state(window, cx);
         let has_clearable_records = state
             .clipboard_history
             .iter()
             .any(|record| !record.is_favorite);
-        let has_connected_device = state.known_devices.iter().any(|d| d.is_connected);
+        let has_connected_device = state.ready_recipients().next().is_some();
         let confirming_clear = state.is_confirming("clear_clipboard");
 
         let tools = div().child(
@@ -43,9 +44,9 @@ impl ClipboardView {
                             false,
                             palette,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.state.clear_confirm();
-                            this.send_clipboard_image(None, cx);
+                            this.send_clipboard_image(window, cx);
                         })),
                     )
                 })
@@ -59,6 +60,7 @@ impl ClipboardView {
                         cx.listener(|this, _, _, cx| {
                             if this.state.request_confirm("clear_clipboard") {
                                 this.state.clear_clipboard_records();
+                                this.toast(cx, "history.clipboard_cleared");
                             }
                             cx.notify();
                         }),
@@ -135,12 +137,12 @@ impl ClipboardView {
                 .overflow_hidden()
                 .child(panel_header)
                 .child(
-                    div().flex_1().min_h_0().w_full().child(
+                    record_list(cx).child(
                         list(
                             rows,
                             cx.processor(move |this, index, _, cx| {
-                                let row = this.state.clipboard_row(index);
-                                Self::render_card(row, index == 0, &this.state, palette, cx)
+                                let (row, focus) = this.state.clipboard_row(index);
+                                Self::render_card(row, &focus, index == 0, &this.state, palette, cx)
                                     .into_any_element()
                             }),
                         )
@@ -164,6 +166,7 @@ impl ClipboardView {
 
     fn render_card(
         record: &ClipboardRecord,
+        focus: &FocusHandle,
         first: bool,
         state: &AppState,
         palette: ThemePalette,
@@ -210,9 +213,9 @@ impl ClipboardView {
             count = record.char_count,
         );
         let meta_line = format!("{source_label} · {meta_detail}");
-        let preview = record.content.replace(['\r', '\n'], " ");
 
-        record_row(record.id.clone(), first, palette)
+        record_row(record.id.clone(), focus, first, palette)
+            .control(locale.text("clipboard.copy_content"), true, palette)
             .py(px(10.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -226,8 +229,7 @@ impl ClipboardView {
                     return;
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(row.content.to_string()));
-                this.state.last_copied_id = Some(id_for_copy.clone());
-                this.state.set_toast("common.copied");
+                this.toast(cx, "common.copied");
                 cx.notify();
             }))
             .child(
@@ -243,7 +245,7 @@ impl ClipboardView {
             )
             .child(
                 record_text()
-                    .child(record_title(palette).child(preview))
+                    .child(record_title(palette).child(record.preview.clone()))
                     .child(record_meta(palette).truncate().child(meta_line)),
             )
             .child(

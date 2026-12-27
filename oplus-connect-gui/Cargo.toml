@@ -15,6 +15,7 @@ tokio = { version = "1", features = [
     "time",
     "sync",
     "net",
+    "process",
     "io-util",
     "macros",
 ] }
@@ -27,12 +28,15 @@ base64 = "0.23"
 sha2 = "0.11"
 oplus-connect-daemon = { path = "../oplus-connect-daemon" }
 image = { version = "0.25", default-features = false, features = [
+    "bmp",
     "gif",
     "jpeg",
     "png",
+    "tiff",
     "webp",
 ] }
 smallvec = "2"
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 str0m = { version = "0.26", default-features = false, features = [
@@ -50,7 +54,7 @@ zbus = { version = "6", default-features = false, features = ["tokio"] }
 ksni = { version = "0.4", features = ["blocking"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
-wl-clipboard-rs = "0.9"
+wl-clipboard-rs = "0.9.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -147,6 +151,9 @@ str0m = { version = "0.26", default-features = false, features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
 
 [build-dependencies]
 cc = "1"

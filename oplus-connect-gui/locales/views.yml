@@ -32,6 +32,9 @@ sidebar:
     zh-CN: 未运行
 
 cast:
+  keyboard_hint:
+    en: "Press F6 to focus the toolbar and Esc to return to the phone."
+    zh-CN: "按 F6 聚焦工具栏，按 Esc 返回手机画面。"
   title:
     en: Phone mirroring
     zh-CN: 投屏
@@ -41,6 +44,9 @@ cast:
   unpin:
     en: Disable always on top
     zh-CN: 取消置顶
+  input_disabled:
+    en: Enable keyboard and mouse control in Settings first
+    zh-CN: 请先在设置中启用键鼠反控
   input_on:
     en: Pause keyboard & mouse control
     zh-CN: 暂停键鼠反控
@@ -231,39 +237,96 @@ devices:
   scan_failed:
     en: 'Could not scan for devices. %{detail}'
     zh-CN: '扫描附近设备失败：%{detail}'
+  starting:
+    en: Starting
+    zh-CN: 启动中
+  waiting:
+    en: Waiting
+    zh-CN: 等待连接
   stopping:
-    en: Stopping…
-    zh-CN: 停止中…
+    en: Stopping
+    zh-CN: 停止中
   cast_start:
     en: Mirror phone
     zh-CN: 开始投屏
-  cast_starting:
-    en: Starting mirroring…
-    zh-CN: 投屏启动中
+  cast_start_short:
+    en: Mirror
+    zh-CN: 开始投屏
+  cast_failed:
+    en: Phone mirroring failed
+    zh-CN: 手机投屏失败
+  cast_error_details:
+    en: Show phone mirroring error details
+    zh-CN: 查看手机投屏失败原因
+  cast_stopping:
+    en: Stopping phone mirroring
+    zh-CN: 正在停止手机投屏
+  cast_cancel:
+    en: Cancel mirroring
+    zh-CN: 取消投屏
   cast_stop:
     en: Stop mirroring
     zh-CN: 停止投屏
-  share_starting:
-    en: Starting…
-    zh-CN: 共享启动中
+  cast_stop_short:
+    en: Stop
+    zh-CN: 停止投屏
+  share_busy:
+    en: End the current sharing session first.
+    zh-CN: 请先结束当前共享会话。
+  share_cancel:
+    en: Cancel screen sharing
+    zh-CN: 取消屏幕共享
   share_stop:
     en: Stop screen sharing
     zh-CN: 停止屏幕共享
+  share_stop_short:
+    en: Stop
+    zh-CN: 停止共享
+  share_stopping:
+    en: Stopping screen sharing
+    zh-CN: 正在停止屏幕共享
   extend:
-    en: Extend screen
-    zh-CN: 屏幕扩展
+    en: Extend the desktop to this tablet
+    zh-CN: 将电脑屏幕扩展到平板
+  extend_short:
+    en: Extend
+    zh-CN: 扩展
+  extend_cancel:
+    en: Cancel extending the desktop
+    zh-CN: 取消屏幕扩展
   extend_stop:
-    en: Stop extending
+    en: Stop extending the desktop
     zh-CN: 停止屏幕扩展
+  extend_stop_short:
+    en: Stop
+    zh-CN: 停止扩展
+  extend_stopping:
+    en: Stopping desktop extension
+    zh-CN: 正在停止屏幕扩展
   mirror:
-    en: Mirror screen
-    zh-CN: 屏幕镜像
+    en: Mirror the computer screen on this tablet
+    zh-CN: 将电脑屏幕镜像到平板
+  mirror_short:
+    en: Mirror
+    zh-CN: 镜像
+  mirror_cancel:
+    en: Cancel screen mirroring
+    zh-CN: 取消屏幕镜像
   mirror_stop:
-    en: Stop mirroring
+    en: Stop screen mirroring
     zh-CN: 停止屏幕镜像
+  mirror_stop_short:
+    en: Stop
+    zh-CN: 停止镜像
+  mirror_stopping:
+    en: Stopping screen mirroring
+    zh-CN: 正在停止屏幕镜像
   disconnect:
     en: Disconnect
     zh-CN: 断开
+  disconnect_action:
+    en: Disconnect this device
+    zh-CN: 断开设备连接
   disconnecting:
     en: Disconnecting…
     zh-CN: 正在断开…
@@ -271,17 +334,23 @@ devices:
     en: Could not disconnect
     zh-CN: 断开失败
   input_share:
-    en: Share keyboard and mouse
-    zh-CN: 键鼠共享
+    en: Share keyboard and mouse input
+    zh-CN: 开始键鼠共享
   input_share_short:
     en: Input
     zh-CN: 键鼠
+  input_share_cancel:
+    en: Cancel keyboard and mouse sharing
+    zh-CN: 取消键鼠共享
   input_share_stop:
-    en: Stop keyboard and mouse sharing
+    en: Stop sharing keyboard and mouse input
     zh-CN: 停止键鼠共享
   input_share_stop_short:
-    en: Stop input
+    en: Stop
     zh-CN: 停止键鼠
+  input_share_stopping:
+    en: Stopping keyboard and mouse sharing
+    zh-CN: 正在停止键鼠共享
   prev_page:
     en: Previous devices
     zh-CN: 上一组设备
@@ -291,10 +360,22 @@ devices:
   forget:
     en: Forget
     zh-CN: 删除
+  forget_action:
+    en: Forget this device
+    zh-CN: 删除已保存的设备
   connect:
     action:
       en: Connect
       zh-CN: 连接
+    full_action:
+      en: Connect to this device
+      zh-CN: 连接此设备
+    in_progress:
+      en: Connecting to this device
+      zh-CN: 正在连接此设备
+    busy:
+      en: Wait for the other device to finish connecting.
+      zh-CN: 请等待另一台设备完成连接。
     phone:
       en: phone
       zh-CN: 手机
@@ -334,7 +415,7 @@ file_share:
     en: Transfer History
     zh-CN: 传输记录
   send_short:
-    en: Files
+    en: Send
     zh-CN: 传文件
   send_action:
     en: Send

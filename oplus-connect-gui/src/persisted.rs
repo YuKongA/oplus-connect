@@ -11,41 +11,39 @@ use crate::i18n::LanguagePreference;
 use crate::state::DeviceInfo;
 use crate::theme::ThemeMode;
 
-fn path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("known-devices.json")
-}
+/// The only source of paths for a workspace's reads and writes, including
+/// deferred writes at shutdown. Tests supply their own directory.
+#[derive(Clone)]
+pub(crate) struct Store(pub(crate) PathBuf);
 
-fn legacy_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("last-device.json")
-}
+impl Store {
+    pub(crate) fn user() -> Self {
+        Self(oplus_connect_daemon::net_utils::config_dir().join("oppo-connect"))
+    }
 
-/// Loads saved devices, migrating the old single-device cache. Live fields are
-/// cleared until the daemon reports them again.
-pub fn load_known_devices() -> Vec<DeviceInfo> {
-    match load_vec_at(&path()) {
-        Ok(Some(mut devices)) => {
-            normalize(&mut devices);
-            devices
-        }
-        Ok(None) => match load_at(&legacy_path()) {
-            Ok(Some(device)) => {
-                let mut devices = vec![device];
+    /// Migrate the legacy cache without restoring stale live fields.
+    pub(crate) fn load_known_devices(&self) -> Vec<DeviceInfo> {
+        match load_vec_at(&self.0.join("known-devices.json")) {
+            Ok(Some(mut devices)) => {
                 normalize(&mut devices);
                 devices
             }
-            Ok(None) => Vec::new(),
+            Ok(None) => match load_at(&self.0.join("last-device.json")) {
+                Ok(Some(device)) => {
+                    let mut devices = vec![device];
+                    normalize(&mut devices);
+                    devices
+                }
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!("Cannot read legacy device cache: {}", error);
+                    Vec::new()
+                }
+            },
             Err(error) => {
-                tracing::warn!("Cannot read legacy device cache: {}", error);
+                tracing::warn!("Cannot read known device cache: {}", error);
                 Vec::new()
             }
-        },
-        Err(error) => {
-            tracing::warn!("Cannot read known device cache: {}", error);
-            Vec::new()
         }
     }
 }
@@ -59,9 +57,10 @@ pub(crate) struct KnownDeviceWriter {
 }
 
 impl KnownDeviceWriter {
-    pub(crate) fn new() -> Self {
-        Self::start(|devices| {
-            if let Err(error) = save_vec_at(&path(), devices) {
+    pub(crate) fn new(store: &Store) -> Self {
+        let path = store.0.join("known-devices.json");
+        Self::start(move |devices| {
+            if let Err(error) = save_vec_at(&path, devices) {
                 tracing::warn!("Cannot persist known devices: {error}");
             }
         })
@@ -129,30 +128,31 @@ fn default_true() -> bool {
     true
 }
 
-fn cast_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("cast-settings.json")
-}
-
-/// Defaults stay enabled when the file is missing or unreadable.
-pub fn load_cast_settings() -> (bool, bool, bool) {
-    match fs::read(cast_settings_path()) {
-        Ok(bytes) => match serde_json::from_slice::<CastSettings>(&bytes) {
-            Ok(settings) => (settings.audio, settings.input, settings.h265),
-            Err(error) => {
-                tracing::warn!("Cannot parse cast settings: {}", error);
-                (true, true, true)
-            }
-        },
-        Err(_) => (true, true, true),
+impl Store {
+    /// Defaults stay enabled when the file is missing or unreadable.
+    pub(crate) fn load_cast_settings(&self) -> (bool, bool, bool) {
+        match fs::read(self.0.join("cast-settings.json")) {
+            Ok(bytes) => match serde_json::from_slice::<CastSettings>(&bytes) {
+                Ok(settings) => (settings.audio, settings.input, settings.h265),
+                Err(error) => {
+                    tracing::warn!("Cannot parse cast settings: {}", error);
+                    (true, true, true)
+                }
+            },
+            Err(_) => (true, true, true),
+        }
     }
-}
 
-pub fn save_cast_settings(audio: bool, input: bool, h265: bool) -> io::Result<()> {
-    let settings = CastSettings { audio, input, h265 };
-    let bytes = serde_json::to_vec_pretty(&settings).map_err(io::Error::other)?;
-    save_bytes(&cast_settings_path(), &bytes)
+    pub(crate) fn save_cast_settings(
+        &self,
+        audio: bool,
+        input: bool,
+        h265: bool,
+    ) -> io::Result<()> {
+        let settings = CastSettings { audio, input, h265 };
+        let bytes = serde_json::to_vec_pretty(&settings).map_err(io::Error::other)?;
+        save_bytes(&self.0.join("cast-settings.json"), &bytes)
+    }
 }
 
 pub const FPS_MIN: u32 = 1;
@@ -185,22 +185,12 @@ impl ExpandCastSettings {
     }
 }
 
-fn expand_cast_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("expand-cast-settings.json")
-}
-
 fn load_expand_cast_settings_at(path: &Path) -> ExpandCastSettings {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ExpandCastSettings>(&bytes).ok())
         .filter(|settings| settings.is_valid())
         .unwrap_or_default()
-}
-
-pub fn load_expand_cast_settings() -> ExpandCastSettings {
-    load_expand_cast_settings_at(&expand_cast_settings_path())
 }
 
 fn save_expand_cast_settings_at(path: &Path, settings: ExpandCastSettings) -> io::Result<()> {
@@ -214,14 +204,14 @@ fn save_expand_cast_settings_at(path: &Path, settings: ExpandCastSettings) -> io
     save_bytes(path, &bytes)
 }
 
-pub fn save_expand_cast_settings(settings: ExpandCastSettings) -> io::Result<()> {
-    save_expand_cast_settings_at(&expand_cast_settings_path(), settings)
-}
+impl Store {
+    pub(crate) fn load_expand_cast_settings(&self) -> ExpandCastSettings {
+        load_expand_cast_settings_at(&self.0.join("expand-cast-settings.json"))
+    }
 
-fn kms_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("kms-settings.json")
+    pub(crate) fn save_expand_cast_settings(&self, settings: ExpandCastSettings) -> io::Result<()> {
+        save_expand_cast_settings_at(&self.0.join("expand-cast-settings.json"), settings)
+    }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -230,24 +220,23 @@ struct KmsSettings {
     exit_direction: crate::kms_settings::ExitDirection,
 }
 
-pub fn load_kms_direction() -> crate::kms_settings::ExitDirection {
-    fs::read(kms_settings_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<KmsSettings>(&bytes).ok())
-        .unwrap_or_default()
-        .exit_direction
-}
+impl Store {
+    pub(crate) fn load_kms_direction(&self) -> crate::kms_settings::ExitDirection {
+        fs::read(self.0.join("kms-settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<KmsSettings>(&bytes).ok())
+            .unwrap_or_default()
+            .exit_direction
+    }
 
-pub fn save_kms_direction(exit_direction: crate::kms_settings::ExitDirection) -> io::Result<()> {
-    let bytes =
-        serde_json::to_vec_pretty(&KmsSettings { exit_direction }).map_err(io::Error::other)?;
-    save_bytes(&kms_settings_path(), &bytes)
-}
-
-fn language_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("language-settings.json")
+    pub(crate) fn save_kms_direction(
+        &self,
+        exit_direction: crate::kms_settings::ExitDirection,
+    ) -> io::Result<()> {
+        let bytes =
+            serde_json::to_vec_pretty(&KmsSettings { exit_direction }).map_err(io::Error::other)?;
+        save_bytes(&self.0.join("kms-settings.json"), &bytes)
+    }
 }
 
 fn load_language_preference_at(path: &Path) -> LanguagePreference {
@@ -257,23 +246,22 @@ fn load_language_preference_at(path: &Path) -> LanguagePreference {
         .unwrap_or_default()
 }
 
-pub fn load_language_preference() -> LanguagePreference {
-    load_language_preference_at(&language_settings_path())
-}
-
 fn save_language_preference_at(path: &Path, preference: LanguagePreference) -> io::Result<()> {
     let bytes = serde_json::to_vec(&preference).map_err(io::Error::other)?;
     save_bytes(path, &bytes)
 }
 
-pub fn save_language_preference(preference: LanguagePreference) -> io::Result<()> {
-    save_language_preference_at(&language_settings_path(), preference)
-}
+impl Store {
+    pub(crate) fn load_language_preference(&self) -> LanguagePreference {
+        load_language_preference_at(&self.0.join("language-settings.json"))
+    }
 
-fn download_dir_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("download-dir-settings.json")
+    pub(crate) fn save_language_preference(
+        &self,
+        preference: LanguagePreference,
+    ) -> io::Result<()> {
+        save_language_preference_at(&self.0.join("language-settings.json"), preference)
+    }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -292,10 +280,6 @@ fn load_download_dir_at(path: &Path) -> Option<String> {
         })
 }
 
-pub fn load_download_dir() -> Option<String> {
-    load_download_dir_at(&download_dir_settings_path())
-}
-
 fn save_download_dir_at(path: &Path, download_dir: Option<&str>) -> io::Result<()> {
     if let Some(dir) = download_dir
         && let Err(error) = oplus_connect_daemon::file_share::validate_download_dir(Path::new(dir))
@@ -309,14 +293,14 @@ fn save_download_dir_at(path: &Path, download_dir: Option<&str>) -> io::Result<(
     save_bytes(path, &bytes)
 }
 
-pub fn save_download_dir(download_dir: Option<&str>) -> io::Result<()> {
-    save_download_dir_at(&download_dir_settings_path(), download_dir)
-}
+impl Store {
+    pub(crate) fn load_download_dir(&self) -> Option<String> {
+        load_download_dir_at(&self.0.join("download-dir-settings.json"))
+    }
 
-fn theme_settings_path() -> PathBuf {
-    oplus_connect_daemon::net_utils::config_dir()
-        .join("oppo-connect")
-        .join("theme-settings.json")
+    pub(crate) fn save_download_dir(&self, download_dir: Option<&str>) -> io::Result<()> {
+        save_download_dir_at(&self.0.join("download-dir-settings.json"), download_dir)
+    }
 }
 
 fn load_theme_mode_at(path: &Path) -> ThemeMode {
@@ -326,17 +310,19 @@ fn load_theme_mode_at(path: &Path) -> ThemeMode {
         .unwrap_or_default()
 }
 
-pub fn load_theme_mode() -> ThemeMode {
-    load_theme_mode_at(&theme_settings_path())
-}
-
 fn save_theme_mode_at(path: &Path, mode: ThemeMode) -> io::Result<()> {
     let bytes = serde_json::to_vec(&mode).map_err(io::Error::other)?;
     save_bytes(path, &bytes)
 }
 
-pub fn save_theme_mode(mode: ThemeMode) -> io::Result<()> {
-    save_theme_mode_at(&theme_settings_path(), mode)
+impl Store {
+    pub(crate) fn load_theme_mode(&self) -> ThemeMode {
+        load_theme_mode_at(&self.0.join("theme-settings.json"))
+    }
+
+    pub(crate) fn save_theme_mode(&self, mode: ThemeMode) -> io::Result<()> {
+        save_theme_mode_at(&self.0.join("theme-settings.json"), mode)
+    }
 }
 
 fn normalize(devices: &mut Vec<DeviceInfo>) {

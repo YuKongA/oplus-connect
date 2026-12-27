@@ -264,12 +264,19 @@ impl AppState {
             // Still update `last_seen` timestamps without forcing a repaint.
             self.discovered_devices = incoming;
         }
+        if changed {
+            self.hub.take();
+        }
         changed
     }
 
     /// Unified list for the Devices hub: connected devices first, then nearby
     /// LAN-discovered peers (both saved and newly discovered), then offline saved peers.
-    pub(crate) fn hub_devices(&self) -> Vec<HubDevice> {
+    pub(crate) fn hub_devices(&self) -> &[HubDevice] {
+        self.hub.get_or_init(|| self.build_hub())
+    }
+
+    fn build_hub(&self) -> Vec<HubDevice> {
         let mut items: Vec<HubDevice> =
             Vec::with_capacity(self.known_devices.len() + self.discovered_devices.len());
 
@@ -341,24 +348,56 @@ impl AppState {
         items
     }
 
-    /// Resolves the active device ID in the Devices hub (matching
-    /// `DeviceDetailView::resolve_selected_index`).
-    pub(crate) fn resolved_hub_device_id(&self) -> Option<String> {
-        let hub = self.hub_devices();
-        if let Some(selected_id) = self.selected_device_id.as_deref()
-            && let Some(found) = hub
-                .iter()
-                .find(|d| d.device.device_id.eq_ignore_ascii_case(selected_id))
-        {
-            return Some(found.device.device_id.to_ascii_uppercase());
+    pub(crate) fn restore_devices(&mut self, devices: Vec<DeviceInfo>) {
+        self.known_devices = devices;
+        self.hub.take();
+    }
+
+    pub(crate) fn forget_device(&mut self, id: &str) -> bool {
+        let len = self.known_devices.len();
+        self.known_devices
+            .retain(|device| !device.device_id.eq_ignore_ascii_case(id));
+        if len == self.known_devices.len() {
+            return false;
         }
-        hub.iter()
-            .find(|d| d.device.is_connected)
-            .or_else(|| hub.first())
-            .map(|d| d.device.device_id.to_ascii_uppercase())
+        self.hub.take();
+        self.known_devices_dirty = true;
+        true
+    }
+
+    pub(crate) fn selected_hub_index(&self) -> Option<usize> {
+        let devices = self.hub_devices();
+        self.selected_device_id
+            .as_deref()
+            .and_then(|id| {
+                devices
+                    .iter()
+                    .position(|item| item.device.device_id.eq_ignore_ascii_case(id))
+            })
+            .or_else(|| (!devices.is_empty()).then_some(0))
+    }
+
+    pub(crate) fn toolbar_key(&self) -> Option<String> {
+        if self.active_tab != super::NavTab::DeviceDetail || self.device_actions_collapsed {
+            return None;
+        }
+        let device = &self.hub_devices()[self.selected_hub_index()?].device;
+        Some(format!("toolbar:{}", device.device_id.to_ascii_uppercase()))
+    }
+
+    pub(crate) fn collapse_toolbar(&mut self) -> bool {
+        if self.active_tab != super::NavTab::DeviceDetail
+            || self.device_actions_collapsed
+            || self.hub_devices().is_empty()
+        {
+            return false;
+        }
+        self.device_actions_collapsed = true;
+        true
     }
 
     fn sort_known_devices(&mut self) {
+        self.hub.take();
         self.known_devices.sort_by(|left, right| {
             right
                 .is_connected
@@ -478,6 +517,18 @@ mod tests {
         assert_eq!(device.ip_address.as_deref(), Some("192.168.1.3"));
     }
 
+    #[test]
+    fn implicit_selection_collapses_and_reacts_to_device_changes() {
+        let mut state = AppState::new();
+        state.remember_connected_device(peer("a"));
+        assert_eq!(state.toolbar_key().as_deref(), Some("toolbar:A"));
+        assert!(state.collapse_toolbar());
+        assert!(state.toolbar_key().is_none());
+        state.mark_device_disconnected("a");
+        assert!(!state.hub_devices()[0].device.is_connected);
+        assert!(state.forget_device("A"));
+        assert!(state.hub_devices().is_empty());
+    }
     #[test]
     fn discovered_devices_merge_into_hub_and_refresh_saved_offline_ip() {
         let mut state = AppState::new();

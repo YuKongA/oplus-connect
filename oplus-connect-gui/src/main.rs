@@ -1,7 +1,7 @@
 use gpui_kit::*;
 use oplus_connect_gui::assets::LocalAssets;
 use oplus_connect_gui::tray::TrayCommand;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -12,6 +12,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 struct Quit;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    oplus_connect_gui::file_clipboard::run_clipboard_worker_if_requested();
     let level = oplus_connect_daemon::log_level_from_env();
     // Keep OPLUS_CONNECT_LOG=debug/trace focused on our crates instead of
     // dumping thousands of naga/wgpu shader compilation debug lines.
@@ -24,7 +26,7 @@ fn main() {
         .init();
     info!("Starting OPLUS CONNECT GUI (GPUI Kit)");
 
-    let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
     let reopen_tx = tray_tx.clone();
 
     let app = gpui_kit::application()
@@ -47,64 +49,10 @@ fn main() {
                 disabled: false,
             }]);
         }
-        oplus_connect_gui::tray::start(tray_tx, locale, locale_updates);
+        oplus_connect_gui::tray::start(tray_tx.clone(), locale, locale_updates);
 
-        let startup = oplus_connect_gui::open_main_window(cx, None);
-        cx.spawn(async move |app| {
-            // Keep the root alive while the main window is closed to the tray.
-            let (mut window, root) = match startup.await {
-                Ok(opened) => opened,
-                Err(error) => {
-                    warn!("cannot open main window: {error:#}");
-                    app.update(|cx| cx.quit());
-                    return;
-                }
-            };
-            app.update(|cx| cx.activate(true));
-
-            while let Some(command) = tray_rx.recv().await {
-                if matches!(command, TrayCommand::Quit) {
-                    app.update(|cx| cx.quit());
-                    break;
-                }
-                let toggle = matches!(command, TrayCommand::ToggleMainWindow);
-                let existing = app.update(|cx| {
-                    window.update(cx, |_, window, _| {
-                        if toggle && window.is_visible() {
-                            window.remove_window();
-                            false
-                        } else {
-                            window.activate_window();
-                            true
-                        }
-                    })
-                });
-                let activate = match existing {
-                    Ok(activate) => activate,
-                    Err(_) => {
-                        let opening = app.update(|cx| {
-                            oplus_connect_gui::open_main_window(cx, Some(root.clone()))
-                        });
-                        match opening.await {
-                            Ok((opened, _)) => {
-                                window = opened;
-                                true
-                            }
-                            Err(error) => {
-                                warn!("cannot reopen main window: {error:#}");
-                                false
-                            }
-                        }
-                    }
-                };
-                if activate {
-                    app.update(|cx| cx.activate(true));
-                }
-            }
-        })
-        .detach();
+        oplus_connect_gui::run_windows(cx, tray_tx, tray_rx);
     });
-
     info!("OPLUS CONNECT GUI exiting, shutting down in-process daemon...");
     oplus_connect_gui::shutdown_in_process_daemon();
 }

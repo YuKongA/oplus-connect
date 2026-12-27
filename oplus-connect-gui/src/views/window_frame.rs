@@ -1,6 +1,7 @@
 use crate::i18n::Locale;
 use crate::state::*;
 use crate::theme::ThemePalette;
+use crate::views::components::ControlExt;
 #[cfg(not(target_os = "macos"))]
 use crate::views::components::FONT_BODY_LG;
 use crate::views::components::{
@@ -194,13 +195,13 @@ impl WindowFrame {
                 transparent_black()
             })
             .cursor_pointer()
-            .aria_label(label)
+            .control(label, true, palette)
+            .aria_selected(selected)
             .hover(move |s| if selected { s } else { s.bg(hover_bg) })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.state.active_tab = tab;
                 this.state.clear_confirm();
-                this.focus_root(window, cx);
                 cx.notify();
             }))
             .flex()
@@ -293,11 +294,12 @@ impl WindowFrame {
                 transparent_black()
             })
             .cursor_pointer()
-            .aria_label(locale.text("sidebar.settings"))
+            .control(locale.text("sidebar.settings"), true, palette)
+            .aria_expanded(is_open)
             .hover(move |s| if is_open { s } else { s.bg(hover_bg) })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_settings(window, cx);
+                this.show_settings(window, cx);
             }))
             .flex()
             .items_center()

@@ -5,10 +5,9 @@ use crate::i18n::Locale;
 use crate::state::{ConnectionRequest, PendingApproval};
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    RADIUS_DIALOG, UiButtonSize, UiButtonVariant, ui_button, ui_grouped_card, ui_icon_button,
-    ui_kv_row,
+    DIALOG_INSET_PX, DIALOG_WIDTH_PX, RADIUS_DIALOG, UiButtonSize, UiButtonVariant, dialog_bg,
+    dialog_header, ui_button, ui_grouped_card, ui_kv_row,
 };
-use gpui_kit::assets::IconName;
 use gpui_kit::base::{Dialog, DialogPopup};
 use gpui_kit::component::{WindowExt, window_paddings};
 use gpui_kit::prelude::FluentBuilder;
@@ -77,108 +76,116 @@ impl ConfirmModal {
                 paddings.top + paddings.bottom,
             );
         let title = locale.text("approval.title");
-        let card_bg = if palette.is_dark {
-            palette.bg_canvas
+        let req = if let Some(pending) = visible {
+            self.closing = None;
+            &pending.request
         } else {
-            palette.card_bg
+            self.closing.as_ref()?
         };
-
-        let Some(pending) = visible else {
-            let req = self.closing.as_ref()?;
-            let device_name = if req.device_name.is_empty() {
-                locale.text("approval.default_name")
-            } else {
-                req.device_name.as_str()
-            };
-            let card = div()
-                .w(px(420.).min(view_size.width))
-                .max_h(view_size.height)
-                .mt(px((1.0 - progress) * 12.0))
-                .opacity(progress)
-                .rounded(px(RADIUS_DIALOG))
-                .bg(card_bg)
-                .shadow(vec![BoxShadow {
-                    color: palette.shadow_lg.opacity(progress),
-                    blur_radius: px(24.0),
-                    spread_radius: px(0.0),
-                    offset: point(px(0.0), px(8.0)),
-                    inset: false,
-                }])
-                .p(px(20.0))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(17.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(title),
-                        )
-                        .child(ui_icon_button(
-                            "dismiss-connection-closing",
-                            IconName::X,
-                            palette.text_secondary,
-                            locale.text("approval.close"),
-                            true,
-                            palette,
-                        )),
-                )
-                .child(Self::details_card(req, device_name, locale, palette))
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(ui_button(
-                            "reject-connection-closing",
+        let device_name = if req.device_name.is_empty() {
+            locale.text("approval.default_name")
+        } else {
+            req.device_name.as_str()
+        };
+        let respond = |decision| {
+            let request = req.clone();
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                Self::respond(view, &request, decision, cx);
+            })
+        };
+        // Keep exactly the same card while fading out, without an active
+        // dialog, tab stops or handlers that could answer another request.
+        let responding = visible.is_some_and(|p| p.responding);
+        let disabled = responding || visible.is_none();
+        let card = div()
+            .id("approval-content")
+            .w(px(DIALOG_WIDTH_PX).min(view_size.width))
+            .max_h(view_size.height)
+            .mt(px((1.0 - progress) * 12.0))
+            .opacity(progress)
+            .rounded(px(RADIUS_DIALOG))
+            .bg(dialog_bg(palette))
+            .shadow(vec![BoxShadow {
+                color: palette.shadow_lg.opacity(progress),
+                blur_radius: px(24.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(8.0)),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .child(dialog_header(
+                title,
+                "dismiss-connection",
+                disabled,
+                locale,
+                palette,
+                respond(Decision::Dismiss),
+            ))
+            .child(
+                div()
+                    .id("approval-details")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(DIALOG_INSET_PX))
+                    .child(Self::details_card(req, device_name, locale, palette)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap(px(8.))
+                    .pt(px(14.))
+                    .px(px(DIALOG_INSET_PX))
+                    .pb(px(DIALOG_INSET_PX))
+                    .child(
+                        ui_button(
+                            "reject-connection",
                             locale.text("approval.reject"),
                             UiButtonVariant::Subtle,
                             UiButtonSize::Md,
-                            true,
+                            disabled,
                             palette,
-                        ))
-                        .child(ui_button(
-                            "accept-connection-closing",
-                            locale.text("approval.allow"),
+                        )
+                        .when(!disabled, |el| el.on_click(respond(Decision::Reject))),
+                    )
+                    .child(
+                        ui_button(
+                            "accept-connection",
+                            locale.text(if responding {
+                                "approval.responding"
+                            } else {
+                                "approval.allow"
+                            }),
                             UiButtonVariant::Primary,
                             UiButtonSize::Md,
-                            true,
+                            disabled,
                             palette,
-                        )),
-                );
+                        )
+                        .when(!disabled, |el| el.on_click(respond(Decision::Accept))),
+                    ),
+            )
+            .test_support();
+        let overlay = div()
+            .absolute()
+            .inset_0()
+            .rounded_tl(inner.top_left)
+            .rounded_tr(inner.top_right)
+            .rounded_bl(inner.bottom_left)
+            .rounded_br(inner.bottom_right)
+            .bg(palette.scrim_light.opacity(progress));
+        if visible.is_none() {
             return Some(
-                div()
+                overlay
                     .id("approval-closing")
-                    .absolute()
-                    .inset_0()
-                    .rounded_tl(inner.top_left)
-                    .rounded_tr(inner.top_right)
-                    .rounded_bl(inner.bottom_left)
-                    .rounded_br(inner.bottom_right)
-                    .bg(palette.scrim_light.opacity(progress))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(card)
                     .into_any_element(),
             );
-        };
-
-        self.closing = None;
-        let req = &pending.request;
-        let device_name = if req.device_name.is_empty() {
-            locale.text("approval.default_name")
-        } else {
-            req.device_name.as_str()
-        };
+        }
         let shown = self.shown.get_or_insert_with(|| {
             let restore = window.focused(cx).map(|focus| focus.downgrade());
             let focus = cx.focus_handle();
@@ -190,102 +197,6 @@ impl ConfirmModal {
                 restore,
             }
         });
-
-        let respond = |decision| {
-            let request = req.clone();
-            cx.listener(move |view, _: &ClickEvent, _, cx| {
-                Self::respond(view, &request, decision, cx);
-            })
-        };
-        let popup = DialogPopup::new()
-            .w(px(420.).min(view_size.width))
-            .max_h(view_size.height)
-            .mt(px((1.0 - progress) * 12.0))
-            .opacity(progress)
-            .rounded(px(RADIUS_DIALOG))
-            .bg(card_bg)
-            .shadow(vec![BoxShadow {
-                color: palette.shadow_lg.opacity(progress),
-                blur_radius: px(24.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(8.0)),
-                inset: false,
-            }])
-            .child(
-                div()
-                    .id("approval-content")
-                    .max_h(view_size.height)
-                    .overflow_y_scroll()
-                    .p(px(20.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(title),
-                            )
-                            .child(
-                                ui_icon_button(
-                                    "dismiss-connection",
-                                    IconName::X,
-                                    palette.text_secondary,
-                                    locale.text("approval.close"),
-                                    pending.responding,
-                                    palette,
-                                )
-                                .when(!pending.responding, |el| {
-                                    el.on_click(respond(Decision::Dismiss))
-                                }),
-                            ),
-                    )
-                    .child(Self::details_card(req, device_name, locale, palette))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
-                                ui_button(
-                                    "reject-connection",
-                                    locale.text("approval.reject"),
-                                    UiButtonVariant::Subtle,
-                                    UiButtonSize::Md,
-                                    pending.responding,
-                                    palette,
-                                )
-                                .when(!pending.responding, |el| {
-                                    el.on_click(respond(Decision::Reject))
-                                }),
-                            )
-                            .child(
-                                ui_button(
-                                    "accept-connection",
-                                    locale.text(if pending.responding {
-                                        "approval.responding"
-                                    } else {
-                                        "approval.allow"
-                                    }),
-                                    UiButtonVariant::Primary,
-                                    UiButtonSize::Md,
-                                    pending.responding,
-                                    palette,
-                                )
-                                .when(!pending.responding, |el| {
-                                    el.on_click(respond(Decision::Accept))
-                                }),
-                            ),
-                    ),
-            );
         let dialog = Dialog::new(cx)
             .top(paddings.top)
             .left(paddings.left)
@@ -296,18 +207,11 @@ impl ConfirmModal {
             .close_on_backdrop_press(false)
             .close_on_escape(false)
             .backdrop(div().size_full().occlude())
-            .popup(popup);
+            .popup(DialogPopup::new().child(card));
         Some(
-            div()
+            overlay
                 .id(("approval", Rc::as_ptr(req) as usize))
-                .absolute()
-                .inset_0()
                 .occlude()
-                .rounded_tl(inner.top_left)
-                .rounded_tr(inner.top_right)
-                .rounded_bl(inner.bottom_left)
-                .rounded_br(inner.bottom_right)
-                .bg(palette.scrim_light.opacity(progress))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(dialog)
                 .into_any_element(),
@@ -397,16 +301,14 @@ impl ConfirmModal {
                 }
                 match result {
                     Ok(true) if matches!(decision, Decision::Accept) => {
-                        view.state.set_toast("approval.allowed")
+                        view.toast(cx, "approval.allowed")
                     }
-                    Ok(true) => view.state.set_toast("approval.rejected"),
-                    Ok(false) => view.state.set_toast("device.request_expired"),
-                    Err(error) => view
-                        .state
-                        .set_toast(diagnostic::message(diagnostic::context(
-                            "approval.failed",
-                            error,
-                        ))),
+                    Ok(true) => view.toast(cx, "approval.rejected"),
+                    Ok(false) => view.toast(cx, "device.request_expired"),
+                    Err(error) => view.toast(
+                        cx,
+                        diagnostic::message(diagnostic::context("approval.failed", error)),
+                    ),
                 }
                 cx.notify();
             });

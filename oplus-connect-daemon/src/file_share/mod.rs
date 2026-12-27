@@ -9,6 +9,7 @@ pub mod receive;
 pub mod send;
 pub mod tls;
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,11 +23,14 @@ use tokio::sync::mpsc;
 
 use crate::state::AppState;
 
-const MAX_TRANSFER_HISTORY: usize = 50;
+pub const MAX_TRANSFER_HISTORY: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileTransferRecord {
+    /// Local attempt identity. Never reuse a remote offer ID as a registry key.
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_task_id: Option<String>,
     pub device_id: String,
     /// `"outgoing"` (PC → phone) or `"incoming"` (phone → PC).
     pub direction: String,
@@ -40,9 +44,35 @@ pub struct FileTransferRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub timestamp: u64,
+    /// Ordered per task under the registry lock. Older daemons omit this field.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl FileTransferRecord {
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "waiting" | "sending" | "receiving")
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.direction == "outgoing" && matches!(self.state.as_str(), "waiting" | "sending")
+    }
+
+    /// Both IPC transports carry the same revision. Older peers still have a
+    /// monotonic state machine, even when two updates share a timestamp.
+    pub fn supersedes(&self, previous: &Self) -> bool {
+        if !previous.is_active() || (self.state == "waiting" && previous.state != "waiting") {
+            return false;
+        }
+        if self.revision != 0 && previous.revision != 0 {
+            return self.revision > previous.revision;
+        }
+        !self.is_active()
+            || self.transferred_bytes > previous.transferred_bytes
+            || (self.transferred_bytes == previous.transferred_bytes
+                && self.state != previous.state)
+    }
+
     pub fn new(
         id: String,
         device_id: String,
@@ -58,6 +88,7 @@ impl FileTransferRecord {
             .as_secs();
         Self {
             id,
+            remote_task_id: None,
             device_id,
             direction: direction.to_string(),
             state: state.to_string(),
@@ -67,6 +98,7 @@ impl FileTransferRecord {
             destination_dir,
             error: None,
             timestamp,
+            revision: 0,
         }
     }
 }
@@ -98,12 +130,66 @@ pub fn validate_download_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct TransferBook {
+    active: Vec<FileTransferRecord>,
+    history: VecDeque<FileTransferRecord>,
+}
+
+impl TransferBook {
+    fn record(&mut self, record: &mut FileTransferRecord) -> bool {
+        // Serialize admission with the version assignment. Copies from the
+        // workers are observations, not authoritative version numbers.
+        record.revision = 0;
+        if let Some(i) = self.active.iter().position(|r| r.id == record.id) {
+            let previous = &self.active[i];
+            if !record.supersedes(previous) {
+                return false;
+            }
+            record.transferred_bytes = record.transferred_bytes.max(previous.transferred_bytes);
+            record.revision = previous.revision + 1;
+            if record.is_active() {
+                self.active[i] = record.clone();
+                return true;
+            }
+            self.active.remove(i);
+        } else {
+            if self.history.iter().any(|r| r.id == record.id) {
+                return false;
+            }
+            record.revision = 1;
+            if record.is_active() {
+                self.active.insert(0, record.clone());
+                return true;
+            }
+        }
+        self.history.push_front(record.clone());
+        self.history.truncate(MAX_TRANSFER_HISTORY);
+        true
+    }
+}
+
+#[derive(Default)]
+struct DownloadDirectory {
+    applied: u64,
+    path: Option<PathBuf>,
+}
+
+impl DownloadDirectory {
+    fn resolved(&self) -> PathBuf {
+        self.path
+            .clone()
+            .unwrap_or_else(receive::default_download_dir)
+    }
+}
+
 /// Process-wide registry owned by `AppState` tracking the active OPPO Share
 /// link and recent file transfers.
 pub struct FileShareRegistry {
-    transfers: Mutex<Vec<FileTransferRecord>>,
+    transfers: Mutex<TransferBook>,
     broadcaster: Mutex<Option<EventBroadcaster>>,
-    download_dir: Mutex<Option<PathBuf>>,
+    download_dir: Mutex<DownloadDirectory>,
+    next_request: AtomicU64,
 }
 
 impl Default for FileShareRegistry {
@@ -115,21 +201,41 @@ impl Default for FileShareRegistry {
 impl FileShareRegistry {
     pub fn new() -> Self {
         Self {
-            transfers: Mutex::new(Vec::new()),
+            transfers: Mutex::default(),
             broadcaster: Mutex::new(None),
-            download_dir: Mutex::new(None),
+            download_dir: Mutex::default(),
+            next_request: AtomicU64::new(1),
         }
     }
 
     /// Overrides the phone → PC receive folder; `None` restores env/default.
     /// Returns the resolved effective receive folder.
     pub fn set_download_dir(&self, dir: Option<PathBuf>) -> Result<PathBuf, String> {
+        self.apply_download_dir(self.request_order(), dir)?
+            .ok_or_else(|| "Download folder update superseded".into())
+    }
+
+    // Shared by both sockets. Allocate before spawning or reading the request:
+    // a timed-out client's handler can still be running when the GUI retries.
+    pub(crate) fn request_order(&self) -> u64 {
+        self.next_request.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn apply_download_dir(
+        &self,
+        order: u64,
+        dir: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, String> {
         if let Some(ref dir) = dir {
             validate_download_dir(dir)?;
         }
-        let mut guard = self.download_dir.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = dir;
-        Ok(guard.clone().unwrap_or_else(receive::default_download_dir))
+        let mut folder = self.download_dir.lock().unwrap_or_else(|p| p.into_inner());
+        if order < folder.applied {
+            return Ok(None);
+        }
+        folder.applied = order;
+        folder.path = dir;
+        Ok(Some(folder.resolved()))
     }
 
     /// Resolved receive folder: IPC setting, then `OPLUS_DOWNLOAD_DIR`, then default.
@@ -137,8 +243,7 @@ impl FileShareRegistry {
         self.download_dir
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .unwrap_or_else(receive::default_download_dir)
+            .resolved()
     }
 
     pub fn set_broadcaster(&self, broadcaster: EventBroadcaster) {
@@ -178,9 +283,9 @@ impl FileShareRegistry {
         self: &Arc<Self>,
         device_id: Option<&str>,
         paths: &[PathBuf],
-        cleanup_after_send: bool,
+        staged_images: bool,
     ) -> Result<String, String> {
-        send::queue_paths(Arc::clone(self), device_id, paths, cleanup_after_send).await
+        send::queue_paths(Arc::clone(self), device_id, paths, staged_images).await
     }
 
     /// Cancels an active outgoing transfer task.
@@ -198,25 +303,27 @@ impl FileShareRegistry {
         send::ready_device_ids()
     }
 
-    /// Returns recent transfer records, newest first.
+    /// All live transfers followed by the most recent completions, newest first.
     pub fn list_transfers(&self) -> Vec<FileTransferRecord> {
+        let book = self.transfers.lock().unwrap_or_else(|p| p.into_inner());
+        book.active.iter().chain(&book.history).cloned().collect()
+    }
+
+    /// Both IPC transports use the version assigned in the same critical section.
+    pub fn record_update(&self, mut record: FileTransferRecord) {
+        if self.commit_transfer(&mut record) {
+            self.broadcast_transfer(record);
+        }
+    }
+
+    fn commit_transfer(&self, record: &mut FileTransferRecord) -> bool {
         self.transfers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .record(record)
     }
 
-    /// Inserts or updates a transfer record and broadcasts `file_transfer_update`.
-    pub fn record_update(&self, record: FileTransferRecord) {
-        {
-            let mut list = self.transfers.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = list.iter_mut().find(|r| r.id == record.id) {
-                *existing = record.clone();
-            } else {
-                list.insert(0, record.clone());
-                list.truncate(MAX_TRANSFER_HISTORY);
-            }
-        }
+    fn broadcast_transfer(&self, record: FileTransferRecord) {
         let payload = serde_json::json!({
             "event": "file_transfer_update",
             "data": record,
@@ -287,6 +394,67 @@ impl FileShareManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_task_retains_its_revision_across_history_eviction() {
+        let registry = FileShareRegistry::new();
+        let mut large = FileTransferRecord::new(
+            "large".into(),
+            "peer".into(),
+            "outgoing",
+            "waiting",
+            vec![],
+            100,
+            None,
+        );
+        registry.record_update(large.clone());
+        large.state = "sending".into();
+        registry.record_update(large.clone());
+        for n in 0..=MAX_TRANSFER_HISTORY {
+            let mut small = large.clone();
+            small.id = n.to_string();
+            small.state = "done".into();
+            registry.record_update(small);
+        }
+        let snapshot = registry.list_transfers();
+        assert_eq!(snapshot.len(), MAX_TRANSFER_HISTORY + 1);
+        assert!(snapshot[0].can_cancel());
+        assert_eq!(snapshot[0].revision, 2);
+        large.state = "done".into();
+        registry.record_update(large);
+        let final_list = registry.list_transfers();
+        assert_eq!(final_list.len(), MAX_TRANSFER_HISTORY);
+        assert_eq!(final_list[0].id, "large");
+        assert_eq!(final_list[0].revision, 3);
+    }
+
+    #[test]
+    fn late_progress_cannot_reopen_or_rewind_a_transfer() {
+        let registry = FileShareRegistry::new();
+        let mut item = FileTransferRecord::new(
+            "a".into(),
+            "phone".into(),
+            "outgoing",
+            "sending",
+            vec![],
+            100,
+            None,
+        );
+        item.transferred_bytes = 90;
+        registry.record_update(item.clone());
+        item.transferred_bytes = 30;
+        registry.record_update(item.clone());
+        assert_eq!(registry.list_transfers()[0].transferred_bytes, 90);
+        let mut ended = item.clone();
+        ended.state = "cancelled".into();
+        registry.record_update(ended);
+        item.transferred_bytes = 100;
+        registry.record_update(item);
+        let final_item = &registry.list_transfers()[0];
+        assert_eq!(final_item.state, "cancelled");
+        assert_eq!(final_item.transferred_bytes, 90);
+        assert_eq!(final_item.revision, 2);
+    }
 
     #[test]
     fn download_dir_override_validates_and_resolves() {

@@ -3,7 +3,7 @@
 //! The daemon adapter owns signaling transport; no frames cross that boundary.
 //! Both Linux and macOS use `str0m` for WebRTC; Linux decodes via FFmpeg VA-API/SW + PipeWire/Opus,
 //! and macOS uses VideoToolbox + AudioToolbox.
-use crate::cast_input::InputFrame;
+use crate::cast_input::{InputFrame, InputPermit};
 #[cfg(any(target_os = "macos", test))]
 use anyhow::Context;
 use anyhow::{Result, bail};
@@ -279,8 +279,28 @@ impl SharedStatus {
     }
 }
 
-pub(crate) enum MediaInput {
-    Frame(InputFrame),
+pub(crate) struct MediaInput {
+    pub permit: InputPermit,
+    pub command: MediaCommand,
+}
+
+impl MediaInput {
+    /// Overflow at either hop can lose an up. Revoke before returning the
+    /// error so the media thread can only finish already submitted gestures.
+    pub(crate) fn enqueue(self, sender: &mpsc::Sender<Self>) -> Result<()> {
+        match sender.try_send(self) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(input)) => {
+                input.permit.stop();
+                bail!("cast input queue is full")
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => bail!("cast input queue is closed"),
+        }
+    }
+}
+
+pub(crate) enum MediaCommand {
+    Frame { frame: InputFrame, locked: bool },
     WakeLockScreen,
 }
 

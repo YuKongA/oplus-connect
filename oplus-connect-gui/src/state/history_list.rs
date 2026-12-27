@@ -1,6 +1,11 @@
-use super::{AppState, ClipboardFilter, ClipboardRecord, ClipboardSource, NotificationRecord};
-use gpui_kit::{ListAlignment, ListOffset, ListState, Pixels, SharedString, px};
-use std::cell::RefCell;
+use super::{
+    AppState, ClipboardFilter, ClipboardRecord, ClipboardSource, NavTab, NotificationRecord,
+};
+use gpui_kit::{
+    App, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState, Pixels, SharedString,
+    WeakFocusHandle, Window, px,
+};
+use std::{cell::RefCell, collections::HashMap};
 
 /// Source indices change on every prepend. Keys identify rows for GPUI's height
 /// cache and scroll anchor; indices make rendering a visible row constant-time.
@@ -9,13 +14,67 @@ struct Row {
     source_index: usize,
 }
 
+struct RowFocus {
+    handle: FocusHandle,
+    index: usize,
+}
+
 struct Projection {
     rows: Vec<Row>,
     scratch: Vec<Row>,
+    focus: HashMap<SharedString, RowFocus>,
+    last_focus: Option<WeakFocusHandle>,
     dirty: bool,
     filter: ClipboardFilter,
     query: String,
     rem_size: Option<Pixels>,
+}
+
+impl Projection {
+    fn focused_index(&self, window: &Window, cx: &App) -> Option<usize> {
+        let focused = window.focused(cx)?;
+        self.focus
+            .values()
+            .find(|row| row.handle.contains(&focused, window))
+            .map(|row| row.index)
+    }
+
+    fn reconcile_focus(&mut self, window: &mut Window, cx: &mut App) {
+        let focused = self.focused_index(window, cx);
+        for (index, row) in self.scratch.iter().enumerate() {
+            if let Some(existing) = self.focus.get_mut(&row.key) {
+                existing.index = index;
+            } else {
+                // Explicitly tracked handles supply their own tab-stop flag.
+                self.focus.insert(
+                    row.key.clone(),
+                    RowFocus {
+                        handle: cx.focus_handle().tab_stop(true),
+                        index,
+                    },
+                );
+            }
+        }
+        self.focus
+            .retain(|key, row| self.scratch.get(row.index).is_some_and(|r| r.key == *key));
+
+        // Keep the actual focused control (including a child button) when a
+        // record moves. If it disappeared, prefer its next surviving sibling,
+        // never an unrelated incoming record that now occupies the same slot.
+        if let Some(ix) = focused
+            && !self.focus.contains_key(&self.rows[ix].key)
+        {
+            let neighbor = self.rows[ix + 1..]
+                .iter()
+                .chain(self.rows[..ix].iter().rev())
+                .find_map(|row| self.focus.get(&row.key));
+            if let Some(row) = neighbor {
+                row.handle.focus(window, cx);
+            } else {
+                window.blur(cx);
+            }
+        }
+    }
 }
 
 pub(super) struct HistoryList {
@@ -30,6 +89,8 @@ impl Default for HistoryList {
             projection: RefCell::new(Projection {
                 rows: Vec::new(),
                 scratch: Vec::new(),
+                focus: HashMap::new(),
+                last_focus: None,
                 dirty: true,
                 filter: ClipboardFilter::All,
                 query: String::new(),
@@ -58,14 +119,16 @@ impl HistoryList {
         &self,
         filter: ClipboardFilter,
         query: &str,
-        rem_size: Pixels,
+        window: &mut Window,
+        cx: &mut App,
         fill: impl FnOnce(&str, &mut Vec<Row>),
     ) -> ListState {
         let p = &mut *self.projection.borrow_mut();
         let query = query.trim();
         if p.dirty || p.filter != filter || p.query != query {
             fill(&query.to_lowercase(), &mut p.scratch);
-            reconcile(&self.native, &p.rows, &p.scratch);
+            p.reconcile_focus(window, cx);
+            reconcile(&self.native, &p.rows, &p.scratch, &p.focus);
             std::mem::swap(&mut p.rows, &mut p.scratch);
             p.scratch.clear();
             p.dirty = false;
@@ -75,21 +138,52 @@ impl HistoryList {
             }
         }
         // List itself invalidates wrap measurements when its content width changes.
+        let rem_size = window.rem_size();
         if p.rem_size
             .replace(rem_size)
             .is_some_and(|prev| prev != rem_size)
         {
             self.native.remeasure();
         }
+        // Tab can land on a clipped row or one of its buttons. Only reveal on
+        // focus changes: scrolling or a background prepend must not snap back.
+        let focused = window.focused(cx).map(|handle| handle.downgrade());
+        if p.last_focus != focused {
+            p.last_focus = focused;
+            if window.last_input_was_keyboard()
+                && let Some(index) = p.focused_index(window, cx)
+            {
+                self.reveal(index);
+            }
+        }
         self.native.clone()
     }
 
-    fn source_index(&self, ix: usize) -> usize {
-        self.projection.borrow().rows[ix].source_index
+    fn row(&self, ix: usize) -> (usize, FocusHandle) {
+        let p = self.projection.borrow();
+        let row = &p.rows[ix];
+        (row.source_index, p.focus[&row.key].handle.clone())
+    }
+
+    fn reveal(&self, index: usize) {
+        // Unknown heights cannot be summed reliably, and oversized notifications
+        // need their header (including delete), not their last line, in view.
+        if self
+            .native
+            .bounds_for_item(index)
+            .is_none_or(|bounds| bounds.size.height > self.native.viewport_bounds().size.height)
+        {
+            self.native.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        } else {
+            self.native.scroll_to_reveal_item(index);
+        }
     }
 }
 
-fn reconcile(list: &ListState, old: &[Row], new: &[Row]) {
+fn reconcile(list: &ListState, old: &[Row], new: &[Row], focus: &HashMap<SharedString, RowFocus>) {
     let prefix = old
         .iter()
         .zip(new)
@@ -116,7 +210,12 @@ fn reconcile(list: &ListState, old: &[Row], new: &[Row]) {
         .take_while(|(a, b)| a.key == b.key)
         .count();
     if prefix + suffix != old_end || prefix + suffix != new.len() {
-        list.splice(prefix..old_end - suffix, new.len() - prefix - suffix);
+        list.splice_focusable(
+            prefix..old_end - suffix,
+            new[prefix..new.len() - suffix]
+                .iter()
+                .map(|row| Some(focus[&row.key].handle.clone())),
+        );
     }
     // Stay pinned to newest at the top. Else keep the same record AND pixel
     // offset across prepends, filters and moves even inside the spliced range.
@@ -135,9 +234,13 @@ fn reconcile(list: &ListState, old: &[Row], new: &[Row]) {
 }
 
 impl AppState {
-    pub(crate) fn clipboard_list_state(&self, rem: Pixels) -> ListState {
-        self.clipboard_list
-            .prepare(self.clipboard_filter, &self.search_query, rem, |q, rows| {
+    pub(crate) fn clipboard_list_state(&self, window: &mut Window, cx: &mut App) -> ListState {
+        self.clipboard_list.prepare(
+            self.clipboard_filter,
+            &self.search_query,
+            window,
+            cx,
+            |q, rows| {
                 for (source_index, record) in self.clipboard_history.iter().enumerate() {
                     let include = match self.clipboard_filter {
                         ClipboardFilter::All => true,
@@ -154,16 +257,22 @@ impl AppState {
                         });
                     }
                 }
-            })
+            },
+        )
     }
 
-    pub(crate) fn clipboard_row(&self, index: usize) -> &ClipboardRecord {
-        &self.clipboard_history[self.clipboard_list.source_index(index)]
+    pub(crate) fn clipboard_row(&self, index: usize) -> (&ClipboardRecord, FocusHandle) {
+        let (source, focus) = self.clipboard_list.row(index);
+        (&self.clipboard_history[source], focus)
     }
 
-    pub(crate) fn notification_list_state(&self, rem: Pixels) -> ListState {
-        self.notification_list
-            .prepare(ClipboardFilter::All, &self.search_query, rem, |q, rows| {
+    pub(crate) fn notification_list_state(&self, window: &mut Window, cx: &mut App) -> ListState {
+        self.notification_list.prepare(
+            ClipboardFilter::All,
+            &self.search_query,
+            window,
+            cx,
+            |q, rows| {
                 for (source_index, record) in self.notification_history.iter().enumerate() {
                     if q.is_empty()
                         || record.title.to_lowercase().contains(q)
@@ -176,17 +285,76 @@ impl AppState {
                         });
                     }
                 }
-            })
+            },
+        )
     }
 
-    pub(crate) fn notification_row(&self, index: usize) -> &NotificationRecord {
-        &self.notification_history[self.notification_list.source_index(index)]
+    pub(crate) fn notification_row(&self, index: usize) -> (&NotificationRecord, FocusHandle) {
+        let (source, focus) = self.notification_list.row(index);
+        (&self.notification_history[source], focus)
+    }
+
+    pub(crate) fn history_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.modified()
+            || !matches!(key, "up" | "down" | "delete" | "backspace")
+        {
+            return false;
+        }
+        let list = match self.active_tab {
+            NavTab::Clipboard => &self.clipboard_list,
+            NavTab::Notifications => &self.notification_list,
+            _ => return false,
+        };
+        let mut p = list.projection.borrow_mut();
+        let Some(index) = p.focused_index(window, cx) else {
+            return false;
+        };
+        if matches!(key, "up" | "down") {
+            let target = if key == "up" {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(p.rows.len() - 1)
+            };
+            let handle = &p.focus[&p.rows[target].key].handle;
+            handle.focus(window, cx);
+            p.last_focus = Some(handle.downgrade());
+            list.reveal(target);
+        } else if !event.is_held {
+            let key = p.rows[index].key.clone();
+            drop(p);
+            self.clear_confirm();
+            if self.active_tab == NavTab::Clipboard {
+                self.delete_clipboard_record(&key);
+            } else {
+                self.delete_notification_by_key(&key);
+            }
+        }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Keystroke, TestAppContext};
+
+    fn with_window(test: impl FnOnce(&mut Window, &mut App)) {
+        TestAppContext::single().add_empty_window().update(test);
+    }
+
+    fn key(name: &'static str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke::parse(name).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
 
     #[test]
     fn blank_and_immediate_duplicate_clipboards_do_not_change_history() {
@@ -249,69 +417,109 @@ mod tests {
 
     #[test]
     fn clipboard_projection_handles_filter_changes_and_hidden_prepends() {
-        let mut app = AppState::new();
-        app.add_clipboard_record("Local", true, None, None);
-        let local = app.clipboard_history[0].id.clone();
-        app.add_clipboard_record("Remote", false, Some("B"), Some("平板"));
-        app.clipboard_filter = ClipboardFilter::Local;
-        let list = app.clipboard_list_state(px(16.));
-        assert_eq!(list.item_count(), 1);
-        assert_eq!(app.clipboard_row(0).id, local);
-        app.add_clipboard_record("Second remote", false, Some("B"), Some("平板"));
-        app.clipboard_list_state(px(16.));
-        assert_eq!(app.clipboard_row(0).id, local);
-        app.clipboard_filter = ClipboardFilter::Remote;
-        app.search_query = " SECOND ".into();
-        app.clipboard_list_state(px(16.));
-        assert_eq!(list.item_count(), 1);
-        assert_eq!(app.clipboard_row(0).content, "Second remote");
-        app.toggle_clipboard_favorite(&local);
-        app.clipboard_filter = ClipboardFilter::Favorites;
-        app.search_query.clear();
-        app.clear_clipboard_records();
-        app.clipboard_list_state(px(16.));
-        assert_eq!(list.item_count(), 1);
-        assert_eq!(app.clipboard_row(0).id, local);
-        app.delete_clipboard_record(&local);
-        app.clipboard_list_state(px(16.));
-        assert_eq!(list.item_count(), 0);
+        with_window(|window, cx| {
+            let mut app = AppState::new();
+            app.add_clipboard_record("Local", true, None, None);
+            let local = app.clipboard_history[0].id.clone();
+            app.add_clipboard_record("Remote", false, Some("B"), Some("平板"));
+            app.clipboard_filter = ClipboardFilter::Local;
+            let list = app.clipboard_list_state(window, cx);
+            assert_eq!(list.item_count(), 1);
+            assert_eq!(app.clipboard_row(0).0.id, local);
+            let focus = app.clipboard_row(0).1;
+            focus.focus(window, cx);
+            app.add_clipboard_record("Second remote", false, Some("B"), Some("平板"));
+            app.clipboard_list_state(window, cx);
+            assert_eq!(app.clipboard_row(0).0.id, local);
+            assert_eq!(app.clipboard_row(0).1, focus);
+            app.clipboard_filter = ClipboardFilter::Remote;
+            app.search_query = " SECOND ".into();
+            app.clipboard_list_state(window, cx);
+            assert_eq!(list.item_count(), 1);
+            assert_eq!(app.clipboard_row(0).0.content, "Second remote");
+            assert!(window.focused(cx).is_none());
+            app.toggle_clipboard_favorite(&local);
+            app.clipboard_filter = ClipboardFilter::Favorites;
+            app.search_query.clear();
+            app.clear_clipboard_records();
+            app.clipboard_list_state(window, cx);
+            assert_eq!(list.item_count(), 1);
+            assert_eq!(app.clipboard_row(0).0.id, local);
+            app.delete_clipboard_record(&local);
+            app.clipboard_list_state(window, cx);
+            assert_eq!(list.item_count(), 0);
+        });
     }
 
     #[test]
     fn capped_prepend_preserves_the_scrolled_record_and_pins_the_top() {
-        let mut app = AppState::new();
-        for n in 0..200 {
-            app.add_clipboard_record(&n.to_string(), true, None, None);
-        }
-        let list = app.clipboard_list_state(px(16.));
-        let offset = ListOffset {
-            item_ix: 19,
-            offset_in_item: px(7.),
-        };
-        list.scroll_to(offset);
-        let anchor = app.clipboard_row(19).id.clone();
-        app.add_clipboard_record("200", true, None, None);
-        app.clipboard_list_state(px(16.));
-        assert_eq!(list.item_count(), 200);
-        assert_eq!(
-            list.logical_scroll_top(),
-            ListOffset {
-                item_ix: 20,
-                ..offset
+        with_window(|window, cx| {
+            let mut app = AppState::new();
+            for n in 0..200 {
+                app.add_clipboard_record(&n.to_string(), true, None, None);
             }
-        );
-        assert_eq!(app.clipboard_row(20).id, anchor);
-        list.scroll_to(ListOffset::default());
-        app.add_clipboard_record("201", true, None, None);
-        app.clipboard_list_state(px(16.));
-        assert_eq!(list.logical_scroll_top(), ListOffset::default());
-        assert_eq!(app.clipboard_row(0).content, "201");
+            let list = app.clipboard_list_state(window, cx);
+            let offset = ListOffset {
+                item_ix: 19,
+                offset_in_item: px(7.),
+            };
+            list.scroll_to(offset);
+            let (row, focus) = app.clipboard_row(19);
+            let anchor = row.id.clone();
+            focus.focus(window, cx);
+            app.add_clipboard_record("200", true, None, None);
+            app.clipboard_list_state(window, cx);
+            assert_eq!(list.item_count(), 200);
+            assert_eq!(
+                list.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 20,
+                    ..offset
+                }
+            );
+            assert_eq!(app.clipboard_row(20).0.id, anchor);
+            assert!(app.clipboard_row(20).1.is_focused(window));
+            list.scroll_to(ListOffset::default());
+            app.add_clipboard_record("201", true, None, None);
+            app.clipboard_list_state(window, cx);
+            assert_eq!(list.logical_scroll_top(), ListOffset::default());
+            assert_eq!(app.clipboard_row(0).0.content, "201");
+            assert!(app.clipboard_row(21).1.is_focused(window));
+        });
+    }
+
+    #[test]
+    fn arrows_reveal_unmeasured_rows_and_delete_never_repeats_on_the_next_row() {
+        with_window(|window, cx| {
+            let mut app = AppState::new();
+            app.active_tab = NavTab::Clipboard;
+            for value in ["oldest", "middle", "newest"] {
+                app.add_clipboard_record(value, true, None, None);
+            }
+            let list = app.clipboard_list_state(window, cx);
+            app.clipboard_row(0).1.focus(window, cx);
+            assert!(app.history_key_down(&key("down"), window, cx));
+            assert!(app.clipboard_row(1).1.is_focused(window));
+            assert_eq!(list.logical_scroll_top().item_ix, 1);
+            assert!(!app.history_key_down(&key("enter"), window, cx));
+            assert!(!app.history_key_down(&key("shift-delete"), window, cx));
+            assert!(app.history_key_down(&key("delete"), window, cx));
+            app.clipboard_list_state(window, cx);
+            let mut repeat = key("delete");
+            repeat.is_held = true;
+            assert!(app.history_key_down(&repeat, window, cx));
+            assert_eq!(app.clipboard_history.len(), 2);
+            assert_eq!(app.clipboard_row(1).0.content, "oldest");
+            assert!(app.clipboard_row(1).1.is_focused(window));
+            assert!(app.history_key_down(&key("up"), window, cx));
+            assert!(app.clipboard_row(0).1.is_focused(window));
+            assert_eq!(list.logical_scroll_top(), ListOffset::default());
+        });
     }
 
     #[test]
     fn notification_replacement_reorders_and_updates_filtered_rows_without_losing_anchor() {
         let record = |key: &str, content: &str| NotificationRecord {
-            id: content.into(),
             key: key.into(),
             title: "标题".into(),
             label: "应用".into(),
@@ -319,34 +527,50 @@ mod tests {
             icon: None,
             timestamp: chrono::Local::now(),
         };
-        let mut app = AppState::new();
-        for key in ["a", "b", "c"] {
-            app.add_notification_record(record(key, key));
-        }
-        let list = app.notification_list_state(px(16.));
-        let offset = ListOffset {
-            item_ix: 1,
-            offset_in_item: px(3.),
-        };
-        list.scroll_to(offset);
-        app.add_notification_record(record("a", "changed\nmultiline"));
-        app.notification_list_state(px(16.));
-        assert_eq!(list.item_count(), 3);
-        assert_eq!(
-            list.logical_scroll_top(),
-            ListOffset {
-                item_ix: 2,
-                ..offset
+        with_window(|window, cx| {
+            let mut app = AppState::new();
+            app.active_tab = NavTab::Notifications;
+            for key in ["a", "b", "c"] {
+                app.add_notification_record(record(key, key));
             }
-        );
-        assert_eq!(app.notification_row(2).key, "b");
-        app.add_notification_record(record("a", "changed again"));
-        app.search_query = "AGAIN".into();
-        app.notification_list_state(px(18.));
-        assert_eq!(list.item_count(), 1);
-        assert_eq!(app.notification_row(0).content, "changed again");
-        app.clear_notifications();
-        app.notification_list_state(px(18.));
-        assert_eq!(list.item_count(), 0);
+            let list = app.notification_list_state(window, cx);
+            let offset = ListOffset {
+                item_ix: 1,
+                offset_in_item: px(3.),
+            };
+            app.notification_row(2).1.focus(window, cx);
+            app.notification_list_state(window, cx);
+            list.scroll_to(offset);
+            app.add_notification_record(record("a", "changed\nmultiline"));
+            app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 3);
+            assert_eq!(
+                list.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 2,
+                    ..offset
+                }
+            );
+            assert_eq!(app.notification_row(2).0.key, "b");
+            assert!(app.notification_row(0).1.is_focused(window));
+            app.add_notification_record(record("a", "changed again"));
+            app.search_query = "AGAIN".into();
+            window.set_rem_size(px(18.));
+            app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 1);
+            assert_eq!(app.notification_row(0).0.content, "changed again");
+            assert!(app.notification_row(0).1.is_focused(window));
+            assert!(app.history_key_down(&key("backspace"), window, cx));
+            app.notification_list_state(window, cx);
+            assert!(window.focused(cx).is_none());
+            assert_eq!(list.item_count(), 0);
+            assert_eq!(app.notification_history.len(), 2);
+            app.search_query.clear();
+            app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 2);
+            app.clear_notifications();
+            app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 0);
+        });
     }
 }

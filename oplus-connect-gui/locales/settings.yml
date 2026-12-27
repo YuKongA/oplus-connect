@@ -8,8 +8,8 @@ settings:
       en: "General"
       zh-CN: "通用"
     sharing:
-      en: "Sharing"
-      zh-CN: "投屏与共享"
+      en: "Cross-device"
+      zh-CN: "跨设备功能"
   theme:
     title:
       en: "Appearance"
@@ -93,8 +93,20 @@ settings:
       en: "Receive folder"
       zh-CN: "接收文件保存目录"
     default_path:
-      en: "~/Downloads/OPlusConnect"
-      zh-CN: "~/Downloads/OPlusConnect"
+      en: "Default folder"
+      zh-CN: "默认目录"
+    active:
+      en: "In use: %{dir}"
+      zh-CN: "当前使用：%{dir}"
+    unknown:
+      en: "Current folder unavailable"
+      zh-CN: "暂时无法获取当前目录"
+    saved:
+      en: "Saved: %{dir}"
+      zh-CN: "已保存：%{dir}"
+    saving:
+      en: "Saving: %{dir}"
+      zh-CN: "正在保存：%{dir}"
     choose:
       en: "Choose…"
       zh-CN: "选择文件夹…"

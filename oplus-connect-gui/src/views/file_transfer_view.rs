@@ -1,6 +1,7 @@
 use crate::i18n::{Locale, tr};
 use crate::state::*;
 use crate::theme::ThemePalette;
+use crate::views::components::ControlExt;
 use crate::views::components::{
     FONT_CAPTION, FONT_TITLE, PageLayout, RADIUS_CARD_LG, RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX,
     RECORD_ICON_PX, RECORD_SIDE_PADDING_PX, RECORD_TITLE_OFFSET_PX, SegmentedOption, SegmentedSize,
@@ -12,45 +13,93 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use oplus_connect_daemon::file_share::FileTransferRecord;
 
 const DEVICE_CARD_HEIGHT_PX: f32 = 82.0;
+const CARD_GAP: f32 = 10.;
+const ACTIVE_ROW_HEIGHT: f32 = 84.;
 
 pub struct FileTransferView;
 
 impl FileTransferView {
-    pub fn render(
+    pub(crate) fn render(
+        state: &AppState,
+        views: &super::WorkspaceRegions,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let layout = PageLayout::for_records(window, cx);
+        let cols = Self::columns(layout);
+        let rows = state
+            .known_devices
+            .iter()
+            .filter(|d| d.is_connected)
+            .count()
+            .max(1)
+            .div_ceil(usize::from(cols));
+        let active = state.transfers.active().len();
+        // Each region has its own overflow. Even if every active task is a
+        // long folder transfer, its controls and recent history stay reachable.
+        let height = f32::from(window.viewport_size().height);
+        let grid = (rows as f32 * (DEVICE_CARD_HEIGHT_PX + CARD_GAP) - CARD_GAP).min(height * 0.26);
+        let targets = StyleRefinement::default()
+            .w_full()
+            .h(px(super::components::PAGE_HEADER_HEIGHT_PX + grid))
+            .flex_shrink_0();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.list_canvas)
+            .child(views.targets.clone().cached(targets))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px(layout.inset)
+                    .pt(px(12.))
+                    .pb(px(20.))
+                    .gap(px(12.))
+                    .when(active > 0, |body| {
+                        body.child(
+                            views.active.clone().cached(
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h(px((active as f32 * ACTIVE_ROW_HEIGHT).min(height * 0.32))),
+                            ),
+                        )
+                    })
+                    .child(
+                        views
+                            .history
+                            .clone()
+                            .cached(StyleRefinement::default().w_full().flex_1().min_h_0()),
+                    ),
+            )
+    }
+
+    fn columns(layout: PageLayout) -> u16 {
+        if layout.content_width >= 820. { 3 } else { 2 }
+    }
+
+    pub(super) fn render_targets(
         state: &AppState,
         palette: ThemePalette,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
         let layout = PageLayout::for_records(window, cx);
-        let target = state.resolved_file_transfer_target();
-        let target_id = target.map(|d| d.device_id.clone());
-        let can_send = target.is_some_and(|d| state.is_file_share_ready(&d.device_id));
-
-        let send_folder_target = target_id.clone();
-        let send_clip_target = target_id.clone();
+        let can_send = state.ready_recipients().next().is_some();
         let download_tooltip = state
             .download_dir
             .as_deref()
             .map(|dir| tr!(locale, "file_share.saved_to", dir = dir))
             .unwrap_or_else(|| locale.text("file_share.open_folder").to_owned());
-
-        let (active_items, history_items): (Vec<&FileTransferItem>, Vec<&FileTransferItem>) = state
-            .file_transfers
-            .iter()
-            .partition(|item| item.is_active());
-
-        let filtered_history: Vec<&FileTransferItem> = history_items
-            .into_iter()
-            .filter(|item| match state.file_transfer_filter {
-                FileTransferFilter::All => true,
-                FileTransferFilter::Outgoing => item.direction == "outgoing",
-                FileTransferFilter::Incoming => item.direction == "incoming",
-            })
-            .collect();
 
         let tools = div().child(
             PageLayout::actions()
@@ -65,8 +114,8 @@ impl FileTransferView {
                         palette,
                     )
                     .when(can_send, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.send_clipboard_image(send_clip_target.clone(), cx);
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.send_clipboard_image(window, cx);
                         }))
                     }),
                 )
@@ -80,10 +129,8 @@ impl FileTransferView {
                         palette,
                     )
                     .when(can_send, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(id) = send_folder_target.clone() {
-                                this.pick_and_send_files(id, true, cx);
-                            }
+                        el.on_click(cx.listener(|this, _, window, cx| {
+                            this.send_folder(window, cx);
                         }))
                     }),
                 )
@@ -105,7 +152,7 @@ impl FileTransferView {
                 }),
         );
 
-        let cols: u16 = if layout.content_width >= 820.0 { 3 } else { 2 };
+        let cols = Self::columns(layout);
 
         layout
             .page(locale.text("file_share.section_title"), palette, tools)
@@ -118,19 +165,7 @@ impl FileTransferView {
                     .w_full()
                     .overflow_y_scroll()
                     .px(layout.inset)
-                    .pb(px(20.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(Self::render_target_cards(state, cols, locale, palette, cx))
-                    .child(Self::render_transfer_panel(
-                        state,
-                        &active_items,
-                        &filtered_history,
-                        locale,
-                        palette,
-                        cx,
-                    )),
+                    .child(Self::render_target_cards(state, cols, locale, palette, cx)),
             )
     }
 
@@ -183,7 +218,7 @@ impl FileTransferView {
                 .into_any_element();
         }
 
-        let mut grid = div().w_full().grid().grid_cols(cols).gap(px(10.0));
+        let mut grid = div().w_full().grid().grid_cols(cols).gap(px(CARD_GAP));
         for device in connected {
             grid = grid.child(Self::render_device_drop_card(
                 state, device, locale, palette, cx,
@@ -289,6 +324,15 @@ impl FileTransferView {
 
         record_surface(palette)
             .id(SharedString::from(format!("ft-card-{}", device.device_id)))
+            .control(
+                format!(
+                    "{} · {}",
+                    locale.text("file_share.send_files"),
+                    device.device_name
+                ),
+                ready,
+                palette,
+            )
             .group(group_name)
             .h(px(DEVICE_CARD_HEIGHT_PX))
             .px(px(RECORD_SIDE_PADDING_PX - 1.0))
@@ -301,32 +345,26 @@ impl FileTransferView {
                             .border_color(palette.accent.opacity(0.38))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.file_transfer_target = Some(click_id.clone());
                         this.pick_and_send_files(click_id.clone(), false, cx);
                     }))
             })
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                let tint = palette.drop_tint;
-                style
-                    .bg(palette.elevated_bg.blend(tint.opacity(if palette.is_dark {
-                        0.10
-                    } else {
-                        0.055
-                    })))
-                    .border_1()
-                    .border_color(tint.opacity(0.45))
+            .when(ready, |el| {
+                el.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    let tint = palette.drop_tint;
+                    style
+                        .bg(palette.elevated_bg.blend(tint.opacity(if palette.is_dark {
+                            0.10
+                        } else {
+                            0.055
+                        })))
+                        .border_1()
+                        .border_color(tint.opacity(0.45))
+                })
             })
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                 cx.stop_propagation();
-                let existing: Vec<std::path::PathBuf> = paths
-                    .paths()
-                    .iter()
-                    .filter(|p| p.exists())
-                    .cloned()
-                    .collect();
-                if !existing.is_empty() {
-                    this.state.file_transfer_target = Some(drop_id.clone());
-                    this.send_paths_to_device(Some(drop_id.clone()), existing, false, cx);
+                if this.workspace_interactive() {
+                    this.send_paths_to_device(drop_id.clone(), paths.paths().to_vec(), cx);
                 }
             }))
             .flex()
@@ -389,17 +427,37 @@ impl FileTransferView {
                     .child(send_btn),
             )
     }
+}
 
-    fn render_transfer_panel(
+impl FileTransferView {
+    pub(super) fn render_active(
         state: &AppState,
-        active_items: &[&FileTransferItem],
-        filtered_history: &[&FileTransferItem],
+        palette: ThemePalette,
+        _: &Window,
+        cx: &mut Context<crate::RootView>,
+    ) -> AnyElement {
+        let locale = Locale::current(cx);
+        let active = state.transfers.active();
+        let count = active.len();
+        let rows = active.enumerate().map(|(i, item)| {
+            Self::render_transfer_row(state, item, i == 0, i + 1 == count, locale, palette, cx)
+        });
+        record_surface(palette)
+            .id("live-transfers")
+            .size_full()
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+
+    pub(super) fn render_history(
+        state: &AppState,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<crate::RootView>,
+        cx: &Context<crate::RootView>,
     ) -> impl IntoElement {
-        let has_active = !active_items.is_empty();
-        let history_count = filtered_history.len();
+        let filtered_history = state.transfers.history(state.transfer_filter);
+        let history_count = filtered_history.clone().count();
 
         let filter_options = [
             (FileTransferFilter::All, "file_share.filter.all", "ft-all"),
@@ -418,10 +476,10 @@ impl FileTransferView {
         .map(|(filter, key, id)| SegmentedOption {
             id: id.into(),
             label: locale.text(key).into(),
-            selected: state.file_transfer_filter == filter,
+            selected: state.transfer_filter == filter,
             on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                if this.state.file_transfer_filter != filter {
-                    this.state.file_transfer_filter = filter;
+                if this.state.transfer_filter != filter {
+                    this.state.transfer_filter = filter;
                     cx.notify();
                 }
             })),
@@ -438,31 +496,14 @@ impl FileTransferView {
             ),
         );
 
-        let mut panel = record_surface(palette).flex().flex_col().overflow_hidden();
+        let mut panel = div()
+            .id("transfer-history")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
 
-        if has_active {
-            for (i, item) in active_items.iter().enumerate() {
-                panel = panel.child(Self::render_transfer_row(
-                    state,
-                    item,
-                    i == 0,
-                    false,
-                    locale,
-                    palette,
-                    cx,
-                ));
-            }
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .px(px(20.0))
-                    .child(div().w_full().h(px(1.0)).bg(palette.border.opacity(0.6))),
-            );
-        }
-
-        panel = panel.child(history_header);
-
-        if filtered_history.is_empty() {
+        if history_count == 0 {
             panel = panel.child(
                 PageLayout::empty_state(
                     IconName::ArrowLeftRight,
@@ -473,8 +514,8 @@ impl FileTransferView {
                 .py(px(36.0)),
             );
         } else {
-            let last_idx = filtered_history.len() - 1;
-            for (i, item) in filtered_history.iter().enumerate() {
+            let last_idx = history_count - 1;
+            for (i, item) in filtered_history.enumerate() {
                 panel = panel.child(Self::render_transfer_row(
                     state,
                     item,
@@ -487,18 +528,22 @@ impl FileTransferView {
             }
         }
 
-        panel
+        record_surface(palette)
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(history_header)
+            .child(panel)
     }
-
-    #[allow(clippy::too_many_arguments)]
     fn render_transfer_row(
         state: &AppState,
-        item: &FileTransferItem,
+        item: &FileTransferRecord,
         first: bool,
         last: bool,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<crate::RootView>,
+        cx: &Context<crate::RootView>,
     ) -> impl IntoElement {
         let active = item.is_active();
         let is_outgoing = item.direction == "outgoing";
@@ -575,7 +620,11 @@ impl FileTransferView {
             .id(SharedString::from(format!("transfer-{}", item.id)))
             .w_full()
             .relative()
-            .min_h(px(if active { 84.0 } else { RECORD_HEIGHT_PX }))
+            .min_h(px(if active {
+                ACTIVE_ROW_HEIGHT
+            } else {
+                RECORD_HEIGHT_PX
+            }))
             .px(px(RECORD_SIDE_PADDING_PX))
             .py(px(10.0))
             .flex()
@@ -609,10 +658,10 @@ impl FileTransferView {
     }
 
     fn render_row_actions(
-        item: &FileTransferItem,
+        item: &FileTransferRecord,
         locale: Locale,
         palette: ThemePalette,
-        cx: &mut Context<crate::RootView>,
+        cx: &Context<crate::RootView>,
     ) -> Div {
         let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.0));
 

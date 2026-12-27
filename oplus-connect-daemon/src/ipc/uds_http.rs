@@ -17,11 +17,30 @@ struct FileSendReq {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FilePathsSendReq {
-    #[serde(default)]
-    device_id: Option<String>,
-    paths: Vec<String>,
+    device_id: String,
+    paths: Option<Vec<std::path::PathBuf>>,
+    staged_images: Option<Vec<std::path::PathBuf>>,
+    // Older clients send false for ordinary files. Never accept a request to
+    // delete client-supplied paths, including from the old clipboard sender.
     #[serde(default)]
     cleanup_after_send: bool,
+}
+
+impl FilePathsSendReq {
+    fn into_batch(self) -> Option<(String, Vec<std::path::PathBuf>, bool)> {
+        if self.device_id.trim().is_empty() || self.cleanup_after_send {
+            return None;
+        }
+        let (paths, staged) = match (self.paths, self.staged_images) {
+            (Some(paths), None) => (paths, false),
+            (None, Some(images)) => (images, true),
+            _ => return None,
+        };
+        if paths.is_empty() || paths.len() > crate::file_share::send::MAX_SEND_PATHS {
+            return None;
+        }
+        Some((self.device_id, paths, staged))
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -153,6 +172,7 @@ struct DisconnectReq {
 pub struct UdsHttpServer {
     state: AppState,
     socket: BoundSocket,
+    cleanup_root: Option<std::path::PathBuf>,
 }
 
 impl UdsHttpServer {
@@ -160,13 +180,22 @@ impl UdsHttpServer {
         Ok(Self {
             state,
             socket: directory.bind(name)?,
+            cleanup_root: (name == "dsprc-ipc").then(|| directory.path().to_owned()),
         })
     }
 
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut clients = JoinSet::new();
+        let mut sweep = tokio::time::interval(Duration::from_secs(3600));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = sweep.tick(), if self.cleanup_root.is_some() => {
+                    let root = self.cleanup_root.clone().unwrap();
+                    clients.spawn_blocking(move || {
+                        crate::file_share::send::reap_clipboard_stages(&root, std::time::SystemTime::now());
+                    });
+                }
                 accepted = self.socket.listener.accept() => {
                     let (stream, _) = accepted?;
                     while let Some(result) = clients.try_join_next() {
@@ -186,8 +215,9 @@ impl UdsHttpServer {
                         continue;
                     }
                     let state = self.state.clone();
+                    let order=state.file_share.request_order();
                     clients.spawn(async move {
-                        if let Err(error) = handle_client(stream, state).await {
+                        if let Err(error) = handle_client(stream, state,order).await {
                             warn!("Client connection error: {}", error);
                         }
                     });
@@ -393,6 +423,7 @@ async fn write_response(
 async fn handle_client(
     mut stream: UnixStream,
     state: AppState,
+    order: u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let request = match read_request_with_timeout(&mut stream, REQUEST_TIMEOUT).await {
         Ok(Some(request)) => request,
@@ -583,26 +614,16 @@ async fn handle_client(
             }
         },
         ("POST", "/file/send") => {
-            let request = match serde_json::from_str::<FilePathsSendReq>(body) {
-                Ok(req) if !req.paths.is_empty() && req.paths.len() <= 512 => req,
-                _ => {
-                    let response = ApiResponse::error(400, "Malformed file send request");
-                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
-                        .await;
-                }
+            let Some((device_id, paths, staged)) = serde_json::from_str::<FilePathsSendReq>(body)
+                .ok()
+                .and_then(FilePathsSendReq::into_batch)
+            else {
+                let response = ApiResponse::error(400, "Malformed file send request");
+                return write_response(&mut stream, 400, &serde_json::to_string(&response)?).await;
             };
-            let paths: Vec<std::path::PathBuf> = request
-                .paths
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect();
             match state
                 .file_share
-                .send_paths(
-                    request.device_id.as_deref(),
-                    &paths,
-                    request.cleanup_after_send,
-                )
+                .send_paths(Some(&device_id), &paths, staged)
                 .await
             {
                 Ok(task_id) => (
@@ -645,8 +666,16 @@ async fn handle_client(
                 }
             };
             let requested = request.download_dir.map(std::path::PathBuf::from);
-            match state.file_share.set_download_dir(requested) {
-                Ok(resolved) => (
+            match state.file_share.apply_download_dir(order, requested) {
+                Ok(None) => (
+                    409,
+                    serde_json::to_string(&ApiResponse::error(
+                        409,
+                        "Download folder update superseded",
+                    ))
+                    .unwrap(),
+                ),
+                Ok(Some(resolved)) => (
                     200,
                     serde_json::to_string(&ApiResponse::success(serde_json::json!({
                         "download_dir": resolved.display().to_string(),
@@ -2056,21 +2085,32 @@ mod tests {
         assert!(data["download_dir"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(data["transfers"].as_array().is_some());
 
-        let empty = r#"{"paths":[]}"#;
-        let req = format!(
-            "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
-            empty.len(),
-            empty
-        );
-        assert_status(&rpc.request(req.as_bytes()).await, 400);
+        for invalid in [
+            r#"{"device_id":"peer","paths":[]}"#,
+            r#"{"device_id":" ","paths":["image.png"]}"#,
+            r#"{"staged_images":["image.png"]}"#,
+            r#"{"device_id":"peer","paths":["note"],"staged_images":["image.png"]}"#,
+            r#"{"device_id":"peer","paths":["note"],"cleanup_after_send":true}"#,
+        ] {
+            let req = format!(
+                "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                invalid.len(),
+                invalid
+            );
+            assert_status(&rpc.request(req.as_bytes()).await, 400);
+        }
 
-        let missing_link = r#"{"device_id":"NO-SUCH-DEVICE","paths":["/etc/hosts"]}"#;
-        let req = format!(
-            "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
-            missing_link.len(),
-            missing_link
-        );
-        assert_status(&rpc.request(req.as_bytes()).await, 409);
+        for missing_link in [
+            r#"{"device_id":"NO-SUCH-DEVICE","paths":["note"],"cleanup_after_send":false}"#,
+            r#"{"device_id":"NO-SUCH-DEVICE","staged_images":["image.png"]}"#,
+        ] {
+            let req = format!(
+                "POST /file/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                missing_link.len(),
+                missing_link
+            );
+            assert_status(&rpc.request(req.as_bytes()).await, 409);
+        }
 
         let cancel = r#"{"task_id":"does-not-exist"}"#;
         let req = format!(
@@ -2079,6 +2119,38 @@ mod tests {
             cancel
         );
         assert_status(&rpc.request(req.as_bytes()).await, 409);
+    }
+
+    #[tokio::test]
+    async fn download_dir_ipc_delayed_body_cannot_replace_newer_folder_or_reset() {
+        let rpc = RpcServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({"download_dir":dir.path().join("old")}).to_string();
+        for selected in [Some(dir.path().join("new")), None] {
+            let mut slow = rpc.connect().await;
+            slow.write_all(
+                format!(
+                    "POST /file/download_dir HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    old.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let latest = serde_json::json!({"download_dir":selected}).to_string();
+            let req = format!(
+                "POST /file/download_dir HTTP/1.1\r\nContent-Length: {}\r\n\r\n{latest}",
+                latest.len()
+            );
+            assert_status(&rpc.request(req.as_bytes()).await, 200);
+            slow.write_all(old.as_bytes()).await.unwrap();
+            slow.shutdown().await.unwrap();
+            assert_status(&receive_response(&mut slow).await, 409);
+            assert_eq!(
+                rpc.state.file_share.download_dir(),
+                selected.unwrap_or_else(crate::file_share::receive::default_download_dir)
+            );
+        }
     }
 
     #[tokio::test]

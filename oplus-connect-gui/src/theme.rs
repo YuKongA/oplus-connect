@@ -1,10 +1,10 @@
 use crate::i18n::Locale;
+use gpui_kit::Global;
 use gpui_kit::component::{Theme as KitTheme, ThemeMode as KitThemeMode};
 use gpui_kit::{App, Hsla, Styled, Window, WindowAppearance, rgb, rgba, transparent_black};
 #[cfg(target_os = "linux")]
-use gpui_kit::{FontFallbacks, Global, SharedString};
+use gpui_kit::{FontFallbacks, SharedString};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// User-selectable appearance mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,26 +28,13 @@ impl ThemeMode {
             Self::Dark => "settings.theme.dark",
         }
     }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::System => 0,
-            Self::Light => 1,
-            Self::Dark => 2,
-        }
-    }
-
-    fn from_u8(val: u8) -> Self {
-        match val {
-            1 => Self::Light,
-            2 => Self::Dark,
-            _ => Self::System,
-        }
-    }
 }
 
-static CURRENT_THEME_MODE: AtomicU8 = AtomicU8::new(0);
-static LAST_RESOLVED_DARK: AtomicBool = AtomicBool::new(false);
+struct Appearance {
+    mode: ThemeMode,
+    dark: bool,
+}
+impl Global for Appearance {}
 
 /// Semantic color palette inspired by modern native desktop hierarchy
 /// (clean white sidebar & floating cards over subtle neutral canvas, paired
@@ -450,15 +437,20 @@ pub struct Theme;
 
 impl Theme {
     pub fn init(cx: &mut App) {
+        Self::init_with_mode(crate::persisted::Store::user().load_theme_mode(), cx);
+    }
+
+    pub(crate) fn init_with_mode(saved: ThemeMode, cx: &mut App) {
         let locale = cx
             .try_global::<crate::i18n::Language>()
             .map(|_| Locale::current(cx))
             .unwrap_or_default();
         Self::install_ui_font(locale, cx, false);
-        let saved = crate::persisted::load_theme_mode();
-        CURRENT_THEME_MODE.store(saved.to_u8(), Ordering::Release);
         let initial_dark = matches!(saved, ThemeMode::Dark);
-        LAST_RESOLVED_DARK.store(initial_dark, Ordering::Release);
+        cx.set_global(Appearance {
+            mode: saved,
+            dark: initial_dark,
+        });
         KitTheme::change(
             if initial_dark {
                 KitThemeMode::Dark
@@ -544,32 +536,32 @@ impl Theme {
     #[cfg(not(target_os = "linux"))]
     fn install_ui_font(_locale: Locale, _cx: &mut App, _notify_kit_theme: bool) {}
 
-    pub fn mode() -> ThemeMode {
-        ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire))
+    pub fn mode(cx: &App) -> ThemeMode {
+        cx.global::<Appearance>().mode
     }
 
     pub fn set_mode(mode: ThemeMode, window: &Window, cx: &mut App) {
-        CURRENT_THEME_MODE.store(mode.to_u8(), Ordering::Release);
+        cx.global_mut::<Appearance>().mode = mode;
         let palette = ThemePalette::resolve(mode, window.appearance());
         Self::sync_kit_theme(palette.is_dark, cx);
         cx.refresh_windows();
     }
 
-    pub fn palette(window: &Window) -> ThemePalette {
-        ThemePalette::resolve(Self::mode(), window.appearance())
+    pub fn palette(window: &Window, cx: &App) -> ThemePalette {
+        ThemePalette::resolve(Self::mode(cx), window.appearance())
     }
 
     /// Synchronizes gpui-kit's internal theme mode whenever the effective light/dark
     /// state changes (including OS appearance changes in System mode).
     pub fn sync_for_window(window: &Window, cx: &mut App) -> ThemePalette {
-        let palette = Self::palette(window);
+        let palette = Self::palette(window, cx);
         Self::sync_kit_theme(palette.is_dark, cx);
         palette
     }
 
     fn sync_kit_theme(is_dark: bool, cx: &mut App) {
-        let previous = LAST_RESOLVED_DARK.swap(is_dark, Ordering::AcqRel);
-        if previous != is_dark {
+        if cx.global::<Appearance>().dark != is_dark {
+            cx.global_mut::<Appearance>().dark = is_dark;
             KitTheme::change(
                 if is_dark {
                     KitThemeMode::Dark

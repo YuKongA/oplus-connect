@@ -11,6 +11,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug)]
+pub(crate) enum FileSendError {
+    NotSubmitted(anyhow::Error),
+    Rejected(anyhow::Error),
+    Unconfirmed(anyhow::Error),
+}
+
+impl FileSendError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::NotSubmitted(error) | Self::Rejected(error) | Self::Unconfirmed(error) => error,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CastRequestRejected(pub Option<String>);
 
 impl CastRequestRejected {
@@ -597,30 +612,19 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub async fn send_files(
+    /// Runs on TOKIO_RT. The caller owns any staged images until this returns;
+    /// a daemon accepting `staged_images` acquires its own links before queuing.
+    pub(crate) async fn send_files(
         &self,
-        device_id: Option<&str>,
+        device_id: &str,
         paths: &[PathBuf],
-        cleanup_after_send: bool,
-    ) -> Result<String> {
-        let path_strings: Vec<String> = paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let req = serde_json::json!({
-            "device_id": device_id,
-            "paths": path_strings,
-            "cleanup_after_send": cleanup_after_send,
-        });
-        let value = self
-            .file_request("POST", "/file/send", Some(req.to_string()))
-            .await?;
-        value
-            .get("data")
-            .and_then(|d| d.get("task_id"))
-            .and_then(|id| id.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow::anyhow!("Missing task_id in /file/send response"))
+        staged_images: bool,
+    ) -> Result<String, FileSendError> {
+        let socket = self.socket().map_err(FileSendError::NotSubmitted)?;
+        let body =
+            file_send_body(device_id, paths, staged_images).map_err(FileSendError::NotSubmitted)?;
+        let value = file_rpc(&socket, "POST", "/file/send", &body).await?;
+        file_task_id(&value)
     }
 
     pub async fn cancel_file_transfer(&self, task_id: &str) -> Result<()> {
@@ -644,10 +648,10 @@ impl DaemonClient {
     }
 
     pub async fn get_file_transfers(&self) -> Result<FileTransfersSnapshot> {
-        let value = self.file_request("GET", "/file/transfers", None).await?;
+        let mut value = self.file_request("GET", "/file/transfers", None).await?;
         let data = value
-            .get("data")
-            .cloned()
+            .get_mut("data")
+            .map(serde_json::Value::take)
             .ok_or_else(|| anyhow::anyhow!("Missing data in /file/transfers response"))?;
         serde_json::from_value(data).context("Malformed /file/transfers response")
     }
@@ -664,43 +668,9 @@ impl DaemonClient {
         let body = body.unwrap_or_default();
         crate::TOKIO_RT
             .spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    let mut stream = tokio::net::UnixStream::connect(&socket_path)
-                        .await
-                        .with_context(|| format!("{socket_path:?}"))
-                        .localized("diagnostics.client.socket_connect_failed")?;
-                    let req = format!(
-                        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    stream.write_all(req.as_bytes()).await?;
-                    let mut response = Vec::new();
-                    stream
-                        .take(4 * 1024 * 1024 + 1)
-                        .read_to_end(&mut response)
-                        .await?;
-                    if response.len() > 4 * 1024 * 1024 {
-                        return Err(anyhow::anyhow!("File transfer IPC response is too large"));
-                    }
-                    let response = String::from_utf8(response)?;
-                    let body = response
-                        .split_once("\r\n\r\n")
-                        .map(|(_, b)| b)
-                        .unwrap_or(&response);
-                    let value: serde_json::Value = serde_json::from_str(body)
-                        .context("Daemon returned an invalid response")?;
-                    if value.get("code").and_then(|v| v.as_i64()) != Some(0) {
-                        let msg = value
-                            .get("msg")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("File transfer request rejected");
-                        return Err(anyhow::anyhow!("{msg}"));
-                    }
-                    Ok(value)
-                })
-                .await
-                .context("File transfer IPC request timed out")?
+                file_rpc(&socket_path, &method, &path, &body)
+                    .await
+                    .map_err(FileSendError::into_error)
             })
             .await?
     }
@@ -737,6 +707,85 @@ impl DaemonClient {
             Ok(body.to_owned())
         }).await.localized("diagnostics.client.request_timeout")?
     }
+}
+
+fn file_send_body(device_id: &str, paths: &[PathBuf], staged: bool) -> Result<String> {
+    // Never serialize clipboard paths as ordinary `paths`. Even a legacy
+    // daemon ignoring unknown keys cannot accept them without adopting them.
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        device_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paths: Option<&'a [PathBuf]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        staged_images: Option<&'a [PathBuf]>,
+    }
+    Ok(serde_json::to_string(&Request {
+        device_id,
+        paths: (!staged).then_some(paths),
+        staged_images: staged.then_some(paths),
+    })?)
+}
+
+fn file_task_id(value: &serde_json::Value) -> Result<String, FileSendError> {
+    value["data"]["task_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            FileSendError::Unconfirmed(anyhow::anyhow!("Missing task_id in /file/send response"))
+        })
+}
+
+async fn file_rpc(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<serde_json::Value, FileSendError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut submitted = false;
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("{socket:?}"))
+            .localized("diagnostics.client.socket_connect_failed")?;
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await?;
+        // The server requires the full Content-Length. From here on, a lost
+        // response is not a rejection and must never trigger an automatic retry.
+        submitted = true;
+        let mut response = Vec::new();
+        stream.take(4 * 1024 * 1024 + 1).read_to_end(&mut response).await?;
+        if response.len() > 4 * 1024 * 1024 {
+            anyhow::bail!("File transfer IPC response is too large");
+        }
+        let response = std::str::from_utf8(&response)?;
+        let (_, body) = response.split_once("\r\n\r\n").context("Incomplete file transfer response")?;
+        let value: serde_json::Value = serde_json::from_str(body).context("Daemon returned an invalid response")?;
+        let code = value["code"].as_i64().context("Missing file transfer result code")?;
+        Ok((code, value))
+    })
+    .await
+    .context("File transfer IPC request timed out")
+    .and_then(|result| result);
+    let (code, value) = result.map_err(|error| {
+        if submitted {
+            FileSendError::Unconfirmed(error)
+        } else {
+            FileSendError::NotSubmitted(error)
+        }
+    })?;
+    if code != 0 {
+        let msg = value["msg"]
+            .as_str()
+            .unwrap_or("File transfer request rejected");
+        return Err(FileSendError::Rejected(anyhow::anyhow!("{msg}")));
+    }
+    Ok(value)
 }
 
 fn parse_cast_status(body: &str) -> Result<CastStatus> {
@@ -842,8 +891,80 @@ fn encode_query_value(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_query_value, ensure_ok, validate_runtime_dir};
-    use std::path::Path;
+    use super::{
+        FileSendError, encode_query_value, ensure_ok, file_rpc, file_send_body, file_task_id,
+        validate_runtime_dir,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn legacy_path_only_daemons_cannot_accept_staged_images() {
+        // Deliberately more permissive than the previous daemon, which also
+        // had deny_unknown_fields. The required paths key must still be absent.
+        #[derive(serde::Deserialize)]
+        struct LegacyRequest {
+            device_id: Option<String>,
+            paths: Vec<String>,
+            #[serde(default)]
+            cleanup_after_send: bool,
+        }
+        let paths = [PathBuf::from("/private/screenshot.png")];
+        let image = file_send_body("peer", &paths, true).unwrap();
+        assert!(serde_json::from_str::<LegacyRequest>(&image).is_err());
+        let ordinary = file_send_body("peer", &paths, false).unwrap();
+        let request: LegacyRequest = serde_json::from_str(&ordinary).unwrap();
+        assert_eq!(request.device_id.as_deref(), Some("peer"));
+        assert_eq!(request.paths, ["/private/screenshot.png"]);
+        assert!(!request.cleanup_after_send);
+    }
+
+    #[tokio::test]
+    async fn send_distinguishes_no_submission_rejection_and_lost_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("rpc");
+        let send = || async {
+            file_rpc(&socket, "POST", "/file/send", "{}")
+                .await
+                .and_then(|value| file_task_id(&value))
+        };
+        assert!(matches!(send().await, Err(FileSendError::NotSubmitted(_))));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        for reply in [
+            "",
+            "{",
+            "{}",
+            r#"{"code":0}"#,
+            r#"{"code":409,"msg":"offline"}"#,
+            r#"{"code":0,"data":{"task_id":"17"}}"#,
+        ] {
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    let mut buf = [0; 128];
+                    let count = stream.read(&mut buf).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buf[..count]);
+                }
+                if !reply.is_empty() {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(send(), server);
+            if reply.contains("offline") {
+                assert!(matches!(result, Err(FileSendError::Rejected(_))));
+            } else if reply.contains("task_id") {
+                assert_eq!(result.unwrap(), "17");
+            } else {
+                assert!(matches!(result, Err(FileSendError::Unconfirmed(_))));
+            }
+        }
+    }
 
     #[test]
     fn success_response_is_not_an_error() {
@@ -877,8 +998,11 @@ mod tests {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         let base = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let root = base.join(format!("oplus-ipc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let temporary = tempfile::Builder::new()
+            .prefix("oplus-ipc-")
+            .tempdir_in(base)
+            .unwrap();
+        let root = temporary.path();
         let private = root.join("private");
         fs::DirBuilder::new()
             .recursive(true)
@@ -900,7 +1024,5 @@ mod tests {
         assert!(!validate_runtime_dir(Path::new("relative/dir")));
         assert!(!validate_runtime_dir(Path::new("/tmp/../tmp")));
         assert!(!validate_runtime_dir(Path::new("/tmp")));
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
