@@ -706,10 +706,11 @@ fn data_bus_handshake_frames(
             0x52,
             topic_data_json(
                 "Oplus_MacConnect",
-                &format!(
-                    "{{\"key\":\"pcAbility\",\"value\":{}}}",
-                    pc_ability_json_with(overrides)
-                ),
+                &serde_json::json!({
+                    "key": "pcAbility",
+                    "value": pc_ability_json_with(overrides)
+                })
+                .to_string(),
             ),
         ),
         // The official client announces the clipboard channel twice: once with
@@ -2238,17 +2239,18 @@ fn parse_cast_unlock_mode(value: Option<&str>) -> &'static str {
 }
 
 fn pc_ability_json_with(overrides: CapabilityOverrides) -> String {
+    // Phone reads pcAbility fields with JSONObject.getString().
     let value = serde_json::json!({
         "PCVersion": PC_CLIENT_VERSION,
-        "CastAbility": 1000,
-        "GameCastAbility": 1000,
-        "Synergy_CastUnlock_Version": 2000,
-        "crossdeviceClipboardVersion": 1200,
-        "ScreenShareAbility": 1000,
-        "Notice_ClipBoard": overrides.notice_clipboard,
-        "Notice_CrossDevice": overrides.notice_cross_device,
-        "Notice_MaterialFlow": 0,
-        "ScreenShareArrange": 0,
+        "CastAbility": "1000",
+        "GameCastAbility": "1000",
+        "Synergy_CastUnlock_Version": "2000",
+        "crossdeviceClipboardVersion": "1200",
+        "ScreenShareAbility": "1000",
+        "Notice_ClipBoard": overrides.notice_clipboard.to_string(),
+        "Notice_CrossDevice": overrides.notice_cross_device.to_string(),
+        "Notice_MaterialFlow": "0",
+        "ScreenShareArrange": "0",
         "Synergy_CastUnlock_Mode": overrides.cast_unlock_mode,
         "OSType": PC_OS_TYPE,
         "OSVersion": PC_OS_VERSION,
@@ -4798,11 +4800,11 @@ mod tests {
         // process environment cannot make this test order-dependent.
         let ability: serde_json::Value =
             serde_json::from_str(&pc_ability_json_with(CapabilityOverrides::DEFAULTS)).unwrap();
-        assert_eq!(ability["Notice_ClipBoard"], 0);
-        assert_eq!(ability["Notice_CrossDevice"], 0);
-        assert_eq!(ability["Notice_MaterialFlow"], 0);
+        assert_eq!(ability["Notice_ClipBoard"], "0");
+        assert_eq!(ability["Notice_CrossDevice"], "0");
+        assert_eq!(ability["Notice_MaterialFlow"], "0");
         assert_eq!(ability["Synergy_CastUnlock_Mode"], CAST_UNLOCK_EVERY);
-        assert_eq!(ability["crossdeviceClipboardVersion"], 1200);
+        assert_eq!(ability["crossdeviceClipboardVersion"], "1200");
         for clipboard in [0, 1] {
             for cross_device in [0, 1] {
                 let value: serde_json::Value =
@@ -4812,10 +4814,22 @@ mod tests {
                         ..CapabilityOverrides::DEFAULTS
                     }))
                     .unwrap();
-                assert_eq!(value["Notice_ClipBoard"], clipboard);
-                assert_eq!(value["Notice_CrossDevice"], cross_device);
+                assert_eq!(value["Notice_ClipBoard"], clipboard.to_string());
+                assert_eq!(value["Notice_CrossDevice"], cross_device.to_string());
             }
         }
+        for field in [
+            "CastAbility",
+            "GameCastAbility",
+            "Synergy_CastUnlock_Version",
+            "crossdeviceClipboardVersion",
+            "Notice_ClipBoard",
+            "Notice_CrossDevice",
+            "Notice_MaterialFlow",
+        ] {
+            assert!(ability[field].is_string(), "{field} must be a string");
+        }
+        assert_eq!(ability["Synergy_CastUnlock_Version"], "2000");
         assert_eq!(ability["OSType"], PC_OS_TYPE);
         assert_eq!(ability["OSVersion"], PC_OS_VERSION);
         assert_eq!(pc_device_name(), PC_DEVICE_NAME);
@@ -4860,8 +4874,8 @@ mod tests {
             .unwrap();
         // A/B rollback must reproduce the previous Linux advertisement exactly,
         // leaving every other negotiated field untouched.
-        assert_eq!(rolled_back["Notice_ClipBoard"], 1);
-        assert_eq!(rolled_back["Notice_CrossDevice"], 1);
+        assert_eq!(rolled_back["Notice_ClipBoard"], "1");
+        assert_eq!(rolled_back["Notice_CrossDevice"], "1");
         assert_eq!(rolled_back["Synergy_CastUnlock_Mode"], CAST_UNLOCK_AUTO);
         for field in [
             "PCVersion",
@@ -4897,10 +4911,13 @@ mod tests {
         let ability: serde_json::Value = serde_json::from_str(&frames[5].1).unwrap();
         let ability: serde_json::Value =
             serde_json::from_str(ability["dbs_msg_payload"].as_str().unwrap()).unwrap();
-        // The `pcAbility` value is embedded as a JSON object, not a string.
+        // Phone reads value with JSONObject.getString(), then parses that JSON string.
         assert_eq!(ability["key"], "pcAbility");
-        assert_eq!(ability["value"]["Notice_CrossDevice"], 1);
-        assert_eq!(ability["value"]["Notice_ClipBoard"], 0);
+        let ability: serde_json::Value =
+            serde_json::from_str(ability["value"].as_str().unwrap()).unwrap();
+        assert_eq!(ability["Notice_CrossDevice"], "1");
+        assert_eq!(ability["Notice_ClipBoard"], "0");
+        assert_eq!(ability["Synergy_CastUnlock_Version"], "2000");
     }
 
     #[test]
