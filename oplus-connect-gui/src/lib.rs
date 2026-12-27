@@ -231,6 +231,7 @@ impl RootView {
         cast_settings::set_input(cast_input);
         cast_settings::set_h265(cast_h265);
         kms_settings::set_direction(persisted::load_kms_direction());
+        state.download_dir_setting = persisted::load_download_dir();
         let settings_writer = settings::SettingsWriter::new(cx);
         state.daemon_starting = true;
         let mut view = Self {
@@ -1235,6 +1236,86 @@ impl RootView {
         .detach();
     }
 
+    fn sync_download_dir_to_daemon(&mut self, cx: &mut Context<Self>) {
+        let setting = self.state.download_dir_setting.clone();
+        cx.spawn(async move |this, app| {
+            let result = DaemonClient::new()
+                .set_download_dir(setting.as_deref())
+                .await;
+            let _ = this.update(app, |view, cx| {
+                match result {
+                    Ok(dir) => view.state.download_dir = Some(dir),
+                    Err(error) => warn!("Failed to apply download directory to daemon: {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
+        let prompt = Locale::current(cx).text("settings.file_share.pick_prompt");
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, app| {
+            let picked = receiver.await;
+            let _ = this.update(app, |view, cx| match picked {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    view.set_download_dir(Some(paths[0].to_string_lossy().into_owned()), cx);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    view.state.set_toast(Message::with_detail(
+                        "file_share.picker_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub fn reset_download_dir(&mut self, cx: &mut Context<Self>) {
+        self.set_download_dir(None, cx);
+    }
+
+    fn set_download_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        if let Err(error) = persisted::save_download_dir(dir.as_deref()) {
+            self.state.set_toast(Message::with_detail(
+                "settings.feedback.download_dir_failed",
+                error.to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        self.state.download_dir_setting = dir.clone();
+        if !self.state.daemon_running {
+            // The running transition pushes the persisted value once the daemon answers.
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, app| {
+            let result = DaemonClient::new().set_download_dir(dir.as_deref()).await;
+            let _ = this.update(app, |view, cx| {
+                match result {
+                    Ok(resolved) => view.state.download_dir = Some(resolved),
+                    Err(error) => view.state.set_toast(Message::with_detail(
+                        "settings.feedback.download_dir_failed",
+                        error.to_string(),
+                    )),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn open_download_dir(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.state.download_dir.as_deref() else {
             return;
@@ -1294,6 +1375,9 @@ impl RootView {
                     && self.state.daemon_running != running
                 {
                     self.state.daemon_running = running;
+                    if running {
+                        self.sync_download_dir_to_daemon(cx);
+                    }
                     changed = true;
                 }
                 if running == Some(false) && self.kms.active() {

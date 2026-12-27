@@ -790,6 +790,8 @@ pub struct AppState {
     pub file_transfer_filter: FileTransferFilter,
     pub file_transfer_target: Option<String>,
     pub download_dir: Option<String>,
+    /// Persisted receive-folder override; `None` keeps the daemon default.
+    pub download_dir_setting: Option<String>,
     clipboard_list: HistoryList,
     notification_list: HistoryList,
     pub connection_request: Option<PendingApproval>,
@@ -849,6 +851,7 @@ impl AppState {
             file_transfer_filter: FileTransferFilter::All,
             file_transfer_target: None,
             download_dir: None,
+            download_dir_setting: None,
             clipboard_list: HistoryList::default(),
             notification_list: HistoryList::default(),
             connection_request: None,

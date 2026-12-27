@@ -67,7 +67,7 @@ open "dist/OPLUS Connect.app"
 | `OPLUS_PC_NOTICE_CROSS_DEVICE=0\|1` | `0` | 覆盖 `pcAbility.Notice_CrossDevice` 能力位（不影响独立的 `Notice_CrossDevice` 消息） |
 | `OPLUS_PC_CAST_UNLOCK_MODE=auto\|every` | `every` | 覆盖 `Synergy_CastUnlock_Mode`（`auto` 仅用于回退对照） |
 | `OPLUS_CLIPBOARD_READ_TIMEOUT_MS` | `500` | 慢速剪贴板读取告警阈值（仅告警不丢弃），范围 `100`–`30000` ms |
-| `OPLUS_DOWNLOAD_DIR` | `~/Downloads/OPlusConnect` | 接收文件的保存目录 |
+| `OPLUS_DOWNLOAD_DIR` | `~/Downloads/OPlusConnect` | 接收文件的保存目录（GUI 设置页可覆盖；无头模式用此变量） |
 | `OPLUS_FILE_PORT` | `46890` | PC → 设备文件传输 TLS 监听端口（端口被占用时回退随机端口） |
 
 ## 项目结构

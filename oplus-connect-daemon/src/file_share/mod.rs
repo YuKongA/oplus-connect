@@ -78,6 +78,7 @@ type EventBroadcaster = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct FileShareRegistry {
     transfers: Mutex<Vec<FileTransferRecord>>,
     broadcaster: Mutex<Option<EventBroadcaster>>,
+    download_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for FileShareRegistry {
@@ -91,7 +92,35 @@ impl FileShareRegistry {
         Self {
             transfers: Mutex::new(Vec::new()),
             broadcaster: Mutex::new(None),
+            download_dir: Mutex::new(None),
         }
+    }
+
+    /// Overrides the phone → PC receive folder; `None` restores env/default.
+    pub fn set_download_dir(&self, dir: Option<PathBuf>) -> Result<(), String> {
+        let validated = match dir {
+            Some(dir) => {
+                if !dir.is_absolute() {
+                    return Err("Download directory must be an absolute path".into());
+                }
+                if dir.to_string_lossy().chars().any(|c| c.is_control()) {
+                    return Err("Download directory contains control characters".into());
+                }
+                Some(dir)
+            }
+            None => None,
+        };
+        *self.download_dir.lock().unwrap_or_else(|p| p.into_inner()) = validated;
+        Ok(())
+    }
+
+    /// Resolved receive folder: IPC setting, then `OPLUS_DOWNLOAD_DIR`, then default.
+    pub fn download_dir(&self) -> PathBuf {
+        self.download_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(receive::default_download_dir)
     }
 
     pub fn set_broadcaster(&self, broadcaster: EventBroadcaster) {
@@ -195,6 +224,34 @@ impl Drop for FileShareSessionGuard {
     fn drop(&mut self) {
         send::detach_link(&self.device_id, self.generation);
         receive::detach_session(&self.device_id, self.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_dir_override_validates_and_resolves() {
+        let registry = FileShareRegistry::new();
+        let fallback = registry.download_dir();
+        assert!(
+            registry
+                .set_download_dir(Some(PathBuf::from("relative/path")))
+                .is_err()
+        );
+        assert!(
+            registry
+                .set_download_dir(Some(PathBuf::from("/tmp/bad\npath")))
+                .is_err()
+        );
+        assert_eq!(registry.download_dir(), fallback);
+
+        let custom = std::env::temp_dir().join("oplus-connect-custom-downloads");
+        registry.set_download_dir(Some(custom.clone())).unwrap();
+        assert_eq!(registry.download_dir(), custom);
+        registry.set_download_dir(None).unwrap();
+        assert_eq!(registry.download_dir(), fallback);
     }
 }
 

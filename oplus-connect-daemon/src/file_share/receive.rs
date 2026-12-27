@@ -44,8 +44,8 @@ static IDENTITIES: LazyLock<Mutex<std::collections::HashMap<String, IdentitySlot
     LazyLock::new(Default::default);
 static ACTIVE_RECEIVES: LazyLock<Mutex<HashSet<(String, u16)>>> = LazyLock::new(Default::default);
 
-/// Destination directory for received files: `OPLUS_DOWNLOAD_DIR` or `~/Downloads/OPlusConnect`.
-pub fn download_dir() -> PathBuf {
+/// Default destination directory: `OPLUS_DOWNLOAD_DIR` or `~/Downloads/OPlusConnect`.
+pub fn default_download_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("OPLUS_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(custom);
     }
@@ -328,7 +328,7 @@ async fn receive_session(
                     offer.total_size
                 );
 
-                let dir = download_dir();
+                let dir = registry.download_dir();
                 tokio::fs::create_dir_all(&dir)
                     .await
                     .map_err(|e| format!("cannot create download dir {}: {e}", dir.display()))?;

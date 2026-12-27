@@ -241,7 +241,7 @@ DBS 外层 JSON envelope 包含 `dbs_msg_topic`（`dbs_topic_name`、`dbs_topic_
 ### 6.6 文件共享（`app:oshare.win.agent`）
 
 - **Panta 通道建立**：从对端 `0x0008 sub=02` 选择 `app:oshare.win.agent` 的 provider handle（`role & 3 == 0`），响应 `sub=05` 认证，打开双通道 `[104, 110]`（QoS `(5,1)/(4,1)`，列式 `0x0004 sub=01` 编码）。业务帧采用 TL-mode-2 可靠传输（回发 `BLOCK_ACK`，64 位滑窗防重放，AES-128-GCM 加密，手机上行负载支持 gzip 压缩）。
-- **手机 → PC（`file_share/receive.rs`）**：监听 `init.connected` 下发的客户端证书/私钥与 `websocket.request { method: "serverstart", ip, port }`，通过 mTLS（`rustls` + 首次证书 SHA-256 pinning）连接对端 WebSocket 控制通道（`<kind>:<id>:<taskName>?<json>`）并经 HTTPS 下载至 `OPLUS_DOWNLOAD_DIR`（默认 `~/Downloads/OPlusConnect`），文件名经路径穿越与双向控制符清理并自动去重。
+- **手机 → PC（`file_share/receive.rs`）**：监听 `init.connected` 下发的客户端证书/私钥与 `websocket.request { method: "serverstart", ip, port }`，通过 mTLS（`rustls` + 首次证书 SHA-256 pinning）连接对端 WebSocket 控制通道（`<kind>:<id>:<taskName>?<json>`）并经 HTTPS 下载至 GUI 设置的目录（`POST /file/download_dir`），未设置时用 `OPLUS_DOWNLOAD_DIR`（默认 `~/Downloads/OPlusConnect`），文件名经路径穿越与双向控制符清理并自动去重。
 - **PC → 手机（`file_share/send.rs`）**：在 TCP `46890`（`OPLUS_FILE_PORT` 可配，冲突自动回退）监听自签名 P-256 TLS WebSocket + HTTPS 服务，仅允许已认证对端 IP 访问；普通文件以 stored ZIP 下发，文件夹以 `folder-stream` 下发，等待对端连接超时 60 s 自动失败。
 - **私有 UDS 接口**：`POST /file/send`（`device_id`、`paths`、`cleanup_after_send`）、`POST /file/cancel`（`task_id`）、`GET /file/transfers`（返回聚合 `ready`、按设备就绪列表 `ready_device_ids`、`download_dir`、`transfers`），状态变更通过 `file_transfer_update` 事件实时广播。
 
