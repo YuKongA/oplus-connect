@@ -1,5 +1,8 @@
+use crate::i18n::Locale;
 use gpui_kit::component::{Theme as KitTheme, ThemeMode as KitThemeMode};
-use gpui_kit::{App, Hsla, Window, WindowAppearance, rgb, rgba, transparent_black};
+use gpui_kit::{App, Hsla, Styled, Window, WindowAppearance, rgb, rgba, transparent_black};
+#[cfg(target_os = "linux")]
+use gpui_kit::{FontFallbacks, Global, SharedString};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -211,11 +214,247 @@ impl ThemePalette {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UiFont {
+    family: Option<SharedString>,
+    fallbacks: Option<FontFallbacks>,
+}
+
+#[cfg(target_os = "linux")]
+impl Global for UiFont {}
+
+#[cfg(target_os = "linux")]
+mod linux_fontconfig {
+    use super::FontFallbacks;
+    use crate::i18n::Locale;
+    use gpui_kit::{App, SharedString, TextSystem, font};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::sync::Arc;
+
+    const MAX_UI_FONTS: usize = 8;
+
+    /// Last-resort CJK-capable families used only if fontconfig yields no
+    /// loadable font (for example in a stripped container without fonts.conf).
+    const FALLBACK_PREFERRED: [&str; 8] = [
+        "MiSans VF",
+        "MiSans",
+        "OPPO Sans",
+        "HarmonyOS Sans SC",
+        "Noto Sans CJK SC",
+        "Source Han Sans CN",
+        "Source Han Sans SC",
+        "Microsoft YaHei UI",
+    ];
+
+    type EntryCallback = unsafe extern "C" fn(
+        rank: usize,
+        family: *const c_char,
+        has_han: c_int,
+        user_data: *mut c_void,
+    );
+
+    unsafe extern "C" {
+        fn oplus_fc_query_sans_serif(
+            lang: *const c_char,
+            callback: EntryCallback,
+            user_data: *mut c_void,
+        ) -> c_int;
+
+        #[cfg(test)]
+        fn oplus_fc_query_sans_serif_with_config_file(
+            config_path: *const c_char,
+            lang: *const c_char,
+            callback: EntryCallback,
+            user_data: *mut c_void,
+        ) -> c_int;
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct FontconfigCandidate {
+        pub(super) families: Vec<String>,
+        pub(super) has_han: bool,
+    }
+
+    struct Collector {
+        entries: Vec<(usize, FontconfigCandidate)>,
+    }
+
+    unsafe extern "C" fn collect_entry(
+        rank: usize,
+        family: *const c_char,
+        has_han: c_int,
+        user_data: *mut c_void,
+    ) {
+        if family.is_null() || user_data.is_null() {
+            return;
+        }
+        let Ok(name) = unsafe { CStr::from_ptr(family) }.to_str() else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let collector = unsafe { &mut *(user_data as *mut Collector) };
+        if let Some((_, candidate)) = collector.entries.last_mut().filter(|(r, _)| *r == rank) {
+            if !candidate.families.iter().any(|existing| existing == name) {
+                candidate.families.push(name.to_owned());
+            }
+            candidate.has_han |= has_han != 0;
+        } else {
+            collector.entries.push((
+                rank,
+                FontconfigCandidate {
+                    families: vec![name.to_owned()],
+                    has_han: has_han != 0,
+                },
+            ));
+        }
+    }
+
+    pub(super) fn fontconfig_lang_for_locale(locale: Locale) -> Option<&'static str> {
+        match locale {
+            // Pass zh-cn explicitly when the UI is in Simplified Chinese so
+            // fontconfig language rules (e.g. Noto Sans CJK SC / Source Han
+            // Sans CN) apply even when the host shell uses LANG=en_US.UTF-8.
+            Locale::SimplifiedChinese => Some("zh-cn"),
+            // Let FcDefaultSubstitute pick up the user's system locale so CJK
+            // notifications/filenames still follow their system fontconfig.
+            Locale::English => None,
+        }
+    }
+
+    fn query_system_sans_serif(lang: Option<&str>) -> Vec<FontconfigCandidate> {
+        let lang_c = lang.and_then(|l| CString::new(l).ok());
+        let lang_ptr = lang_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let mut collector = Collector {
+            entries: Vec::new(),
+        };
+        let status = unsafe {
+            oplus_fc_query_sans_serif(
+                lang_ptr,
+                collect_entry,
+                (&mut collector as *mut Collector).cast::<c_void>(),
+            )
+        };
+        if status != 0 {
+            return Vec::new();
+        }
+        collector.entries.into_iter().map(|(_, c)| c).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn query_sans_serif_with_config_file(
+        config_path: &std::path::Path,
+        lang: Option<&str>,
+    ) -> Vec<FontconfigCandidate> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path_c) = CString::new(config_path.as_os_str().as_bytes()) else {
+            return Vec::new();
+        };
+        let lang_c = lang.and_then(|l| CString::new(l).ok());
+        let lang_ptr = lang_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let mut collector = Collector {
+            entries: Vec::new(),
+        };
+        let status = unsafe {
+            oplus_fc_query_sans_serif_with_config_file(
+                path_c.as_ptr(),
+                lang_ptr,
+                collect_entry,
+                (&mut collector as *mut Collector).cast::<c_void>(),
+            )
+        };
+        if status != 0 {
+            return Vec::new();
+        }
+        collector.entries.into_iter().map(|(_, c)| c).collect()
+    }
+
+    fn is_directly_loadable(text_system: &Arc<TextSystem>, family: &str) -> bool {
+        let font_id = text_system.resolve_font(&font(family));
+        text_system
+            .get_font_for_id(font_id)
+            .is_some_and(|resolved| resolved.family.as_ref() == family)
+    }
+
+    pub(super) fn select_font_stack(
+        candidates: &[FontconfigCandidate],
+        available_sorted: &[String],
+        mut is_loadable: impl FnMut(&str) -> bool,
+    ) -> Option<(SharedString, Option<FontFallbacks>)> {
+        let mut selected: Vec<String> = Vec::new();
+        let mut has_han_selected = false;
+
+        for candidate in candidates {
+            if selected.len() >= MAX_UI_FONTS && has_han_selected {
+                break;
+            }
+            if selected.len() >= MAX_UI_FONTS && !candidate.has_han {
+                continue;
+            }
+
+            let Some(name) = candidate
+                .families
+                .iter()
+                .find(|alias| available_sorted.binary_search(alias).is_ok())
+            else {
+                continue;
+            };
+
+            if selected.iter().any(|existing| existing == name) {
+                has_han_selected |= candidate.has_han;
+                continue;
+            }
+
+            if !is_loadable(name) {
+                continue;
+            }
+
+            selected.push(name.clone());
+            has_han_selected |= candidate.has_han;
+        }
+
+        if selected.is_empty() {
+            let fallback = FALLBACK_PREFERRED.iter().find(|family| {
+                available_sorted
+                    .binary_search_by(|name| name.as_str().cmp(**family))
+                    .is_ok()
+                    && is_loadable(family)
+            })?;
+            return Some(((*fallback).into(), None));
+        }
+
+        let primary = selected.remove(0).into();
+        let fallbacks = (!selected.is_empty()).then(|| FontFallbacks::from_fonts(selected));
+        Some((primary, fallbacks))
+    }
+
+    pub(super) fn resolve_ui_font(
+        locale: Locale,
+        cx: &App,
+    ) -> Option<(SharedString, Option<FontFallbacks>)> {
+        let lang = fontconfig_lang_for_locale(locale);
+        let candidates = query_system_sans_serif(lang);
+        let text_system = cx.text_system();
+        let mut available = text_system.all_font_names();
+        available.sort_unstable();
+        available.dedup();
+        select_font_stack(&candidates, &available, |family| {
+            is_directly_loadable(text_system, family)
+        })
+    }
+}
+
 pub struct Theme;
 
 impl Theme {
     pub fn init(cx: &mut App) {
-        Self::install_ui_font(cx);
+        let locale = cx
+            .try_global::<crate::i18n::Language>()
+            .map(|_| Locale::current(cx))
+            .unwrap_or_default();
+        Self::install_ui_font(locale, cx, false);
         let saved = crate::persisted::load_theme_mode();
         CURRENT_THEME_MODE.store(saved.to_u8(), Ordering::Release);
         let initial_dark = matches!(saved, ThemeMode::Dark);
@@ -232,6 +471,31 @@ impl Theme {
         Self::apply_window_chrome(initial_dark, cx);
     }
 
+    /// Re-resolves the UI font stack when the active locale changes.
+    pub fn sync_ui_font(locale: Locale, cx: &mut App) {
+        Self::install_ui_font(locale, cx, true);
+    }
+
+    /// Applies the resolved UI font family and fallback chain to a root
+    /// container or floating overlay (such as the cast window or a tooltip).
+    #[cfg(target_os = "linux")]
+    pub fn apply_ui_font<E: Styled>(mut element: E, cx: &App) -> E {
+        if let Some(ui_font) = cx.try_global::<UiFont>() {
+            if let Some(family) = &ui_font.family {
+                element = element.font_family(family.clone());
+            }
+            if let Some(fallbacks) = &ui_font.fallbacks {
+                element.text_style().font_fallbacks = Some(fallbacks.clone());
+            }
+        }
+        element
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn apply_ui_font<E: Styled>(element: E, _cx: &App) -> E {
+        element
+    }
+
     fn apply_window_chrome(is_dark: bool, cx: &mut App) {
         let palette = ThemePalette::for_dark(is_dark);
         let theme = KitTheme::global_mut(cx);
@@ -239,27 +503,46 @@ impl Theme {
         theme.colors.window_border = palette.border;
     }
 
-    /// Prefer one family covering Latin and CJK so fallback metrics cannot
-    /// shift baselines inside a centred line box.
-    fn install_ui_font(cx: &mut App) {
-        const PREFERRED: [&str; 7] = [
-            "MiSans VF",
-            "MiSans",
-            "OPPO Sans",
-            "HarmonyOS Sans SC",
-            "Noto Sans CJK SC",
-            "Source Han Sans SC",
-            "Microsoft YaHei UI",
-        ];
-        let available = cx.text_system().all_font_names();
-        let Some(family) = PREFERRED
-            .iter()
-            .find(|family| available.iter().any(|name| name == *family))
-        else {
-            return;
+    /// Resolves the UI font stack from Linux fontconfig (primary + ordered
+    /// fallbacks) so user `<alias>`/`<prefer>`/`lang` rules govern both Latin
+    /// and CJK rendering instead of falling back to arbitrary `fontdb` order.
+    #[cfg(target_os = "linux")]
+    fn install_ui_font(locale: Locale, cx: &mut App, notify_kit_theme: bool) {
+        let next = match linux_fontconfig::resolve_ui_font(locale, cx) {
+            Some((family, fallbacks)) => {
+                tracing::debug!(
+                    ?locale,
+                    primary = %family,
+                    fallbacks = ?fallbacks.as_ref().map(|f| f.fallback_list()),
+                    "Resolved Linux UI font stack"
+                );
+                UiFont {
+                    family: Some(family),
+                    fallbacks,
+                }
+            }
+            None => UiFont::default(),
         };
-        KitTheme::global_mut(cx).font_family = (*family).into();
+
+        let previous = cx.try_global::<UiFont>().cloned();
+        if previous.as_ref() == Some(&next) {
+            return;
+        }
+
+        if let Some(family) = next.family.clone() {
+            if notify_kit_theme {
+                KitTheme::update(cx, |theme| {
+                    theme.font_family = family;
+                });
+            } else {
+                KitTheme::global_mut(cx).font_family = family;
+            }
+        }
+        cx.set_global(next);
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn install_ui_font(_locale: Locale, _cx: &mut App, _notify_kit_theme: bool) {}
 
     pub fn mode() -> ThemeMode {
         ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire))
@@ -325,5 +608,177 @@ mod tests {
             let blended = p.sidebar_surface().blend(p.selection_overlay);
             assert!(blended.s < 0.1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_stack_preserves_order_resolves_aliases_and_keeps_han_fallback() {
+        use linux_fontconfig::{FontconfigCandidate, select_font_stack};
+
+        let candidates = vec![
+            FontconfigCandidate {
+                families: vec!["Inter".into()],
+                has_han: false,
+            },
+            FontconfigCandidate {
+                families: vec!["Missing Font".into()],
+                has_han: false,
+            },
+            FontconfigCandidate {
+                families: vec!["思源黑体 CN".into(), "Source Han Sans CN".into()],
+                has_han: true,
+            },
+            // Duplicate of the resolved family should be skipped.
+            FontconfigCandidate {
+                families: vec!["Source Han Sans CN".into()],
+                has_han: true,
+            },
+            FontconfigCandidate {
+                families: vec!["Noto Sans CJK SC".into()],
+                has_han: true,
+            },
+        ];
+        let mut available = vec![
+            "Inter".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+            "Source Han Sans CN".to_owned(),
+        ];
+        available.sort_unstable();
+
+        let (primary, fallbacks) = select_font_stack(&candidates, &available, |name| {
+            available.binary_search_by(|f| f.as_str().cmp(name)).is_ok()
+        })
+        .expect("should resolve font stack");
+
+        assert_eq!(primary.as_ref(), "Inter");
+        let fallbacks = fallbacks.expect("should preserve fallback chain");
+        assert_eq!(
+            fallbacks.fallback_list(),
+            &["Source Han Sans CN", "Noto Sans CJK SC"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_stack_scans_past_cap_to_include_first_han_font() {
+        use linux_fontconfig::{FontconfigCandidate, select_font_stack};
+
+        let mut candidates: Vec<FontconfigCandidate> = (0..10)
+            .map(|idx| FontconfigCandidate {
+                families: vec![format!("Latin {idx:02}")],
+                has_han: false,
+            })
+            .collect();
+        candidates.push(FontconfigCandidate {
+            families: vec!["Sarasa UI SC".into()],
+            has_han: true,
+        });
+        candidates.push(FontconfigCandidate {
+            families: vec!["Sarasa UI HC".into()],
+            has_han: true,
+        });
+
+        let mut available: Vec<String> = candidates
+            .iter()
+            .flat_map(|c| c.families.iter().cloned())
+            .collect();
+        available.sort_unstable();
+
+        let (primary, fallbacks) = select_font_stack(&candidates, &available, |_| true)
+            .expect("should resolve font stack");
+        assert_eq!(primary.as_ref(), "Latin 00");
+        let list = fallbacks.expect("should include fallbacks");
+        assert!(list.fallback_list().iter().any(|f| f == "Sarasa UI SC"));
+        assert!(!list.fallback_list().iter().any(|f| f == "Sarasa UI HC"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_stack_falls_back_to_preferred_when_fontconfig_is_empty() {
+        use linux_fontconfig::select_font_stack;
+
+        let mut available = vec!["Source Han Sans CN".to_owned(), "DejaVu Sans".to_owned()];
+        available.sort_unstable();
+
+        let (primary, fallbacks) =
+            select_font_stack(&[], &available, |_| true).expect("should use fallback list");
+        assert_eq!(primary.as_ref(), "Source Han Sans CN");
+        assert!(fallbacks.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_query_honors_custom_config_and_locale() {
+        use linux_fontconfig::{fontconfig_lang_for_locale, query_sans_serif_with_config_file};
+
+        assert_eq!(
+            fontconfig_lang_for_locale(Locale::SimplifiedChinese),
+            Some("zh-cn")
+        );
+        assert_eq!(fontconfig_lang_for_locale(Locale::English), None);
+
+        // Verify live libfontconfig respects an explicit <match> binding="strong"
+        // preference when those fonts exist on the host.
+        let system_candidates = query_sans_serif_with_config_file(
+            std::path::Path::new("/etc/fonts/fonts.conf"),
+            Some("zh-cn"),
+        );
+        let Some(first_candidate) = system_candidates.first() else {
+            return;
+        };
+        let Some(second_family) = system_candidates
+            .iter()
+            .skip(1)
+            .find_map(|c| {
+                c.families
+                    .iter()
+                    .find(|f| !first_candidate.families.iter().any(|first| first == *f))
+            })
+            .cloned()
+        else {
+            return;
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oplus-connect-fc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp fontconfig dir");
+        let conf_path = temp_dir.join("fonts.conf");
+        let escaped = second_family
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+  <match target="pattern">
+    <test name="family"><string>sans-serif</string></test>
+    <edit name="family" mode="prepend_first" binding="strong">
+      <string>{escaped}</string>
+    </edit>
+  </match>
+</fontconfig>
+"#
+        );
+        std::fs::write(&conf_path, xml).expect("write temp fonts.conf");
+
+        let custom = query_sans_serif_with_config_file(&conf_path, Some("zh-cn"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let first = custom
+            .first()
+            .expect("custom fontconfig should resolve at least one font");
+        assert!(
+            first.families.iter().any(|f| f == &second_family),
+            "expected custom fontconfig primary {second_family:?}, got {:?}",
+            first.families
+        );
     }
 }

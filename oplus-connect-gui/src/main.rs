@@ -35,9 +35,8 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        oplus_connect_gui::theme::Theme::init(cx);
-
         let (locale, locale_updates) = oplus_connect_gui::i18n::init(cx);
+        oplus_connect_gui::theme::Theme::init(cx);
         #[cfg(target_os = "macos")]
         {
             cx.on_action(|_: &Quit, cx| cx.quit());

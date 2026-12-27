@@ -527,7 +527,10 @@ pub fn ui_icon_button(
         .when(!disabled, |el| {
             el.cursor_pointer()
                 .hover(move |s| s.bg(palette.subtle_btn_hover))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    crate::theme::Theme::apply_ui_font(Tooltip::new(tip.clone()), cx)
+                        .build(window, cx)
+                })
         })
         .child(Icon::new(icon).size(px(16.0)).text_color(tint))
 }

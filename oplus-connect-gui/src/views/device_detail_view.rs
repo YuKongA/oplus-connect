@@ -181,7 +181,10 @@ impl DeviceDetailView {
                     inset: false,
                 },
             ])
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                crate::theme::Theme::apply_ui_font(Tooltip::new(label.clone()), cx)
+                    .build(window, cx)
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.state.ui_transitions.set_hovered(
@@ -871,7 +874,10 @@ impl DeviceDetailView {
                     false,
                 )
                 .when_some(missing_hint, |el, hint| {
-                    el.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                    el.tooltip(move |window, cx| {
+                        crate::theme::Theme::apply_ui_font(Tooltip::new(hint.clone()), cx)
+                            .build(window, cx)
+                    })
                 })
                 .when(interactive && !connect_disabled, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {

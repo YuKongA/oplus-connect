@@ -895,7 +895,10 @@ impl CastWindow {
                 .items_center()
                 .justify_center()
                 .aria_label(tooltip_label)
-                .tooltip(move |window, cx| Tooltip::new(tooltip_label).build(window, cx)),
+                .tooltip(move |window, cx| {
+                    crate::theme::Theme::apply_ui_font(Tooltip::new(tooltip_label), cx)
+                        .build(window, cx)
+                }),
             true,
             cx,
         )
@@ -1054,7 +1057,10 @@ impl CastWindow {
                     .justify_center()
                     .when(interactive, |el| el.cursor_pointer())
                     .aria_label(label)
-                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx)),
+                    .tooltip(move |window, cx| {
+                        crate::theme::Theme::apply_ui_font(Tooltip::new(label), cx)
+                            .build(window, cx)
+                    }),
                 false,
                 cx,
             )
@@ -1416,22 +1422,25 @@ impl Render for CastWindow {
             .children(shell_backdrop)
             .child(video_surface);
 
-        div()
-            .id("cast-window-root")
-            .size_full()
-            .bg(transparent_black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.handle_chrome_pointer_move(event.position, window, cx);
-            }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    this.handle_chrome_pointer_leave(cx);
-                }
-            }))
-            .child(stage)
+        crate::theme::Theme::apply_ui_font(
+            div()
+                .id("cast-window-root")
+                .size_full()
+                .bg(transparent_black())
+                .flex()
+                .items_center()
+                .justify_center(),
+            cx,
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            this.handle_chrome_pointer_move(event.position, window, cx);
+        }))
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !*hovered {
+                this.handle_chrome_pointer_leave(cx);
+            }
+        }))
+        .child(stage)
     }
 }
 

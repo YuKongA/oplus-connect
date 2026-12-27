@@ -1936,52 +1936,55 @@ impl Render for RootView {
             .filter(|s| !s.is_empty());
 
         let inner = views::components::inner_window_radii(window, cx);
-        div()
-            .id("root-drop-zone")
-            .relative()
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .overflow_hidden()
-            .rounded_tl(inner.top_left)
-            .rounded_tr(inner.top_right)
-            .rounded_bl(inner.bottom_left)
-            .rounded_br(inner.bottom_right)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    if this.state.confirm_action.take().is_some() {
-                        cx.notify();
-                    } else if this.state.language_menu_open {
-                        this.state.language_menu_open = false;
-                        cx.notify();
-                    } else if this.state.settings_open {
-                        this.close_settings(window, cx);
-                    } else if !this.state.device_actions_collapsed
-                        && this.state.selected_device_id.is_some()
-                    {
-                        this.state.device_actions_collapsed = true;
-                        cx.notify();
-                    }
+        theme::Theme::apply_ui_font(
+            div()
+                .id("root-drop-zone")
+                .relative()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .overflow_hidden()
+                .rounded_tl(inner.top_left)
+                .rounded_tr(inner.top_right)
+                .rounded_bl(inner.bottom_left)
+                .rounded_br(inner.bottom_right),
+            cx,
+        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                if this.state.confirm_action.take().is_some() {
+                    cx.notify();
+                } else if this.state.language_menu_open {
+                    this.state.language_menu_open = false;
+                    cx.notify();
+                } else if this.state.settings_open {
+                    this.close_settings(window, cx);
+                } else if !this.state.device_actions_collapsed
+                    && this.state.selected_device_id.is_some()
+                {
+                    this.state.device_actions_collapsed = true;
+                    cx.notify();
                 }
-            }))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_2().border_color(palette.accent)
-            })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.handle_dropped_paths(paths.paths().to_vec(), cx);
-            }))
-            .child(views::MainContainer::render(
-                views::MainViewProps {
-                    state: &self.state,
-                    kms: &self.kms,
-                    expand_cast: &self.expand_cast,
-                    controls,
-                    palette,
-                    toast,
-                },
-                window,
-                cx,
-            ))
-            .children(approval)
+            }
+        }))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style.border_2().border_color(palette.accent)
+        })
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.handle_dropped_paths(paths.paths().to_vec(), cx);
+        }))
+        .child(views::MainContainer::render(
+            views::MainViewProps {
+                state: &self.state,
+                kms: &self.kms,
+                expand_cast: &self.expand_cast,
+                controls,
+                palette,
+                toast,
+            },
+            window,
+            cx,
+        ))
+        .children(approval)
     }
 }
 

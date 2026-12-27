@@ -10,6 +10,7 @@ fn main() {
 fn build_linux_native() {
     println!("cargo::rerun-if-changed=native/linux/ffmpeg_media.c");
     println!("cargo::rerun-if-changed=native/linux/pipewire_media.c");
+    println!("cargo::rerun-if-changed=native/linux/fontconfig_query.c");
 
     let libs = [
         "libavcodec",
@@ -18,12 +19,14 @@ fn build_linux_native() {
         "libpipewire-0.3",
         "libspa-0.2",
         "opus",
+        "fontconfig",
     ];
 
     let mut build = cc::Build::new();
     build
         .file("native/linux/ffmpeg_media.c")
         .file("native/linux/pipewire_media.c")
+        .file("native/linux/fontconfig_query.c")
         .flag_if_supported("-std=c11")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")

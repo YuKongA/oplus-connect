@@ -173,6 +173,7 @@ impl Language {
             language.locale = locale;
             let _ = language.tray.send(locale);
             gpui_kit::component::set_locale(locale.code());
+            crate::theme::Theme::sync_ui_font(locale, cx);
             cx.refresh_windows();
         }
     }
