@@ -287,7 +287,9 @@ fn load_download_dir_at(path: &Path) -> Option<String> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DownloadDirSettings>(&bytes).ok())
         .and_then(|settings| settings.download_dir)
-        .filter(|dir| !dir.trim().is_empty())
+        .filter(|dir| {
+            oplus_connect_daemon::file_share::validate_download_dir(Path::new(dir)).is_ok()
+        })
 }
 
 pub fn load_download_dir() -> Option<String> {
@@ -295,6 +297,11 @@ pub fn load_download_dir() -> Option<String> {
 }
 
 fn save_download_dir_at(path: &Path, download_dir: Option<&str>) -> io::Result<()> {
+    if let Some(dir) = download_dir
+        && let Err(error) = oplus_connect_daemon::file_share::validate_download_dir(Path::new(dir))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
     let settings = DownloadDirSettings {
         download_dir: download_dir.map(str::to_string),
     };
@@ -423,17 +430,26 @@ mod tests {
     fn download_dir_round_trip_and_reset() {
         let path = temp_path();
         assert_eq!(load_download_dir_at(&path), None);
-        save_download_dir_at(&path, Some("/tmp/Received")).unwrap();
+        assert!(save_download_dir_at(&path, Some("relative/path")).is_err());
+        assert!(save_download_dir_at(&path, Some("/tmp/../etc")).is_err());
+        assert!(save_download_dir_at(&path, Some("/tmp/bad\npath")).is_err());
+        save_download_dir_at(&path, Some("/tmp/Received ")).unwrap();
         assert_eq!(
             load_download_dir_at(&path).as_deref(),
-            Some("/tmp/Received")
+            Some("/tmp/Received ")
         );
         save_download_dir_at(&path, None).unwrap();
         assert_eq!(load_download_dir_at(&path), None);
-        fs::write(&path, br#"{"download_dir":"   "}"#).unwrap();
-        assert_eq!(load_download_dir_at(&path), None);
-        fs::write(&path, b"not json").unwrap();
-        assert_eq!(load_download_dir_at(&path), None);
+        for raw in [
+            br#"{"download_dir":"   "}"#.as_slice(),
+            br#"{"download_dir":"relative/path"}"#.as_slice(),
+            br#"{"download_dir":"/tmp/../etc"}"#.as_slice(),
+            br#"{"download_dir":"/tmp/bad\npath"}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert_eq!(load_download_dir_at(&path), None);
+        }
         fs::remove_file(path).unwrap();
     }
 

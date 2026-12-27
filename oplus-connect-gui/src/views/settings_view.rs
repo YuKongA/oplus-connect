@@ -708,15 +708,17 @@ impl SettingsView {
                                                 .truncate()
                                                 .text_size(px(FONT_CAPTION))
                                                 .text_color(palette.text_secondary)
-                                                .child(state.download_dir.clone().unwrap_or_else(
-                                                    || {
-                                                        locale
-                                                            .text(
+                                                .child(
+                                                    controls
+                                                        .download_dir_setting
+                                                        .or(state.download_dir.as_deref())
+                                                        .unwrap_or_else(|| {
+                                                            locale.text(
                                                                 "settings.file_share.default_path",
                                                             )
-                                                            .to_string()
-                                                    },
-                                                )),
+                                                        })
+                                                        .to_owned(),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -740,7 +742,7 @@ impl SettingsView {
                                                 }),
                                             ),
                                         )
-                                        .when(state.download_dir_setting.is_some(), |el| {
+                                        .when(controls.download_dir_setting.is_some(), |el| {
                                             el.child(
                                                 ui_button(
                                                     "settings-download-dir-reset",

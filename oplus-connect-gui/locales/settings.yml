@@ -102,8 +102,8 @@ settings:
       en: "Reset"
       zh-CN: "恢复默认"
     pick_prompt:
-      en: "Choose where to save files received from your phone"
-      zh-CN: "选择手机发来文件的保存目录"
+      en: "Select"
+      zh-CN: "选择"
   direction:
     group:
       en: "Keyboard and mouse sharing"

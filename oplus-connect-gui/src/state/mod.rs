@@ -1068,6 +1068,7 @@ impl AppState {
     pub fn reconcile_file_transfers(
         &mut self,
         snapshot: Result<FileTransfersSnapshot, String>,
+        accept_download_dir: bool,
     ) -> bool {
         let Ok(snapshot) = snapshot else {
             let mut changed = false;
@@ -1090,10 +1091,12 @@ impl AppState {
             self.file_share_ready_devices = snapshot.ready_device_ids;
             changed = true;
         }
-        let next_dir = (!snapshot.download_dir.is_empty()).then_some(snapshot.download_dir);
-        if self.download_dir != next_dir {
-            self.download_dir = next_dir;
-            changed = true;
+        if accept_download_dir {
+            let next_dir = (!snapshot.download_dir.is_empty()).then_some(snapshot.download_dir);
+            if self.download_dir != next_dir {
+                self.download_dir = next_dir;
+                changed = true;
+            }
         }
         if self.file_transfers != snapshot.transfers {
             self.file_transfers = snapshot.transfers;
@@ -1254,7 +1257,7 @@ mod file_transfer_state_tests {
             download_dir: "/home/user/Downloads/OPlusConnect".into(),
             transfers: vec![transfer("t1", "done", 1000)],
         };
-        assert!(state.reconcile_file_transfers(Ok(snap.clone())));
+        assert!(state.reconcile_file_transfers(Ok(snap.clone()), true));
         assert!(state.file_share_ready);
         assert!(state.is_file_share_ready("DEV-1"));
         assert!(!state.is_file_share_ready("dev-2"));
@@ -1263,11 +1266,22 @@ mod file_transfer_state_tests {
             Some("/home/user/Downloads/OPlusConnect")
         );
         assert_eq!(state.file_transfers.len(), 1);
-        assert!(!state.reconcile_file_transfers(Ok(snap)));
-        assert!(state.reconcile_file_transfers(Err("daemon unavailable".into())));
+        assert!(!state.reconcile_file_transfers(Ok(snap.clone()), true));
+
+        let stale = FileTransfersSnapshot {
+            download_dir: "/home/user/OldDir".into(),
+            ..snap
+        };
+        assert!(!state.reconcile_file_transfers(Ok(stale), false));
+        assert_eq!(
+            state.download_dir.as_deref(),
+            Some("/home/user/Downloads/OPlusConnect")
+        );
+
+        assert!(state.reconcile_file_transfers(Err("daemon unavailable".into()), true));
         assert!(!state.file_share_ready);
         assert!(!state.is_file_share_ready("dev-1"));
-        assert!(!state.reconcile_file_transfers(Err("daemon unavailable".into())));
+        assert!(!state.reconcile_file_transfers(Err("daemon unavailable".into()), true));
     }
 
     #[test]

@@ -33,7 +33,6 @@ struct FileCancelReq {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DownloadDirReq {
-    #[serde(default)]
     download_dir: Option<String>,
 }
 
@@ -645,16 +644,12 @@ async fn handle_client(
                         .await;
                 }
             };
-            let requested = request
-                .download_dir
-                .map(|dir| dir.trim().to_string())
-                .filter(|dir| !dir.is_empty())
-                .map(std::path::PathBuf::from);
+            let requested = request.download_dir.map(std::path::PathBuf::from);
             match state.file_share.set_download_dir(requested) {
-                Ok(()) => (
+                Ok(resolved) => (
                     200,
                     serde_json::to_string(&ApiResponse::success(serde_json::json!({
-                        "download_dir": state.file_share.download_dir().display().to_string(),
+                        "download_dir": resolved.display().to_string(),
                     })))
                     .unwrap(),
                 ),
@@ -2089,15 +2084,21 @@ mod tests {
     #[tokio::test]
     async fn download_dir_ipc_route_sets_validates_and_resets() {
         let rpc = RpcServer::start();
-        let dir = std::env::temp_dir().join("oplus-connect-test-downloads");
+        let dir = std::env::temp_dir().join("oplus-connect-test-downloads ");
 
-        let relative = r#"{"download_dir":"relative/path"}"#;
-        let req = format!(
-            "POST /file/download_dir HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
-            relative.len(),
-            relative
-        );
-        assert_status(&rpc.request(req.as_bytes()).await, 400);
+        for invalid in [
+            r#"{"download_dir":"relative/path"}"#,
+            r#"{"download_dir":""}"#,
+            r#"{"download_dir":"   "}"#,
+            r#"{"download_dir":"/tmp/../etc"}"#,
+        ] {
+            let req = format!(
+                "POST /file/download_dir HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+                invalid.len(),
+                invalid
+            );
+            assert_status(&rpc.request(req.as_bytes()).await, 400);
+        }
 
         let custom = serde_json::json!({ "download_dir": dir.display().to_string() }).to_string();
         let req = format!(
@@ -2127,7 +2128,12 @@ mod tests {
         assert_status(&response, 200);
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
-        assert_ne!(api.data.unwrap()["download_dir"], dir.display().to_string());
+        assert_eq!(
+            api.data.unwrap()["download_dir"],
+            crate::file_share::receive::default_download_dir()
+                .display()
+                .to_string()
+        );
     }
 
     #[tokio::test]
