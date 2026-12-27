@@ -14,6 +14,8 @@ depends=(
   'ffmpeg' 'libpipewire' 'opus' 'xdg-desktop-portal' 'iproute2'
 )
 makedepends=('git' 'cargo' 'pkgconf')
+# Headless GPUI tests still use the platform text system.
+checkdepends=('ttf-dejavu')
 optdepends=(
   'libva-driver: GPU-specific VA-API driver'
   'networkmanager: determine the current Wi-Fi network'

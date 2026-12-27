@@ -44,7 +44,7 @@ jobs:
         id: arch
         uses: ./.github/actions/setup-arch
         with:
-          check-fmt: 'true'
+          for-tests: 'true'
           lock-hash: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
 
       - name: Restore test artifacts

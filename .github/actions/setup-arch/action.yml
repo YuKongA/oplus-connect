@@ -2,8 +2,8 @@ name: Setup Arch Linux build environment
 description: Prepare builder user, optionally verify Rust formatting, install build dependencies from PKGBUILD, compute cache keys, and restore Cargo downloads.
 
 inputs:
-  check-fmt:
-    description: Run cargo fmt --check on GUI and daemon before installing native dependencies.
+  for-tests:
+    description: Check Rust formatting and install the PKGBUILD checkdepends for tests.
     required: false
     default: 'false'
   lock-hash:
@@ -35,7 +35,7 @@ runs:
         chown -R builder:builder "$GITHUB_WORKSPACE"
 
     - name: Check formatting
-      if: inputs.check-fmt == 'true'
+      if: inputs.for-tests == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -44,11 +44,17 @@ runs:
 
     - name: Resolve and install build dependencies
       shell: bash
+      env:
+        FOR_TESTS: ${{ inputs.for-tests }}
       run: |
         set -euo pipefail
-        sudo -u builder env HOME=/home/builder bash -c \
-          'source PKGBUILD && printf "%s\n" "${depends[@]}" "${makedepends[@]}"' \
-          > "$RUNNER_TEMP/dependencies"
+        sudo -u builder env HOME=/home/builder FOR_TESTS="$FOR_TESTS" bash -ec '
+          source PKGBUILD
+          printf "%s\n" "${depends[@]}" "${makedepends[@]}"
+          if [[ $FOR_TESTS == true ]]; then
+            printf "%s\n" "${checkdepends[@]}"
+          fi
+        ' > "$RUNNER_TEMP/dependencies"
 
         mapfile -t all_deps < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
         if ((${#all_deps[@]} == 0)); then
