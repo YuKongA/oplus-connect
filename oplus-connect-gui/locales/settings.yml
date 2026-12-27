@@ -85,6 +85,25 @@ settings:
     adaptive_description:
       en: "Adjust the bitrate as sharing conditions change"
       zh-CN: "开启后码率会随共享状况变化"
+  file_share:
+    title:
+      en: "File transfer"
+      zh-CN: "文件传输"
+    download_dir:
+      en: "Receive folder"
+      zh-CN: "接收文件保存目录"
+    default_path:
+      en: "~/Downloads/OPlusConnect"
+      zh-CN: "~/Downloads/OPlusConnect"
+    choose:
+      en: "Choose…"
+      zh-CN: "选择文件夹…"
+    reset:
+      en: "Reset"
+      zh-CN: "恢复默认"
+    pick_prompt:
+      en: "Select"
+      zh-CN: "选择"
   direction:
     group:
       en: "Keyboard and mouse sharing"
@@ -139,6 +158,9 @@ settings:
     cast_save_failed:
       en: "Mirroring settings apply for this run only because saving failed: %{detail}"
       zh-CN: "投屏设置仅在本次运行生效，保存失败：%{detail}"
+    download_dir_failed:
+      en: "Could not save or apply the receive folder: %{detail}"
+      zh-CN: "保存或应用接收目录失败：%{detail}"
   language:
     title:
       en: "Language"

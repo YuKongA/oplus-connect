@@ -10,7 +10,7 @@ pub mod send;
 pub mod tls;
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -73,11 +73,37 @@ impl FileTransferRecord {
 
 type EventBroadcaster = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Validates a user-configured receive folder path for both daemon IPC and GUI persistence.
+pub fn validate_download_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("Download directory must not be empty".into());
+    }
+    if !dir.is_absolute() {
+        return Err("Download directory must be an absolute path".into());
+    }
+    if dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Download directory must not contain '..'".into());
+    }
+    if dir.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err("Download directory contains control characters".into());
+    }
+    if let Ok(metadata) = std::fs::metadata(dir)
+        && !metadata.is_dir()
+    {
+        return Err("Download directory path is not a directory".into());
+    }
+    Ok(())
+}
+
 /// Process-wide registry owned by `AppState` tracking the active OPPO Share
 /// link and recent file transfers.
 pub struct FileShareRegistry {
     transfers: Mutex<Vec<FileTransferRecord>>,
     broadcaster: Mutex<Option<EventBroadcaster>>,
+    download_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Default for FileShareRegistry {
@@ -91,7 +117,28 @@ impl FileShareRegistry {
         Self {
             transfers: Mutex::new(Vec::new()),
             broadcaster: Mutex::new(None),
+            download_dir: Mutex::new(None),
         }
+    }
+
+    /// Overrides the phone → PC receive folder; `None` restores env/default.
+    /// Returns the resolved effective receive folder.
+    pub fn set_download_dir(&self, dir: Option<PathBuf>) -> Result<PathBuf, String> {
+        if let Some(ref dir) = dir {
+            validate_download_dir(dir)?;
+        }
+        let mut guard = self.download_dir.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = dir;
+        Ok(guard.clone().unwrap_or_else(receive::default_download_dir))
+    }
+
+    /// Resolved receive folder: IPC setting, then `OPLUS_DOWNLOAD_DIR`, then default.
+    pub fn download_dir(&self) -> PathBuf {
+        self.download_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or_else(receive::default_download_dir)
     }
 
     pub fn set_broadcaster(&self, broadcaster: EventBroadcaster) {
@@ -234,5 +281,66 @@ impl FileShareManager {
         _serial: Option<String>,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_dir_override_validates_and_resolves() {
+        let registry = FileShareRegistry::new();
+        let fallback = registry.download_dir();
+        for invalid in ["", "   ", "relative/path", "/tmp/bad\npath", "/tmp/../etc"] {
+            assert!(
+                registry
+                    .set_download_dir(Some(PathBuf::from(invalid)))
+                    .is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+        let regular_file = std::env::temp_dir().join(format!(
+            "oplus-connect-not-a-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&regular_file, b"file").unwrap();
+        assert!(
+            registry
+                .set_download_dir(Some(regular_file.clone()))
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&regular_file);
+        assert_eq!(registry.download_dir(), fallback);
+
+        let custom = std::env::temp_dir().join("oplus-connect-custom-downloads ");
+        assert_eq!(
+            registry.set_download_dir(Some(custom.clone())).unwrap(),
+            custom
+        );
+        assert_eq!(registry.download_dir(), custom);
+
+        #[cfg(unix)]
+        {
+            let target_dir = std::env::temp_dir().join(format!(
+                "oplus-connect-symlink-target-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let link_dir = std::env::temp_dir().join(format!(
+                "oplus-connect-symlink-dir-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+            assert_eq!(
+                registry.set_download_dir(Some(link_dir.clone())).unwrap(),
+                link_dir
+            );
+            let _ = std::fs::remove_file(&link_dir);
+            let _ = std::fs::remove_dir(&target_dir);
+        }
+
+        assert_eq!(registry.set_download_dir(None).unwrap(), fallback);
+        assert_eq!(registry.download_dir(), fallback);
     }
 }

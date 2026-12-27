@@ -9,12 +9,13 @@ use gpui_kit::*;
 use std::{io, sync::mpsc, thread};
 use tokio::sync::mpsc as async_mpsc;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Save {
     Tablet(ExpandCastSettings),
     Direction(ExitDirection),
     Language(LanguagePreference),
     Theme(ThemeMode),
+    DownloadDir(Option<String>),
     Cast {
         audio: bool,
         input: bool,
@@ -23,13 +24,16 @@ enum Save {
 }
 
 impl Save {
-    fn write(self) -> io::Result<()> {
+    fn write(&self) -> io::Result<()> {
         match self {
-            Self::Tablet(settings) => persisted::save_expand_cast_settings(settings),
-            Self::Direction(direction) => persisted::save_kms_direction(direction),
-            Self::Language(preference) => persisted::save_language_preference(preference),
-            Self::Theme(mode) => persisted::save_theme_mode(mode),
-            Self::Cast { audio, input, h265 } => persisted::save_cast_settings(audio, input, h265),
+            Self::Tablet(settings) => persisted::save_expand_cast_settings(*settings),
+            Self::Direction(direction) => persisted::save_kms_direction(*direction),
+            Self::Language(preference) => persisted::save_language_preference(*preference),
+            Self::Theme(mode) => persisted::save_theme_mode(*mode),
+            Self::DownloadDir(dir) => persisted::save_download_dir(dir.as_deref()),
+            Self::Cast { audio, input, h265 } => {
+                persisted::save_cast_settings(*audio, *input, *h265)
+            }
         }
     }
 }
@@ -37,13 +41,21 @@ impl Save {
 // Both channels are FIFO. Always build the next commit from the latest requested
 // snapshot, even when an earlier write is still in flight. Only successful writes
 // become the settings that a new sharing session will use.
-#[derive(Default)]
 struct Pending<T> {
     latest: Option<T>,
     outstanding: usize,
 }
 
-impl<T: Copy> Pending<T> {
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            outstanding: 0,
+        }
+    }
+}
+
+impl<T> Pending<T> {
     fn enqueue(&mut self, value: T) {
         self.latest = Some(value);
         self.outstanding += 1;
@@ -66,6 +78,7 @@ pub(super) struct SettingsWriter {
     tablet: Pending<ExpandCastSettings>,
     direction: Pending<ExitDirection>,
     language: Pending<LanguagePreference>,
+    download_dir: Pending<Option<String>>,
     cast_outstanding: usize,
 }
 
@@ -90,13 +103,13 @@ impl SettingsWriter {
     }
 
     fn start(
-        mut write: impl FnMut(Save) -> io::Result<()> + Send + 'static,
+        mut write: impl FnMut(&Save) -> io::Result<()> + Send + 'static,
     ) -> (Self, async_mpsc::UnboundedReceiver<SaveResult>) {
         let (sender, requests) = mpsc::channel();
         let (done, results) = async_mpsc::unbounded_channel();
         let worker = thread::spawn(move || {
             for save in requests {
-                let result = write(save);
+                let result = write(&save);
                 if let Err(error) = &result {
                     tracing::warn!(?save, %error, "Cannot persist settings");
                 }
@@ -111,6 +124,7 @@ impl SettingsWriter {
                 tablet: Pending::default(),
                 direction: Pending::default(),
                 language: Pending::default(),
+                download_dir: Pending::default(),
                 cast_outstanding: 0,
             },
             results,
@@ -118,18 +132,19 @@ impl SettingsWriter {
     }
 
     fn submit(&mut self, save: Save) {
+        match &save {
+            Save::Tablet(value) => self.tablet.enqueue(*value),
+            Save::Direction(value) => self.direction.enqueue(*value),
+            Save::Language(value) => self.language.enqueue(*value),
+            Save::Theme(_) => {}
+            Save::DownloadDir(value) => self.download_dir.enqueue(value.clone()),
+            Save::Cast { .. } => self.cast_outstanding += 1,
+        }
         self.sender
             .as_ref()
             .expect("settings writer is open")
             .send(save)
             .expect("settings writer stopped");
-        match save {
-            Save::Tablet(value) => self.tablet.enqueue(value),
-            Save::Direction(value) => self.direction.enqueue(value),
-            Save::Language(value) => self.language.enqueue(value),
-            Save::Theme(_) => {}
-            Save::Cast { .. } => self.cast_outstanding += 1,
-        }
     }
 
     pub(super) fn desired_tablet(&self, saved: ExpandCastSettings) -> ExpandCastSettings {
@@ -252,15 +267,17 @@ pub(super) struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    pub(super) fn controls(
-        &self,
+    pub(super) fn controls<'a>(
+        &'a self,
         adaptive: bool,
         direction: ExitDirection,
         language: LanguagePreference,
-    ) -> SettingsControls<'_> {
+        download_dir_setting: Option<&'a str>,
+    ) -> SettingsControls<'a> {
         SettingsControls {
             kms_direction: direction,
             language,
+            download_dir_setting,
             expand_cast_fps: &self.numbers[0],
             expand_cast_bitrate: &self.numbers[1],
             adaptive,
@@ -353,6 +370,40 @@ impl RootView {
         }
     }
 
+    pub(crate) fn desired_download_dir(&self) -> Option<&str> {
+        match &self.settings_writer.download_dir.latest {
+            Some(pending) => pending.as_deref(),
+            None => self.state.download_dir_setting.as_deref(),
+        }
+    }
+
+    pub fn reset_download_dir(&mut self, cx: &mut Context<Self>) {
+        self.set_download_dir(None, cx);
+    }
+
+    pub(crate) fn set_download_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        if let Some(ref path) = dir
+            && let Err(error) =
+                oplus_connect_daemon::file_share::validate_download_dir(std::path::Path::new(path))
+        {
+            self.state.set_toast(Message::with_detail(
+                "settings.feedback.download_dir_failed",
+                error,
+            ));
+            cx.notify();
+            return;
+        }
+        if dir.as_deref() == self.desired_download_dir() {
+            if self.state.daemon_running && self.download_dir_sync.needs_push() {
+                self.download_dir_sync.arm_retries();
+                self.push_download_dir_to_daemon(true, cx);
+            }
+            return;
+        }
+        self.settings_writer.submit(Save::DownloadDir(dir));
+        cx.notify();
+    }
+
     fn settings_saved(&mut self, save: Save, result: io::Result<()>, cx: &mut Context<Self>) {
         match save {
             Save::Tablet(value) => {
@@ -392,6 +443,29 @@ impl RootView {
             Save::Theme(_) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "Cannot persist theme preference");
+                }
+            }
+            Save::DownloadDir(attempted) => {
+                let latest = self.settings_writer.download_dir.complete();
+                if result.is_ok() {
+                    self.state.download_dir_setting = attempted;
+                    self.download_dir_sync.arm_retries();
+                }
+                if latest {
+                    if let Err(e) = &result {
+                        self.state.set_toast(Message::with_detail(
+                            "settings.feedback.download_dir_failed",
+                            e.to_string(),
+                        ));
+                    }
+                    if self.download_dir_sync.needs_push() {
+                        if self.state.download_dir_setting.is_none() && !self.state.daemon_running {
+                            self.state.download_dir = None;
+                        }
+                        if self.state.daemon_running {
+                            self.push_download_dir_to_daemon(result.is_ok(), cx);
+                        }
+                    }
                 }
             }
             Save::Cast { .. } => {
@@ -583,7 +657,7 @@ mod tests {
         let initial = ExpandCastSettings::default();
         let first = ExpandCastSettings { fps: 45, ..initial };
         let (mut writer, mut results) = SettingsWriter::start(move |save| match save {
-            Save::Tablet(s) if s == initial => Err(io::Error::other("disk full")),
+            Save::Tablet(s) if *s == initial => Err(io::Error::other("disk full")),
             _ => Ok(()),
         });
         writer.request_tablet(initial, first);

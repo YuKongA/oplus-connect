@@ -137,6 +137,7 @@ pub struct RootView {
     expand_cast_session: Option<expand_cast_session::ExpandCastSessionHandle>,
     share_started_at: Option<Instant>,
     poll_guard: PollGuard,
+    download_dir_sync: DownloadDirSync,
     known_device_writer: persisted::KnownDeviceWriter,
     _known_devices_quit: Subscription,
     cast_session: Option<cast_session::CastSessionHandle>,
@@ -157,6 +158,62 @@ const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STARTUP_MAX_ATTEMPTS: u8 = 25;
 // A transient IPC failure is not evidence that an established daemon stopped.
 const DAEMON_MAX_CONSECUTIVE_FAILURES: u8 = 3;
+const DOWNLOAD_DIR_MAX_RETRIES: u8 = 3;
+
+#[derive(Default)]
+struct DownloadDirSync {
+    generation: u64,
+    in_flight: bool,
+    synced: bool,
+    synced_at: Option<Instant>,
+    retries_remaining: u8,
+}
+
+impl DownloadDirSync {
+    fn arm_retries(&mut self) {
+        self.synced = false;
+        self.retries_remaining = DOWNLOAD_DIR_MAX_RETRIES;
+    }
+
+    fn begin(&mut self, now: Instant) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = true;
+        self.synced_at = Some(now);
+        self.generation
+    }
+
+    /// Returns `true` if `generation` is still the latest request.
+    fn finish(&mut self, generation: u64, succeeded: bool, now: Instant) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.in_flight = false;
+        self.synced_at = Some(now);
+        if succeeded {
+            self.synced = true;
+            self.retries_remaining = 0;
+        } else {
+            self.synced = false;
+            self.retries_remaining = self.retries_remaining.saturating_sub(1);
+        }
+        true
+    }
+
+    fn needs_push(&self) -> bool {
+        !self.synced
+    }
+
+    fn should_retry(&self) -> bool {
+        !self.in_flight && self.retries_remaining > 0
+    }
+
+    fn accepts_poll(&self, requested_at: Instant) -> bool {
+        !self.in_flight
+            && self
+                .synced_at
+                .is_none_or(|synced_at| requested_at > synced_at)
+    }
+}
 
 #[derive(Default)]
 struct PollGuard {
@@ -202,12 +259,21 @@ fn device_missing(devices: &[DeviceInfo], device_id: &str) -> bool {
 impl RootView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::channel::<AppEvent>(64);
+        let saved_download_dir = persisted::load_download_dir();
 
         // Start the embedded daemon; only /status proves it is ready.
         {
             let tx = tx.clone();
+            let initial_download_dir = saved_download_dir.clone();
             TOKIO_RT.spawn(async move {
                 let daemon_state = oplus_connect_daemon::state::AppState::new();
+                if let Some(dir) = initial_download_dir
+                    && let Err(error) = daemon_state
+                        .file_share
+                        .set_download_dir(Some(std::path::PathBuf::from(dir)))
+                {
+                    warn!("Ignoring persisted download directory: {error}");
+                }
                 let result = match oplus_connect_daemon::start_daemon_service(daemon_state).await {
                     Ok(Some(handle)) => {
                         *IN_PROCESS_DAEMON.lock().await = Some(handle);
@@ -231,6 +297,7 @@ impl RootView {
         cast_settings::set_input(cast_input);
         cast_settings::set_h265(cast_h265);
         kms_settings::set_direction(persisted::load_kms_direction());
+        state.download_dir_setting = saved_download_dir;
         let settings_writer = settings::SettingsWriter::new(cx);
         state.daemon_starting = true;
         let mut view = Self {
@@ -248,6 +315,7 @@ impl RootView {
             expand_cast_session: None,
             share_started_at: None,
             poll_guard: PollGuard::default(),
+            download_dir_sync: DownloadDirSync::default(),
             known_device_writer: persisted::KnownDeviceWriter::new(),
             _known_devices_quit: cx.on_app_quit(|view, cx| {
                 view.flush_known_devices(cx);
@@ -1235,6 +1303,73 @@ impl RootView {
         .detach();
     }
 
+    pub(crate) fn push_download_dir_to_daemon(
+        &mut self,
+        notify_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let setting = self.state.download_dir_setting.clone();
+        let generation = self.download_dir_sync.begin(Instant::now());
+        cx.spawn(async move |this, app| {
+            let result = DaemonClient::new()
+                .set_download_dir(setting.as_deref())
+                .await;
+            let _ = this.update(app, |view, cx| {
+                if !view
+                    .download_dir_sync
+                    .finish(generation, result.is_ok(), Instant::now())
+                {
+                    return;
+                }
+                match result {
+                    Ok(dir) => view.state.download_dir = Some(dir),
+                    Err(error) if notify_error => view.state.set_toast(Message::with_detail(
+                        "settings.feedback.download_dir_failed",
+                        error.to_string(),
+                    )),
+                    Err(error) => warn!("Failed to apply download directory to daemon: {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
+        let prompt = Locale::current(cx).text("settings.file_share.pick_prompt");
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, app| {
+            let picked = receiver.await;
+            let _ = this.update(app, |view, cx| match picked {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => match paths[0].to_str() {
+                    Some(dir) => view.set_download_dir(Some(dir.to_owned()), cx),
+                    None => {
+                        view.state.set_toast(Message::with_detail(
+                            "settings.feedback.download_dir_failed",
+                            "Selected path is not valid UTF-8",
+                        ));
+                        cx.notify();
+                    }
+                },
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    view.state.set_toast(Message::with_detail(
+                        "file_share.picker_failed",
+                        error.to_string(),
+                    ));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
     pub fn open_download_dir(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.state.download_dir.as_deref() else {
             return;
@@ -1294,7 +1429,13 @@ impl RootView {
                     && self.state.daemon_running != running
                 {
                     self.state.daemon_running = running;
+                    if running {
+                        self.download_dir_sync.arm_retries();
+                        self.push_download_dir_to_daemon(false, cx);
+                    }
                     changed = true;
+                } else if self.state.daemon_running && self.download_dir_sync.should_retry() {
+                    self.push_download_dir_to_daemon(false, cx);
                 }
                 if running == Some(false) && self.kms.active() {
                     self.stop_kms(cx);
@@ -1314,7 +1455,10 @@ impl RootView {
                 if let Ok(discovered) = discovered_devices {
                     changed |= self.state.reconcile_discovered_devices(discovered);
                 }
-                changed |= self.state.reconcile_file_transfers(file_transfers);
+                changed |= self.state.reconcile_file_transfers(
+                    file_transfers,
+                    self.download_dir_sync.accepts_poll(devices_requested_at),
+                );
                 // Only a complete list proves absence. The newer remote response
                 // may already have reconnected a peer that was missing from it.
                 if complete {
@@ -1772,6 +1916,7 @@ impl Render for RootView {
         );
         let direction = self.desired_direction();
         let language = self.desired_language(cx);
+        let download_dir_setting = self.desired_download_dir();
         let controls = self.settings_window.as_ref().map(|s| {
             s.controls(
                 self.settings_writer
@@ -1779,6 +1924,7 @@ impl Render for RootView {
                     .adaptive_bitrate,
                 direction,
                 language,
+                download_dir_setting,
             )
         });
         let toast = self
@@ -1881,7 +2027,8 @@ pub(crate) fn summarize_transfer_files(files: &[String], locale: Locale) -> Stri
 #[cfg(test)]
 mod polling_tests {
     use super::{
-        DAEMON_MAX_CONSECUTIVE_FAILURES, PollGuard, current_device_snapshot, device_missing,
+        DAEMON_MAX_CONSECUTIVE_FAILURES, DOWNLOAD_DIR_MAX_RETRIES, DownloadDirSync, PollGuard,
+        current_device_snapshot, device_missing,
     };
     use crate::state::{AppState, DeviceInfo};
     use std::time::{Duration, Instant};
@@ -1960,6 +2107,51 @@ mod polling_tests {
         let restarted = after + Duration::from_millis(1);
         assert!(current_device_snapshot(Ok(missing), after, Some(restarted)).is_none());
         assert!(current_device_snapshot(Ok(vec![]), before, None).is_some());
+    }
+
+    #[test]
+    fn download_dir_sync_guards_generations_polls_and_retries() {
+        let mut sync = DownloadDirSync::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(10);
+        let t2 = t0 + Duration::from_millis(20);
+        let t3 = t0 + Duration::from_millis(30);
+
+        assert!(sync.needs_push());
+        assert!(sync.accepts_poll(t0));
+
+        sync.arm_retries();
+        let g1 = sync.begin(t1);
+        assert!(!sync.accepts_poll(t2));
+        assert!(!sync.should_retry());
+
+        // A newer request supersedes g1; g1 finishing late must be ignored.
+        let g2 = sync.begin(t2);
+        assert!(!sync.finish(g1, true, t2));
+        assert!(sync.in_flight);
+
+        // Failed request decrements retries and allows retrying on the next poll.
+        assert!(sync.finish(g2, false, t2));
+        assert!(sync.needs_push());
+        assert!(sync.should_retry());
+        assert!(!sync.accepts_poll(t1));
+        assert!(!sync.accepts_poll(t2));
+        assert!(sync.accepts_poll(t3));
+
+        // Exhausting retries stops automatic retries until re-armed.
+        for _ in 1..DOWNLOAD_DIR_MAX_RETRIES {
+            let g = sync.begin(t2);
+            assert!(sync.finish(g, false, t2));
+        }
+        assert!(!sync.should_retry());
+        assert!(sync.needs_push());
+
+        // Re-arming and succeeding clears retries and marks synced.
+        sync.arm_retries();
+        let g = sync.begin(t2);
+        assert!(sync.finish(g, true, t2));
+        assert!(!sync.needs_push());
+        assert!(!sync.should_retry());
     }
 
     #[test]

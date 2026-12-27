@@ -630,6 +630,19 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub async fn set_download_dir(&self, download_dir: Option<&str>) -> Result<String> {
+        let req = serde_json::json!({ "download_dir": download_dir });
+        let value = self
+            .file_request("POST", "/file/download_dir", Some(req.to_string()))
+            .await?;
+        value
+            .get("data")
+            .and_then(|d| d.get("download_dir"))
+            .and_then(|dir| dir.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("Missing download_dir in /file/download_dir response"))
+    }
+
     pub async fn get_file_transfers(&self) -> Result<FileTransfersSnapshot> {
         let value = self.file_request("GET", "/file/transfers", None).await?;
         let data = value

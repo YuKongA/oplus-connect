@@ -40,6 +40,7 @@ fn device_artwork(path: &'static str, size: Pixels) -> impl IntoElement {
 pub struct SettingsControls<'a> {
     pub(crate) kms_direction: ExitDirection,
     pub(crate) language: LanguagePreference,
+    pub(crate) download_dir_setting: Option<&'a str>,
     pub expand_cast_fps: &'a Entity<gpui_kit::component::input::InputState>,
     pub expand_cast_bitrate: &'a Entity<gpui_kit::component::input::InputState>,
     pub adaptive: bool,

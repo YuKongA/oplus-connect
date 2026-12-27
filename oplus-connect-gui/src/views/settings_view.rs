@@ -4,10 +4,11 @@ use crate::kms_settings::ExitDirection;
 use crate::state::{AppState, SettingsTab};
 use crate::theme::{Theme, ThemeMode, ThemePalette};
 use crate::views::components::{
-    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM,
-    RADIUS_CONTROL, RADIUS_DIALOG, SegmentedOption, SegmentedSize, WindowDragExt, ui_control_row,
-    ui_grouped_card, ui_icon_button, ui_kv_row, ui_popover_backdrop, ui_popover_menu_row,
-    ui_popover_surface, ui_section_label, ui_segmented_control, ui_switch_row, ui_window_controls,
+    FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX,
+    RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_DIALOG, SegmentedOption, SegmentedSize, UiButtonSize,
+    UiButtonVariant, WindowDragExt, ui_button, ui_control_row, ui_grouped_card, ui_icon_button,
+    ui_kv_row, ui_popover_backdrop, ui_popover_menu_row, ui_popover_surface, ui_section_label,
+    ui_segmented_control, ui_switch_row, ui_window_controls,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -667,6 +668,98 @@ impl SettingsView {
                         palette,
                         ui_segmented_control(SegmentedSize::Md, palette, direction_options),
                     ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(ui_section_label(
+                        locale.text("settings.file_share.title"),
+                        palette,
+                    ))
+                    .child(
+                        ui_grouped_card(palette).child(
+                            div()
+                                .w_full()
+                                .py(px(10.0))
+                                .min_h(px(48.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(16.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_BODY_LG))
+                                                .text_color(palette.text_primary)
+                                                .child(
+                                                    locale.text("settings.file_share.download_dir"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(FONT_CAPTION))
+                                                .text_color(palette.text_secondary)
+                                                .child(
+                                                    controls
+                                                        .download_dir_setting
+                                                        .or(state.download_dir.as_deref())
+                                                        .unwrap_or_else(|| {
+                                                            locale.text(
+                                                                "settings.file_share.default_path",
+                                                            )
+                                                        })
+                                                        .to_owned(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            ui_button(
+                                                "settings-download-dir-choose",
+                                                locale.text("settings.file_share.choose"),
+                                                UiButtonVariant::Subtle,
+                                                UiButtonSize::Sm,
+                                                false,
+                                                palette,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.pick_download_dir(cx);
+                                                }),
+                                            ),
+                                        )
+                                        .when(controls.download_dir_setting.is_some(), |el| {
+                                            el.child(
+                                                ui_button(
+                                                    "settings-download-dir-reset",
+                                                    locale.text("settings.file_share.reset"),
+                                                    UiButtonVariant::Subtle,
+                                                    UiButtonSize::Sm,
+                                                    false,
+                                                    palette,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.reset_download_dir(cx);
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                    ),
             )
     }
 

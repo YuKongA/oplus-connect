@@ -270,6 +270,49 @@ pub fn save_language_preference(preference: LanguagePreference) -> io::Result<()
     save_language_preference_at(&language_settings_path(), preference)
 }
 
+fn download_dir_settings_path() -> PathBuf {
+    oplus_connect_daemon::net_utils::config_dir()
+        .join("oppo-connect")
+        .join("download-dir-settings.json")
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct DownloadDirSettings {
+    #[serde(default)]
+    download_dir: Option<String>,
+}
+
+fn load_download_dir_at(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DownloadDirSettings>(&bytes).ok())
+        .and_then(|settings| settings.download_dir)
+        .filter(|dir| {
+            oplus_connect_daemon::file_share::validate_download_dir(Path::new(dir)).is_ok()
+        })
+}
+
+pub fn load_download_dir() -> Option<String> {
+    load_download_dir_at(&download_dir_settings_path())
+}
+
+fn save_download_dir_at(path: &Path, download_dir: Option<&str>) -> io::Result<()> {
+    if let Some(dir) = download_dir
+        && let Err(error) = oplus_connect_daemon::file_share::validate_download_dir(Path::new(dir))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    let settings = DownloadDirSettings {
+        download_dir: download_dir.map(str::to_string),
+    };
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(io::Error::other)?;
+    save_bytes(path, &bytes)
+}
+
+pub fn save_download_dir(download_dir: Option<&str>) -> io::Result<()> {
+    save_download_dir_at(&download_dir_settings_path(), download_dir)
+}
+
 fn theme_settings_path() -> PathBuf {
     oplus_connect_daemon::net_utils::config_dir()
         .join("oppo-connect")
@@ -381,6 +424,33 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn download_dir_round_trip_and_reset() {
+        let path = temp_path();
+        assert_eq!(load_download_dir_at(&path), None);
+        assert!(save_download_dir_at(&path, Some("relative/path")).is_err());
+        assert!(save_download_dir_at(&path, Some("/tmp/../etc")).is_err());
+        assert!(save_download_dir_at(&path, Some("/tmp/bad\npath")).is_err());
+        save_download_dir_at(&path, Some("/tmp/Received ")).unwrap();
+        assert_eq!(
+            load_download_dir_at(&path).as_deref(),
+            Some("/tmp/Received ")
+        );
+        save_download_dir_at(&path, None).unwrap();
+        assert_eq!(load_download_dir_at(&path), None);
+        for raw in [
+            br#"{"download_dir":"   "}"#.as_slice(),
+            br#"{"download_dir":"relative/path"}"#.as_slice(),
+            br#"{"download_dir":"/tmp/../etc"}"#.as_slice(),
+            br#"{"download_dir":"/tmp/bad\npath"}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            fs::write(&path, raw).unwrap();
+            assert_eq!(load_download_dir_at(&path), None);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
