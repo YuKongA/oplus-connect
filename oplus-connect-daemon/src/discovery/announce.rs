@@ -43,6 +43,8 @@ pub const SDP_SOURCE_PORT: u16 = 10151;
 pub const SDP_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 /// SSDP-style broadcast address the official daemon publishes to.
 pub const SDP_BROADCAST: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 250);
+/// LAN multicast port used by the OPPO `SENSELESS` presence/auto-connect packets.
+pub const SENSELESS_PORT: u16 = 14544;
 
 /// Interval between active LAN SDP `QUERY` probes.
 const DISCOVERY_QUERY_INTERVAL: Duration = Duration::from_secs(8);
@@ -250,6 +252,52 @@ impl Announcer {
         )
     }
 
+    /// Builds the `SENSELESS` presence packet the official daemon multicasts to
+    /// 239.255.255.250:14544 every 5 s; ColorOS phones use it to auto-connect.
+    pub fn senseless_payload(&self, virtual_ip: &str) -> String {
+        format!(
+            concat!(
+                "SENSELESS * HTTP/1.1\r\n",
+                "MAN: \"sdp/1\"\r\n",
+                "NS: scp.device\r\n",
+                "DSP: 10151\r\n",
+                "CSP: {csp}\r\n",
+                "DMS: 0\r\n",
+                "PDID: {pdid}\r\n",
+                "AD: {ad}\r\n",
+                "DT: 11\r\n",
+                "DN: {name}\r\n",
+                "VIRTUAL_IP: {virtual_ip}\r\n",
+                "\r\n"
+            ),
+            csp = self.connect_port,
+            pdid = self.pdid.to_uppercase(),
+            ad = self.account_digest.to_lowercase(),
+            name = self.display_name,
+            virtual_ip = virtual_ip,
+        )
+    }
+
+    fn senseless_once(&self, interfaces: &[crate::net_utils::PrivateIpv4Interface]) {
+        if interfaces.is_empty() {
+            let payload = self.senseless_payload(&self.virtual_ip);
+            let target = SocketAddr::from((SDP_MULTICAST, SENSELESS_PORT));
+            if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
+                debug!("senseless multicast {} failed: {}", target, error);
+            }
+            return;
+        }
+        for iface in interfaces {
+            let payload = self.senseless_payload(&iface.addr.to_string());
+            if set_multicast_if_v4(&self.socket, iface.addr).is_ok() {
+                let target = SocketAddr::from((SDP_MULTICAST, SENSELESS_PORT));
+                if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
+                    debug!("senseless multicast via {} failed: {}", iface.addr, error);
+                }
+            }
+        }
+    }
+
     /// Builds an active SDP `QUERY` packet carrying full PC identity headers.
     /// Verified against ColorOS phones: minimal `MAN`/`NS`-only queries are
     /// ignored, whereas full identity headers elicit an immediate `ANNOUNCE`.
@@ -383,6 +431,7 @@ impl Announcer {
             info!("sdp announcer started (DT=PC, CSP={})", self.connect_port);
             debug!("sdp announce payload: {:?}", self.payload());
             let mut last_announce: Option<Instant> = None;
+            let mut last_senseless: Option<Instant> = None;
             let mut last_query: Option<Instant> = None;
             let mut last_prune = Instant::now();
             let discover_port = self
@@ -450,16 +499,30 @@ impl Announcer {
                     last_announce = Some(Instant::now());
                 }
 
+                let senseless_due =
+                    last_senseless.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                let manual_requested = state
+                    .as_ref()
+                    .is_some_and(|state| state.take_discovery_request());
+                let due_periodic = state.is_some()
+                    && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_QUERY_INTERVAL);
+                let due_manual = state.is_some()
+                    && manual_requested
+                    && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_MANUAL_COOLDOWN);
+                // Senseless and SDP query share the same loop-local network view.
+                let interfaces = (senseless_due || due_periodic || due_manual)
+                    .then(crate::net_utils::private_ipv4_interfaces);
+
+                if senseless_due {
+                    self.senseless_once(interfaces.as_deref().unwrap_or_default());
+                    last_senseless = Some(Instant::now());
+                }
+
                 if let Some(state) = state.as_ref() {
-                    let manual_requested = state.take_discovery_request();
-                    let due_periodic =
-                        last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_QUERY_INTERVAL);
-                    let due_manual = manual_requested
-                        && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_MANUAL_COOLDOWN);
                     if due_periodic || due_manual {
-                        let interfaces = crate::net_utils::private_ipv4_interfaces();
+                        let interfaces = interfaces.as_deref().unwrap_or_default();
                         local_ips = interfaces.iter().map(|iface| iface.addr).collect();
-                        self.query_once_on(&interfaces);
+                        self.query_once_on(interfaces);
                         last_query = Some(Instant::now());
                     }
                     if last_prune.elapsed() >= Duration::from_secs(2) {
@@ -491,7 +554,12 @@ impl Announcer {
             match socket.recv_from(&mut buf) {
                 Ok((size, source)) => {
                     if let Some(state) = state {
-                        self.record_announce(state, &buf[..size], source, local_ips);
+                        let packet = &buf[..size];
+                        if packet.starts_with(b"SENSELESS-ACK") {
+                            self.maybe_auto_connect(packet, source, state, local_ips);
+                        } else {
+                            self.record_announce(state, packet, source, local_ips);
+                        }
                     }
                 }
                 Err(error)
@@ -507,6 +575,70 @@ impl Announcer {
                     break;
                 }
             }
+        }
+    }
+
+    /// Zero-click reconnect: the phone answers our SENSELESS multicast with
+    /// SENSELESS-ACK once it is back on the LAN. If the digest matches our
+    /// account, dial it back with Oobkey (no user confirmation on either side).
+    fn maybe_auto_connect(
+        &self,
+        packet: &[u8],
+        source: SocketAddr,
+        state: &crate::state::AppState,
+        local_ips: &[Ipv4Addr],
+    ) {
+        if is_local_ip(source.ip(), local_ips) {
+            return;
+        }
+        let Some(ack) = parse_senseless_ack(packet) else {
+            return;
+        };
+        if let Err(reason) = validate_senseless_ack(&ack, &self.account_digest) {
+            debug!("senseless-ack from {} ignored: {}", source.ip(), reason);
+            return;
+        }
+        let device_id = ack.pdid.to_ascii_uppercase();
+        if state
+            .devices
+            .try_read()
+            .is_ok_and(|devices| devices.contains_key(&device_id))
+        {
+            debug!(
+                "senseless-ack from {} skipped: {} already connected",
+                source.ip(),
+                device_id
+            );
+            return;
+        }
+        static LAST_AUTO: std::sync::Mutex<Vec<(IpAddr, Instant)>> =
+            std::sync::Mutex::new(Vec::new());
+        let ip = source.ip();
+        let now = Instant::now();
+        {
+            let Ok(mut recent) = LAST_AUTO.lock() else {
+                return;
+            };
+            recent.retain(|(_, seen)| now.duration_since(*seen) < Duration::from_secs(15));
+            if recent.iter().any(|(seen_ip, _)| *seen_ip == ip) {
+                return;
+            }
+            recent.push((ip, now));
+        }
+        let port = crate::reverse::REVERSE_SCP_PORT;
+        let state = state.clone();
+        info!(
+            "senseless-ack from {} ({}): starting Oobkey auto connect to {}:{}",
+            ip, device_id, ip, port
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) =
+                    crate::reverse::connect_oobkey(ip, port, device_id.clone(), state).await
+                {
+                    debug!("senseless auto connect to {} ended: {}", device_id, error);
+                }
+            });
         }
     }
 
@@ -581,6 +713,74 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+struct SenselessAck {
+    pdid: String,
+    account_digest: Option<String>,
+    connect_port: Option<u16>,
+    device_type: Option<u64>,
+}
+
+/// Auto-connect requires a complete, matching phone ACK: no missing identity
+/// fields and no arbitrary target port supplied by the packet.
+fn validate_senseless_ack(ack: &SenselessAck, account_digest: &str) -> Result<(), &'static str> {
+    if ack.pdid.len() != 12 || !ack.pdid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid PDID");
+    }
+    match ack.account_digest.as_deref() {
+        None => return Err("missing AD"),
+        Some(digest) if !digest.eq_ignore_ascii_case(account_digest) => {
+            return Err("account digest mismatch");
+        }
+        Some(_) => {}
+    }
+    if ack.device_type != Some(8) {
+        return Err("missing or invalid DT");
+    }
+    if ack.connect_port != Some(crate::reverse::REVERSE_SCP_PORT) {
+        return Err("unexpected CSP port");
+    }
+    Ok(())
+}
+
+/// Parses the phone's unicast `SENSELESS-ACK` reply (CSP = phone SCP port).
+fn parse_senseless_ack(packet: &[u8]) -> Option<SenselessAck> {
+    let text = std::str::from_utf8(packet).ok()?;
+    let mut lines = text.lines();
+    let first = lines.next()?.trim();
+    if !first.starts_with("SENSELESS-ACK") {
+        return None;
+    }
+    let mut pdid = None;
+    let mut account_digest = None;
+    let mut connect_port = None;
+    let mut device_type = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("PDID") && !value.is_empty() {
+            pdid = Some(value.to_ascii_uppercase());
+        } else if key.eq_ignore_ascii_case("AD") && !value.is_empty() {
+            account_digest = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("CSP") {
+            connect_port = value.parse::<u16>().ok().filter(|&p| p != 0);
+        } else if key.eq_ignore_ascii_case("DT") {
+            device_type = value.parse::<u64>().ok();
+        }
+    }
+    Some(SenselessAck {
+        pdid: pdid?,
+        account_digest,
+        connect_port,
+        device_type,
+    })
 }
 
 /// Parses an incoming SDP `ANNOUNCE` packet into a [`DiscoveredDevice`].
@@ -851,5 +1051,69 @@ mod tests {
         assert!(query.contains("DT: 6\r\n"));
         assert!(query.contains("DN: SDP lifecycle test\r\n"));
         assert!(query.contains("VIRTUAL_IP: 192.168.10.207\r\n"));
+    }
+
+    #[test]
+    fn senseless_ack_validation_requires_matching_identity_phone_and_scp_port() {
+        let packet = |extra: &str| {
+            format!(
+                "SENSELESS-ACK * HTTP/1.1\r\nPDID: 1853EFFA1970\r\nDT: 8\r\nCSP: 10152\r\n{extra}\r\n"
+            )
+        };
+        let parse = |text: String| parse_senseless_ack(text.as_bytes()).expect("must parse");
+
+        let valid = parse(packet("AD: 10F890\r\n"));
+        assert_eq!(validate_senseless_ack(&valid, "10f890"), Ok(()));
+
+        let missing_ad = parse(packet(""));
+        assert_eq!(
+            validate_senseless_ack(&missing_ad, "10F890"),
+            Err("missing AD")
+        );
+        let wrong_ad = parse(packet("AD: 456564\r\n"));
+        assert_eq!(
+            validate_senseless_ack(&wrong_ad, "10F890"),
+            Err("account digest mismatch")
+        );
+        let missing_dt = parse(
+            "SENSELESS-ACK * HTTP/1.1\r\nPDID: 1853EFFA1970\r\nCSP: 10152\r\nAD: 10F890\r\n\r\n"
+                .to_string(),
+        );
+        assert_eq!(
+            validate_senseless_ack(&missing_dt, "10F890"),
+            Err("missing or invalid DT")
+        );
+        let tablet = parse(
+            "SENSELESS-ACK * HTTP/1.1\r\nPDID: 1853EFFA1970\r\nDT: 10\r\nCSP: 10152\r\nAD: 10F890\r\n\r\n"
+                .to_string(),
+        );
+        assert_eq!(
+            validate_senseless_ack(&tablet, "10F890"),
+            Err("missing or invalid DT")
+        );
+        let wrong_port = parse(
+            "SENSELESS-ACK * HTTP/1.1\r\nPDID: 1853EFFA1970\r\nDT: 8\r\nCSP: 12345\r\nAD: 10F890\r\n\r\n"
+                .to_string(),
+        );
+        assert_eq!(
+            validate_senseless_ack(&wrong_port, "10F890"),
+            Err("unexpected CSP port")
+        );
+        let missing_port = parse(
+            "SENSELESS-ACK * HTTP/1.1\r\nPDID: 1853EFFA1970\r\nDT: 8\r\nAD: 10F890\r\n\r\n"
+                .to_string(),
+        );
+        assert_eq!(
+            validate_senseless_ack(&missing_port, "10F890"),
+            Err("unexpected CSP port")
+        );
+        let bad_pdid = parse(
+            "SENSELESS-ACK * HTTP/1.1\r\nPDID: NOTHEX\r\nDT: 8\r\nCSP: 10152\r\nAD: 10F890\r\n\r\n"
+                .to_string(),
+        );
+        assert_eq!(
+            validate_senseless_ack(&bad_pdid, "10F890"),
+            Err("invalid PDID")
+        );
     }
 }
