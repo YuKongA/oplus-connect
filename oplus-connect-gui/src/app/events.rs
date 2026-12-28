@@ -244,6 +244,9 @@ impl RootView {
                     self.state.daemon_running = running;
                     self.download_dir_sync.arm_retries(false);
                     self.state.download_dir = None;
+                    if running {
+                        self.sync_notification_blocklist_to_daemon(cx);
+                    }
                     changed = true;
                 }
                 if running == Some(false) && self.kms.active() {
@@ -283,6 +286,18 @@ impl RootView {
                 if self.state.daemon_running && self.download_dir_sync.should_retry(Instant::now())
                 {
                     self.push_download_dir_to_daemon(cx);
+                }
+                if self.state.daemon_running
+                    && self.blocklist_sync_pending.is_some()
+                    && self.blocklist_sync_retry.should_retry(Instant::now())
+                {
+                    self.flush_blocklist_sync(cx);
+                }
+                if self.state.daemon_running
+                    && self.notification_actions.has_pending()
+                    && self.notification_action_retry.should_retry(Instant::now())
+                {
+                    self.flush_notification_actions(cx);
                 }
                 // Only a complete list proves absence. The newer remote response
                 // may already have reconnected a peer that was missing from it.
@@ -371,12 +386,9 @@ impl RootView {
                 }
                 true
             }
-            AppEvent::Notification(record) => {
-                if let Some(icon) = &record.icon {
-                    icon.attach(cx);
-                }
-                self.state.add_notification_record(record);
-                true
+            AppEvent::Notification(record) => self.handle_notification(record, cx),
+            AppEvent::NotificationSnapshot(records) => {
+                self.handle_notification_snapshot(records, cx)
             }
             AppEvent::Transfer(record) => {
                 self.update_transfers(cx, |log, notify| log.apply_event(record, notify));
@@ -521,6 +533,18 @@ impl RootView {
                     // Keep showing the startup status until /status answers.
                     false
                 }
+            }
+            AppEvent::EventStreamConnected => {
+                // A fast daemon restart can reconnect before the poller ever
+                // observes daemon_running = false; resync on every reconnect.
+                if self.state.daemon_running {
+                    self.sync_notification_blocklist_to_daemon(cx);
+                    if self.notification_actions.has_pending() {
+                        self.notification_action_retry.arm();
+                        self.flush_notification_actions(cx);
+                    }
+                }
+                false
             }
             AppEvent::EventStreamDisconnected => {
                 let closed = self.state.connection_request.take().is_some();

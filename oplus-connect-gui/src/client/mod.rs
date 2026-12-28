@@ -193,6 +193,17 @@ impl DaemonClient {
         Ok(devices)
     }
 
+    pub async fn get_notifications(&self) -> Result<Vec<serde_json::Value>> {
+        let body = self.request("GET", "/notifications", None).await?;
+        let resp: serde_json::Value = serde_json::from_str(&body)?;
+        Ok(resp
+            .get("data")
+            .and_then(|data| data.get("notifications"))
+            .and_then(|notifications| notifications.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     pub async fn get_remote_device(&self) -> Result<Option<RemoteDevicePayload>> {
         let body = self.request("GET", "/get_remote_device", None).await?;
         let resp: serde_json::Value = serde_json::from_str(&body)?;
@@ -630,6 +641,26 @@ impl DaemonClient {
     pub async fn cancel_file_transfer(&self, task_id: &str) -> Result<()> {
         let req = serde_json::json!({ "task_id": task_id });
         self.file_request("POST", "/file/cancel", Some(req.to_string()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_notification(&self, key: &str) -> Result<()> {
+        let body = serde_json::json!({ "key": key }).to_string();
+        self.control_request("POST", "/notifications/delete", Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_notifications(&self) -> Result<()> {
+        self.control_request("POST", "/notifications/clear", None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_notification_blocklist(&self, packages: &[String]) -> Result<()> {
+        let body = serde_json::json!({ "packages": packages }).to_string();
+        self.control_request("POST", "/notifications/blocklist", Some(&body))
             .await?;
         Ok(())
     }

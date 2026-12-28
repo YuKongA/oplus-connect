@@ -274,6 +274,9 @@ impl AppState {
             cx,
             |q, rows| {
                 for (source_index, record) in self.notification_history.iter().enumerate() {
+                    if self.is_notification_blocked(&record.pkg) {
+                        continue;
+                    }
                     if q.is_empty()
                         || record.title.to_lowercase().contains(q)
                         || record.content.to_lowercase().contains(q)
@@ -333,6 +336,7 @@ impl AppState {
                 self.delete_clipboard_record(&key);
             } else {
                 self.delete_notification_by_key(&key);
+                self.pending_notification_delete = Some(key.to_string());
             }
         }
         true
@@ -518,9 +522,44 @@ mod tests {
     }
 
     #[test]
+    fn unblocking_an_app_restores_its_hidden_notifications() {
+        let record = |key: &str, pkg: &str| NotificationRecord {
+            key: key.into(),
+            pkg: pkg.into(),
+            title: key.into(),
+            label: "App".into(),
+            content: "".into(),
+            icon: None,
+            timestamp: chrono::Local::now(),
+        };
+        with_window(|window, cx| {
+            let mut app = AppState::new();
+            app.add_notification_record(record("chat-1", "com.example.chat"));
+            app.add_notification_record(record("other-1", "com.example.other"));
+            app.notification_blocklist = vec![crate::state::BlockedNotificationApp {
+                package: "com.example.chat".into(),
+                label: "Chat".into(),
+                icon: None,
+            }];
+            app.refresh_notification_visibility();
+            let list = app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 1);
+            assert_eq!(app.notification_row(0).0.key, "other-1");
+
+            app.notification_blocklist.clear();
+            app.refresh_notification_visibility();
+            app.notification_list_state(window, cx);
+            assert_eq!(list.item_count(), 2);
+            assert_eq!(app.notification_row(0).0.key, "other-1");
+            assert_eq!(app.notification_row(1).0.key, "chat-1");
+        });
+    }
+
+    #[test]
     fn notification_replacement_reorders_and_updates_filtered_rows_without_losing_anchor() {
         let record = |key: &str, content: &str| NotificationRecord {
             key: key.into(),
+            pkg: "".into(),
             title: "标题".into(),
             label: "应用".into(),
             content: content.into(),

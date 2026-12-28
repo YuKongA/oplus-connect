@@ -131,6 +131,27 @@ notification:
   title:
     en: Notifications
     zh-CN: 通知
+  block_app:
+    en: Block app
+    zh-CN: 屏蔽此应用
+  blocked_title:
+    en: Blocked apps
+    zh-CN: 屏蔽应用
+  blocked_show:
+    en: Show
+    zh-CN: 展开
+  blocked_hide:
+    en: Collapse
+    zh-CN: 收起
+  unblock:
+    en: Remove
+    zh-CN: 移除
+  blocked_feedback:
+    en: "Blocked %{app}"
+    zh-CN: "已屏蔽 %{app}"
+  unblocked_feedback:
+    en: "Restored %{app}"
+    zh-CN: "已恢复 %{app}"
   history_title:
     en: Recent Notifications
     zh-CN: 通知记录

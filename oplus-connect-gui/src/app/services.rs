@@ -50,6 +50,7 @@ pub(super) fn start(cx: &mut Context<RootView>) -> RootView {
     (state.cast_audio, state.cast_input, state.cast_h265) = store.load_cast_settings();
     state.expand_cast_settings = store.load_expand_cast_settings();
     state.download_dir_setting = store.load_download_dir();
+    state.notification_blocklist = store.load_notification_blocklist();
     state.daemon_starting = true;
     cast_settings::set_audio(state.cast_audio);
     cast_settings::set_h265(state.cast_h265);

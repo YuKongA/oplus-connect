@@ -17,6 +17,7 @@ const THUMBNAIL_EDGE: u32 = 60;
 pub struct NotificationIcon {
     image: Arc<RenderImage>,
     atlas_owner: OnceLock<Entity<()>>,
+    compact: OnceLock<Option<String>>,
 }
 
 impl NotificationIcon {
@@ -36,6 +37,27 @@ impl NotificationIcon {
             })
         });
     }
+
+    /// Small PNG data string used when a blocked app's icon is persisted.
+    /// Re-encodes the already-decoded thumbnail on first use.
+    pub(crate) fn compact_base64(&self) -> Option<String> {
+        self.compact
+            .get_or_init(|| {
+                let size = self.image.size(0);
+                let width = u32::try_from(size.width.0).ok()?;
+                let height = u32::try_from(size.height.0).ok()?;
+                let bytes = self.image.as_bytes(0)?;
+                let mut rgba = Vec::with_capacity(bytes.len());
+                for pixel in bytes.chunks_exact(4) {
+                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                }
+                let image = image::RgbaImage::from_raw(width, height, rgba)?;
+                let mut out = Cursor::new(Vec::new());
+                image.write_to(&mut out, ImageFormat::Png).ok()?;
+                Some(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))
+            })
+            .clone()
+    }
 }
 
 /// Private to one ordered background event stream. The index never owns pixels
@@ -43,35 +65,37 @@ impl NotificationIcon {
 #[derive(Default)]
 pub(crate) struct NotificationIcons(HashMap<[u8; 32], Weak<NotificationIcon>>);
 
+fn decode_encoded_icon(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.len() > MAX_ENCODED_ICON_LEN {
+        return None;
+    }
+    let payload = encoded.trim();
+    let payload = match payload.strip_prefix("data:") {
+        Some(uri) => uri.split_once(',')?.1,
+        None => payload,
+    };
+    let compact;
+    let payload = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        compact = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        &compact[..]
+    } else {
+        payload.as_bytes()
+    };
+    let engine = if payload.iter().any(|b| matches!(*b, b'-' | b'_')) {
+        &URL_SAFE_PAD_INDIFFERENT
+    } else {
+        &STANDARD_PAD_INDIFFERENT
+    };
+    let bytes = engine.decode(payload).ok()?;
+    (bytes.len() <= MAX_ICON_BYTES).then_some(bytes)
+}
+
 impl NotificationIcons {
     pub(crate) fn decode(&mut self, encoded: &str) -> Option<Arc<NotificationIcon>> {
-        if encoded.len() > MAX_ENCODED_ICON_LEN {
-            return None;
-        }
-        let payload = encoded.trim();
-        let payload = match payload.strip_prefix("data:") {
-            Some(uri) => uri.split_once(',')?.1,
-            None => payload,
-        };
-        let compact;
-        let payload = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
-            compact = payload
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect::<Vec<_>>();
-            &compact[..]
-        } else {
-            payload.as_bytes()
-        };
-        let engine = if payload.iter().any(|b| matches!(*b, b'-' | b'_')) {
-            &URL_SAFE_PAD_INDIFFERENT
-        } else {
-            &STANDARD_PAD_INDIFFERENT
-        };
-        let bytes = engine.decode(payload).ok()?;
-        if bytes.len() > MAX_ICON_BYTES {
-            return None;
-        }
+        let bytes = decode_encoded_icon(encoded)?;
         let digest = Sha256::digest(&bytes).into();
         if let Some(icon) = self.0.get(&digest).and_then(Weak::upgrade) {
             return Some(icon);
@@ -81,13 +105,14 @@ impl NotificationIcons {
         let icon = Arc::new(NotificationIcon {
             image: Arc::new(image),
             atlas_owner: OnceLock::new(),
+            compact: OnceLock::new(),
         });
         self.0.insert(digest, Arc::downgrade(&icon));
         Some(icon)
     }
 }
 
-fn thumbnail(bytes: &[u8]) -> Option<RenderImage> {
+fn thumbnail_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
     let format = image::guess_format(bytes).ok()?;
     match format {
         ImageFormat::Gif | ImageFormat::Jpeg | ImageFormat::Png => {}
@@ -105,12 +130,17 @@ fn thumbnail(bytes: &[u8]) -> Option<RenderImage> {
     if image.width() == 0 || image.height() == 0 {
         return None;
     }
-    let mut pixels = if image.width().max(image.height()) > THUMBNAIL_EDGE {
+    let pixels = if image.width().max(image.height()) > THUMBNAIL_EDGE {
         image.thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
     } else {
         image
     }
     .into_rgba8();
+    Some(pixels)
+}
+
+fn thumbnail(bytes: &[u8]) -> Option<RenderImage> {
+    let mut pixels = thumbnail_rgba(bytes)?;
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2); // GPUI expects BGRA, including the original alpha.
     }
@@ -205,6 +235,16 @@ mod tests {
             .decode(&format!("data:image/png;base64,\n{url}"))
             .unwrap();
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn compact_icon_is_a_small_decodable_png() {
+        let mut cache = NotificationIcons::default();
+        let icon = cache.decode(TEST_PNG).unwrap();
+        let compact = icon.compact_base64().unwrap();
+        assert!(compact.len() <= 8 * 1024);
+        assert_eq!(icon.compact_base64().as_deref(), Some(compact.as_str()));
+        assert!(cache.decode(&compact).is_some());
     }
 
     #[test]
