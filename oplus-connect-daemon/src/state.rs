@@ -257,8 +257,11 @@ impl AppState {
     }
 
     pub async fn upsert_device(&self, device: DeviceInfo) {
-        let mut devs = self.devices.write().await;
         let id = device.device_id.to_ascii_uppercase();
+        // Serialize registration with delayed cleanup and data-session attach.
+        let _sessions = self.device_sessions.write().await;
+        self.pending_removals.write().await.remove(&id);
+        let mut devs = self.devices.write().await;
         let active_id = devs.is_empty().then(|| id.clone());
         devs.insert(id, device);
         drop(devs);
@@ -335,7 +338,7 @@ impl AppState {
     /// cancels it. A handshake that never opens a data channel is cleaned up.
     pub async fn schedule_device_removal(&self, device_id: &str, delay: std::time::Duration) {
         let device_id = device_id.to_ascii_uppercase();
-        let sessions = self.device_sessions.read().await;
+        let sessions = self.device_sessions.write().await;
         if sessions.contains_key(&device_id) {
             return;
         }
@@ -348,7 +351,7 @@ impl AppState {
         let state = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let sessions = state.device_sessions.read().await;
+            let sessions = state.device_sessions.write().await;
             if sessions.contains_key(&device_id) {
                 return;
             }
@@ -359,6 +362,7 @@ impl AppState {
             pending.remove(&device_id);
             drop(pending);
             state.finish_disconnect(&device_id).await;
+            drop(sessions);
         });
     }
 
@@ -644,6 +648,45 @@ mod tests {
 
         tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
         assert!(state.devices.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_registration_cancels_stale_cleanup_and_is_not_removed() {
+        let state = AppState::new();
+        let mut events = state.event_sender.subscribe();
+        let mut device = DeviceInfo {
+            device_id: "C77C702EC021".into(),
+            device_name: "一加 15T".into(),
+            device_model: "2B1488".into(),
+            device_type: "phone".into(),
+            brand: String::new(),
+            os_version: String::new(),
+            battery: 90,
+            is_charging: false,
+            connect_type: "wifi".into(),
+            ip_address: Some("192.168.2.181".into()),
+            is_connected: true,
+            last_seen: 1,
+        };
+        state.upsert_device(device.clone()).await;
+        state
+            .schedule_device_removal("C77C702EC021", tokio::time::Duration::from_millis(30))
+            .await;
+        device.device_name = "一加 15T (reconnected)".into();
+        device.last_seen = 2;
+        state.upsert_device(device).await;
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+        let devices = state.devices.read().await;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices["C77C702EC021"].device_name,
+            "一加 15T (reconnected)"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
