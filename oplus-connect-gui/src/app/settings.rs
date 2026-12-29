@@ -827,7 +827,13 @@ impl Render for SettingsPanel {
             return div()
                 .absolute()
                 .when(progress > 0.01, |el| {
-                    el.inset_0().bg(palette.scrim_light.opacity(progress))
+                    let inner = crate::views::components::inner_window_radii(window, cx);
+                    el.inset_0()
+                        .rounded_tl(inner.top_left)
+                        .rounded_tr(inner.top_right)
+                        .rounded_bl(inner.bottom_left)
+                        .rounded_br(inner.bottom_right)
+                        .bg(palette.scrim_light.opacity(progress))
                 })
                 .into_any_element();
         }
