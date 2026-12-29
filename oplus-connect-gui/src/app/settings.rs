@@ -9,7 +9,6 @@ use crate::views::settings_view::SettingsView;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Instant;
 use std::{io, sync::mpsc, thread};
@@ -824,18 +823,12 @@ impl Render for SettingsPanel {
         if !open {
             // Only the dimming layer fades out. No inputs, tab stops, shortcuts
             // or focus trap survive the frame in which focus returns.
-            return div()
-                .absolute()
-                .when(progress > 0.01, |el| {
-                    let inner = crate::views::components::inner_window_radii(window, cx);
-                    el.inset_0()
-                        .rounded_tl(inner.top_left)
-                        .rounded_tr(inner.top_right)
-                        .rounded_bl(inner.bottom_left)
-                        .rounded_br(inner.bottom_right)
-                        .bg(palette.scrim_light.opacity(progress))
-                })
-                .into_any_element();
+            return if progress > 0.01 {
+                crate::views::components::modal_scrim(palette, progress, window, cx)
+                    .into_any_element()
+            } else {
+                div().absolute().into_any_element()
+            };
         }
         let view = root.read(cx);
         let state = &view.state;

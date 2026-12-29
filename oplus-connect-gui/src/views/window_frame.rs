@@ -6,7 +6,8 @@ use crate::views::components::ControlExt;
 use crate::views::components::FONT_BODY_LG;
 use crate::views::components::{
     FONT_BODY_COMPACT, FONT_CAPTION_COMPACT, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM,
-    SIDEBAR_ITEM_HEIGHT_PX, SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX, WindowDragExt,
+    SIDEBAR_ITEM_HEIGHT_PX, SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX, WindowCornersExt,
+    WindowDragExt,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -36,8 +37,7 @@ impl WindowFrame {
             .w(px(SIDEBAR_WIDTH_PX))
             .flex_shrink_0()
             .h_full()
-            .rounded_tl(inner.top_left)
-            .rounded_bl(inner.bottom_left)
+            .rounded_window_left(inner)
             .bg(palette.sidebar_surface())
             .pb(px(SIDEBAR_PADDING_X_PX))
             .flex()

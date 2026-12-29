@@ -7,9 +7,9 @@ use crate::views::components::ControlExt;
 use crate::views::components::{
     DIALOG_HEADER_HEIGHT_PX, DIALOG_INSET_PX, FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM,
     FONT_CAPTION, FONT_MD, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_DIALOG,
-    SegmentedOption, SegmentedSize, UiButtonSize, UiButtonVariant, WindowDragExt, dialog_bg,
-    dialog_header, dialog_title, ui_button, ui_control_row, ui_grouped_card, ui_kv_row,
-    ui_popover_backdrop, ui_popover_menu_row, ui_popover_surface, ui_section_label,
+    SegmentedOption, SegmentedSize, UiButtonSize, UiButtonVariant, WindowDragExt, dialog_header,
+    dialog_surface, dialog_title, modal_scrim, ui_button, ui_control_row, ui_grouped_card,
+    ui_kv_row, ui_popover_backdrop, ui_popover_menu_row, ui_popover_surface, ui_section_label,
     ui_segmented_control, ui_switch_row, ui_window_controls,
 };
 use gpui_kit::assets::IconName;
@@ -57,20 +57,12 @@ impl SettingsView {
         };
 
         let language_menu_open = controls.language_menu_open && active_tab == SettingsTab::General;
-        let inner = crate::views::components::inner_window_radii(window, cx);
 
-        div()
+        modal_scrim(palette, progress, window, cx)
             .id("settings-modal-backdrop")
             .role(Role::Dialog)
             .aria_label(locale.text("settings.title"))
             .occlude()
-            .absolute()
-            .inset_0()
-            .rounded_tl(inner.top_left)
-            .rounded_tr(inner.top_right)
-            .rounded_bl(inner.bottom_left)
-            .rounded_br(inner.bottom_right)
-            .bg(palette.scrim_light.opacity(progress))
             .flex()
             .flex_col()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -140,50 +132,45 @@ impl SettingsView {
         .pl(px(DIALOG_INSET_PX + 16.))
         .id("settings-panel-header");
 
-        div()
-            .id("settings-modal-card")
-            .occlude()
-            .mt(px((1.0 - progress) * 12.0))
-            .opacity(progress)
-            .w(px(664.0))
-            .max_w_full()
-            .h(px(472.0))
-            .max_h_full()
-            .rounded(px(RADIUS_DIALOG))
-            .bg(dialog_bg(palette))
-            .shadow(vec![BoxShadow {
-                color: palette.shadow_lg.opacity(progress),
-                blur_radius: px(24.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(6.0)),
-                inset: false,
-            }])
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .flex()
-            .overflow_hidden()
-            .child(Self::render_sidebar(active_tab, locale, palette, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .child(
-                        div()
-                            .id("settings-panel-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .px(px(DIALOG_INSET_PX))
-                            .pb(px(DIALOG_INSET_PX))
-                            .child(content),
-                    ),
-            )
+        dialog_surface(
+            div()
+                .id("settings-modal-card")
+                .occlude()
+                .mt(px((1.0 - progress) * 12.0))
+                .opacity(progress)
+                .w(px(664.0))
+                .max_w_full()
+                .h(px(472.0))
+                .max_h_full(),
+            palette,
+            progress,
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .overflow_hidden()
+        .child(Self::render_sidebar(active_tab, locale, palette, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(
+                    div()
+                        .id("settings-panel-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .px(px(DIALOG_INSET_PX))
+                        .pb(px(DIALOG_INSET_PX))
+                        .child(content),
+                ),
+        )
     }
 
     fn render_sidebar(

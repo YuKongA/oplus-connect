@@ -12,6 +12,7 @@ use crate::i18n::LanguagePreference;
 use crate::kms_settings::ExitDirection;
 use crate::state::{AppState, DeviceKind, NavTab};
 use crate::theme::ThemePalette;
+use crate::views::components::WindowCornersExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
@@ -198,10 +199,7 @@ impl MainContainer {
         div()
             .relative()
             .size_full()
-            .rounded_tl(inner.top_left)
-            .rounded_tr(inner.top_right)
-            .rounded_bl(inner.bottom_left)
-            .rounded_br(inner.bottom_right)
+            .rounded_window_corners(inner)
             .bg(palette.bg_canvas)
             .flex()
             .flex_row()
@@ -221,8 +219,7 @@ impl MainContainer {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .rounded_tr(inner.top_right)
-                    .rounded_br(inner.bottom_right)
+                    .rounded_window_right(inner)
                     .bg(palette.bg_canvas)
                     .flex()
                     .flex_col()

@@ -493,6 +493,10 @@ impl Theme {
         let theme = KitTheme::global_mut(cx);
         theme.window_radius = gpui_kit::px(12.0);
         theme.colors.window_border = palette.border;
+        // gpui-component's dialog overlay paints a full-rect scrim without
+        // window corner radii; MainWindow paints our corner-rounded scrim
+        // whenever `has_active_dialog` is true so all modals match.
+        theme.colors.overlay = transparent_black();
     }
 
     /// Resolves the UI font stack from Linux fontconfig (primary + ordered

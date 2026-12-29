@@ -5,9 +5,9 @@ use crate::views::components::ControlExt;
 use crate::views::components::{
     FONT_CAPTION, FONT_TITLE, PageLayout, RADIUS_CARD_LG, RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX,
     RECORD_ICON_PX, RECORD_SIDE_PADDING_PX, RECORD_TITLE_OFFSET_PX, SegmentedOption, SegmentedSize,
-    UiButtonVariant, record_meta, record_panel_header, record_row_divider, record_surface,
-    record_text, record_title, ui_danger_pill, ui_icon_button, ui_pill_button, ui_progress_bar,
-    ui_segmented_control,
+    UiButtonVariant, WindowCornersExt, record_meta, record_panel_header, record_row_divider,
+    record_surface, record_text, record_title, ui_danger_pill, ui_icon_button, ui_pill_button,
+    ui_progress_bar, ui_segmented_control,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -51,8 +51,7 @@ impl FileTransferView {
             .size_full()
             .flex()
             .flex_col()
-            .rounded_tr(layout.top_right)
-            .rounded_br(layout.bottom_right)
+            .rounded_window_right(layout.corners)
             .bg(palette.list_canvas)
             .child(views.targets.clone().cached(targets))
             .child(

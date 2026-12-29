@@ -1,12 +1,13 @@
 use super::*;
 use crate::file_clipboard::StagedImages;
 use crate::views::components::{
-    ControlExt, DIALOG_INSET_PX, DIALOG_WIDTH_PX, RADIUS_CONTROL, RADIUS_DIALOG, UiButtonSize,
-    UiButtonVariant, dialog_bg, dialog_title, ui_button, ui_icon_button,
+    ControlExt, DIALOG_INSET_PX, DIALOG_WIDTH_PX, RADIUS_CONTROL, UiButtonSize, UiButtonVariant,
+    dialog_surface, dialog_title, modal_dialog, modal_scrim, ui_button, ui_icon_button,
+    window_content_size,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Dialog, DialogPopup};
-use gpui_kit::component::{WindowExt, window_paddings};
+use gpui_kit::base::DialogPopup;
+use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 
 type SendAction = Box<dyn FnOnce(&mut RootView, String, &mut Context<RootView>)>;
@@ -309,76 +310,59 @@ impl RecipientPicker {
                 .on_click(choose(Some(index)))
                 .child(div().truncate().child(label.clone()))
         });
-        let popup = DialogPopup::new()
-            .w(px(DIALOG_WIDTH_PX))
-            .max_w_full()
-            .rounded(px(RADIUS_DIALOG))
-            .bg(dialog_bg(palette))
-            .child(
-                div()
-                    .p(px(DIALOG_INSET_PX))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(dialog_title(title, palette))
-                    .children(preview)
-                    .when(!targets.is_empty(), |body| {
-                        body.child(
-                            div()
-                                .id("recipient-list")
-                                .max_h(px(
-                                    if matches!(self.action, RecipientAction::Review { .. }) {
-                                        120.
-                                    } else {
-                                        300.
-                                    },
-                                ))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .children(rows),
+        let view_size = window_content_size(window);
+        let popup = dialog_surface(
+            DialogPopup::new()
+                .w(px(DIALOG_WIDTH_PX).min(view_size.width))
+                .max_h(view_size.height),
+            palette,
+            1.0,
+        )
+        .child(
+            div()
+                .p(px(DIALOG_INSET_PX))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(dialog_title(title, palette))
+                .children(preview)
+                .when(!targets.is_empty(), |body| {
+                    body.child(
+                        div()
+                            .id("recipient-list")
+                            .max_h(px(
+                                if matches!(self.action, RecipientAction::Review { .. }) {
+                                    120.
+                                } else {
+                                    300.
+                                },
+                            ))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(rows),
+                    )
+                })
+                .child(
+                    div().flex().justify_end().child(
+                        ui_button(
+                            "recipient-cancel",
+                            locale.text("view.cancel"),
+                            UiButtonVariant::Subtle,
+                            UiButtonSize::Md,
+                            false,
+                            palette,
                         )
-                    })
-                    .child(
-                        div().flex().justify_end().child(
-                            ui_button(
-                                "recipient-cancel",
-                                locale.text("view.cancel"),
-                                UiButtonVariant::Subtle,
-                                UiButtonSize::Md,
-                                false,
-                                palette,
-                            )
-                            .on_click(choose(None)),
-                        ),
+                        .on_click(choose(None)),
                     ),
-            );
-        let pads = window_paddings(window);
-        let size = window.viewport_size();
-        let dialog = Dialog::new(cx)
-            .top(pads.top)
-            .left(pads.left)
-            .w(size.width - pads.left - pads.right)
-            .h(size.height - pads.top - pads.bottom)
-            .accessibility_label(title)
-            .focus_handle(self.focus.clone())
-            // Enter belongs to a focused row, never the first unselected device.
-            .close_on_escape(false)
-            .close_on_backdrop_press(false)
-            .backdrop(div().size_full().occlude())
-            .popup(popup);
-        let inner = crate::views::components::inner_window_radii(window, cx);
-        div()
+                ),
+        );
+        // Enter belongs to a focused row, never the first unselected device.
+        let dialog = modal_dialog(title, self.focus.clone(), popup, window, cx);
+        modal_scrim(palette, 1.0, window, cx)
             .id(&self.focus)
-            .absolute()
-            .inset_0()
-            .rounded_tl(inner.top_left)
-            .rounded_tr(inner.top_right)
-            .rounded_bl(inner.bottom_left)
-            .rounded_br(inner.bottom_right)
             .occlude()
-            .bg(palette.scrim_light)
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(dialog)
             .into_any_element()

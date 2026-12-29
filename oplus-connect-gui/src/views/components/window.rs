@@ -173,3 +173,32 @@ pub fn inner_window_radii(window: &Window, cx: &App) -> Corners<Pixels> {
         bottom_right: inset(outer.bottom_right),
     }
 }
+
+/// Visible window content size after subtracting client-decoration shadow paddings.
+pub fn window_content_size(window: &Window) -> Size<Pixels> {
+    let pads = gpui_kit::component::window_paddings(window);
+    window.viewport_size() - size(pads.left + pads.right, pads.top + pads.bottom)
+}
+
+/// Applies `inner_window_radii` consistently so full-bleed surfaces and modal
+/// scrims stay clipped inside rounded client-decorated window frames.
+pub trait WindowCornersExt: Styled + Sized {
+    fn rounded_window_corners(self, corners: Corners<Pixels>) -> Self {
+        self.rounded_tl(corners.top_left)
+            .rounded_tr(corners.top_right)
+            .rounded_bl(corners.bottom_left)
+            .rounded_br(corners.bottom_right)
+    }
+
+    fn rounded_window_left(self, corners: Corners<Pixels>) -> Self {
+        self.rounded_tl(corners.top_left)
+            .rounded_bl(corners.bottom_left)
+    }
+
+    fn rounded_window_right(self, corners: Corners<Pixels>) -> Self {
+        self.rounded_tr(corners.top_right)
+            .rounded_br(corners.bottom_right)
+    }
+}
+
+impl<T: Styled> WindowCornersExt for T {}

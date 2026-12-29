@@ -1,4 +1,5 @@
 use super::*;
+use crate::views::components::WindowCornersExt;
 use gpui_kit::prelude::FluentBuilder;
 
 /// Keep the application model alive across tray closes. Only this loop opens
@@ -169,14 +170,18 @@ impl Render for MainWindow {
                 .recipient
                 .as_ref()
                 .map(|picker| picker.render(palette, window, cx));
+            let has_dialog = gpui_kit::component::WindowExt::has_active_dialog(window, cx);
             let pending = workspace.state.connection_request.as_ref();
+            self.transitions
+                .set_target("dialog", has_dialog, TransitionSpeed::Modal, now);
             self.transitions.set_target(
                 "approval",
-                pending.is_some() && !gpui_kit::component::WindowExt::has_active_dialog(window, cx),
+                pending.is_some() && !has_dialog,
                 TransitionSpeed::Modal,
                 now,
             );
             self.transitions.animate(now, window, cx);
+            let dialog_scrim = self.transitions.progress("dialog");
             let approval = self.approval.render(
                 pending,
                 self.transitions.progress("approval"),
@@ -192,10 +197,7 @@ impl Render for MainWindow {
                     .track_focus(&workspace.focus_handle)
                     .size_full()
                     .overflow_hidden()
-                    .rounded_tl(inner.top_left)
-                    .rounded_tr(inner.top_right)
-                    .rounded_bl(inner.bottom_left)
-                    .rounded_br(inner.bottom_right),
+                    .rounded_window_corners(inner),
                 cx,
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -239,6 +241,13 @@ impl Render for MainWindow {
             .child(workspace.toast.clone())
             .children(recipient)
             .children(approval)
+            .when(dialog_scrim > 0.01, |el| {
+                el.child(
+                    views::components::modal_scrim(palette, dialog_scrim, window, cx)
+                        .id("dialog-modal-scrim")
+                        .test_support(),
+                )
+            })
             .into_any_element()
         })
     }

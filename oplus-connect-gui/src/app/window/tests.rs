@@ -602,8 +602,14 @@ fn cast_failure_survives_closed_and_can_be_reopened_from_the_keyboard() {
     key(&mut app, handle, "enter");
     save_frame(&mut app, handle, "cast-details");
     assert!(
-        app.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
-            .unwrap()
+        app.update_window(handle, |_, window, cx| {
+            use gpui_kit::{component::ActiveTheme as _, test::TestWindowExt as _};
+            window.render_frame(cx);
+            assert_eq!(cx.theme().overlay.a, 0.0);
+            let _ = window.find("dialog-modal-scrim");
+            window.has_active_dialog(cx)
+        })
+        .unwrap()
     );
     key(&mut app, handle, "tab");
     key(&mut app, handle, "space");

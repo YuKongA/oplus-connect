@@ -5,11 +5,11 @@ use crate::i18n::Locale;
 use crate::state::{ConnectionRequest, PendingApproval};
 use crate::theme::ThemePalette;
 use crate::views::components::{
-    DIALOG_INSET_PX, DIALOG_WIDTH_PX, RADIUS_DIALOG, UiButtonSize, UiButtonVariant, dialog_bg,
-    dialog_header, ui_button, ui_grouped_card, ui_kv_row,
+    DIALOG_INSET_PX, DIALOG_WIDTH_PX, UiButtonSize, UiButtonVariant, dialog_header, dialog_surface,
+    modal_dialog, modal_scrim, ui_button, ui_grouped_card, ui_kv_row, window_content_size,
 };
-use gpui_kit::base::{Dialog, DialogPopup};
-use gpui_kit::component::{WindowExt, window_paddings};
+use gpui_kit::base::DialogPopup;
+use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -68,13 +68,7 @@ impl ConfirmModal {
             return None;
         }
         let locale = Locale::current(cx);
-        let inner = crate::views::components::inner_window_radii(window, cx);
-        let paddings = window_paddings(window);
-        let view_size = window.viewport_size()
-            - size(
-                paddings.left + paddings.right,
-                paddings.top + paddings.bottom,
-            );
+        let view_size = window_content_size(window);
         let title = locale.text("approval.title");
         let req = if let Some(pending) = visible {
             self.closing = None;
@@ -97,84 +91,72 @@ impl ConfirmModal {
         // dialog, tab stops or handlers that could answer another request.
         let responding = visible.is_some_and(|p| p.responding);
         let disabled = responding || visible.is_none();
-        let card = div()
-            .id("approval-content")
-            .w(px(DIALOG_WIDTH_PX).min(view_size.width))
-            .max_h(view_size.height)
-            .mt(px((1.0 - progress) * 12.0))
-            .opacity(progress)
-            .rounded(px(RADIUS_DIALOG))
-            .bg(dialog_bg(palette))
-            .shadow(vec![BoxShadow {
-                color: palette.shadow_lg.opacity(progress),
-                blur_radius: px(24.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(8.0)),
-                inset: false,
-            }])
-            .flex()
-            .flex_col()
-            .child(dialog_header(
-                title,
-                "dismiss-connection",
-                disabled,
-                locale,
-                palette,
-                respond(Decision::Dismiss),
-            ))
-            .child(
-                div()
-                    .id("approval-details")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(DIALOG_INSET_PX))
-                    .child(Self::details_card(req, device_name, locale, palette)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .gap(px(8.))
-                    .pt(px(14.))
-                    .px(px(DIALOG_INSET_PX))
-                    .pb(px(DIALOG_INSET_PX))
-                    .child(
-                        ui_button(
-                            "reject-connection",
-                            locale.text("approval.reject"),
-                            UiButtonVariant::Subtle,
-                            UiButtonSize::Md,
-                            disabled,
-                            palette,
-                        )
-                        .when(!disabled, |el| el.on_click(respond(Decision::Reject))),
+        let card = dialog_surface(
+            div()
+                .id("approval-content")
+                .w(px(DIALOG_WIDTH_PX).min(view_size.width))
+                .max_h(view_size.height)
+                .mt(px((1.0 - progress) * 12.0))
+                .opacity(progress),
+            palette,
+            progress,
+        )
+        .flex()
+        .flex_col()
+        .child(dialog_header(
+            title,
+            "dismiss-connection",
+            disabled,
+            locale,
+            palette,
+            respond(Decision::Dismiss),
+        ))
+        .child(
+            div()
+                .id("approval-details")
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(DIALOG_INSET_PX))
+                .child(Self::details_card(req, device_name, locale, palette)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .justify_end()
+                .gap(px(8.))
+                .pt(px(14.))
+                .px(px(DIALOG_INSET_PX))
+                .pb(px(DIALOG_INSET_PX))
+                .child(
+                    ui_button(
+                        "reject-connection",
+                        locale.text("approval.reject"),
+                        UiButtonVariant::Subtle,
+                        UiButtonSize::Md,
+                        disabled,
+                        palette,
                     )
-                    .child(
-                        ui_button(
-                            "accept-connection",
-                            locale.text(if responding {
-                                "approval.responding"
-                            } else {
-                                "approval.allow"
-                            }),
-                            UiButtonVariant::Primary,
-                            UiButtonSize::Md,
-                            disabled,
-                            palette,
-                        )
-                        .when(!disabled, |el| el.on_click(respond(Decision::Accept))),
-                    ),
-            )
-            .test_support();
-        let overlay = div()
-            .absolute()
-            .inset_0()
-            .rounded_tl(inner.top_left)
-            .rounded_tr(inner.top_right)
-            .rounded_bl(inner.bottom_left)
-            .rounded_br(inner.bottom_right)
-            .bg(palette.scrim_light.opacity(progress));
+                    .when(!disabled, |el| el.on_click(respond(Decision::Reject))),
+                )
+                .child(
+                    ui_button(
+                        "accept-connection",
+                        locale.text(if responding {
+                            "approval.responding"
+                        } else {
+                            "approval.allow"
+                        }),
+                        UiButtonVariant::Primary,
+                        UiButtonSize::Md,
+                        disabled,
+                        palette,
+                    )
+                    .when(!disabled, |el| el.on_click(respond(Decision::Accept))),
+                ),
+        )
+        .test_support();
+        let overlay = modal_scrim(palette, progress, window, cx);
         if visible.is_none() {
             return Some(
                 overlay
@@ -197,17 +179,13 @@ impl ConfirmModal {
                 restore,
             }
         });
-        let dialog = Dialog::new(cx)
-            .top(paddings.top)
-            .left(paddings.left)
-            .w(view_size.width)
-            .h(view_size.height)
-            .accessibility_label(title)
-            .focus_handle(shown.focus.clone())
-            .close_on_backdrop_press(false)
-            .close_on_escape(false)
-            .backdrop(div().size_full().occlude())
-            .popup(DialogPopup::new().child(card));
+        let dialog = modal_dialog(
+            title,
+            shown.focus.clone(),
+            DialogPopup::new().child(card),
+            window,
+            cx,
+        );
         Some(
             overlay
                 .id(("approval", Rc::as_ptr(req) as usize))

@@ -8,7 +8,7 @@ use crate::theme::ThemePalette;
 use crate::views::components::{
     ControlExt, DIALOG_INSET_PX, DIALOG_WIDTH_PX, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_LG,
     FONT_TITLE, FONT_XS, PageLayout, RADIUS_CARD_SM, RADIUS_DIALOG, UiButtonSize, UiButtonVariant,
-    dialog_bg, ui_button, ui_icon_button,
+    WindowCornersExt, dialog_bg, ui_button, ui_icon_button,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
@@ -112,17 +112,18 @@ impl DeviceDetailView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .rounded_tr(layout.top_right)
-            .rounded_br(layout.bottom_right)
+            .rounded_window_right(layout.corners)
             .bg(palette.bg_canvas)
             .when(!empty, |root| {
+                // `ambient_glow.svg` keeps a 320x240 intrinsic size so GPUI 0.3.0's
+                // 2x SVG rasterizer (640x480) exceeds the 512px dedicated-texture
+                // threshold and avoids shared-atlas bilinear edge bleed.
                 root.child(
                     img("devices/ambient_glow.svg")
                         .absolute()
                         .inset_0()
                         .size_full()
-                        .rounded_tr(layout.top_right)
-                        .rounded_br(layout.bottom_right)
+                        .rounded_window_right(layout.corners)
                         .object_fit(ObjectFit::Fill)
                         .when(palette.is_dark, |sky| sky.opacity(0.45)),
                 )
@@ -457,6 +458,7 @@ impl DeviceDetailView {
                                             .width(px(DIALOG_WIDTH_PX))
                                             .p(px(DIALOG_INSET_PX))
                                             .rounded(px(RADIUS_DIALOG))
+                                            .border_0()
                                             .bg(dialog_bg(palette))
                                             .title(locale.text("devices.cast_failed"))
                                             .description(detail.clone())

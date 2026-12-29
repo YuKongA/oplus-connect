@@ -91,7 +91,9 @@ pub const RECORD_CONTENT_GAP_PX: f32 = 12.0;
 pub const RECORD_TITLE_OFFSET_PX: f32 =
     RECORD_SIDE_PADDING_PX + RECORD_ICON_PX + RECORD_CONTENT_GAP_PX;
 
+mod dialog;
 mod window;
+pub(crate) use dialog::*;
 pub use window::*;
 
 // ── PageLayout ──────────────────────────────────────────────────────────────
@@ -101,8 +103,7 @@ pub struct PageLayout {
     pub inset: Pixels,
     pub title_inset: Pixels,
     pub content_width: f32,
-    pub top_right: Pixels,
-    pub bottom_right: Pixels,
+    pub corners: Corners<Pixels>,
 }
 
 impl PageLayout {
@@ -112,23 +113,19 @@ impl PageLayout {
             inset: px(inset),
             title_inset: px(inset),
             content_width: (window_width - SIDEBAR_WIDTH_PX - 2.0 - 2.0 * inset).max(0.0),
-            top_right: px(0.0),
-            bottom_right: px(0.0),
+            corners: Corners::default(),
         }
     }
 
     /// Aligns page title & leading filter text with the inner left edge of
     /// record cards (`inset + 16px`), subtracting client-side shadow insets and
-    /// capturing the right-edge corner radii for GPUI background clipping.
+    /// capturing the inner window corner radii for GPUI background clipping.
     pub fn for_records(window: &Window, cx: &App) -> Self {
-        let paddings = gpui_kit::component::window_paddings(window);
-        let visible_width = f32::from(window.bounds().size.width - paddings.left - paddings.right);
+        let visible_width = f32::from(window_content_size(window).width);
         let layout = Self::new(visible_width);
-        let corners = inner_window_radii(window, cx);
         Self {
             title_inset: layout.inset + px(RECORD_SIDE_PADDING_PX),
-            top_right: corners.top_right,
-            bottom_right: corners.bottom_right,
+            corners: inner_window_radii(window, cx),
             ..layout
         }
     }
@@ -137,8 +134,7 @@ impl PageLayout {
         div()
             .relative()
             .size_full()
-            .rounded_tr(self.top_right)
-            .rounded_br(self.bottom_right)
+            .rounded_window_right(self.corners)
             .bg(palette.bg_canvas)
             .flex()
             .flex_col()
@@ -234,58 +230,6 @@ mod buttons;
 pub use buttons::*;
 
 // ── Cards, rows, switches, progress ─────────────────────────────────────────
-
-pub(crate) fn dialog_bg(palette: ThemePalette) -> Hsla {
-    if palette.is_dark {
-        palette.bg_canvas
-    } else {
-        palette.card_bg
-    }
-}
-
-pub(crate) fn dialog_title(title: &'static str, palette: ThemePalette) -> Div {
-    div()
-        .min_w_0()
-        .text_size(px(17.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.text_primary)
-        .child(title)
-}
-
-/// Inset the circular hit area equally on the top and the trailing edge.
-/// Body content keeps its own alignment, independent of the icon's padding.
-pub(crate) fn dialog_header(
-    title: &'static str,
-    close_id: &'static str,
-    disabled: bool,
-    locale: crate::i18n::Locale,
-    palette: ThemePalette,
-    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    let inset = (DIALOG_HEADER_HEIGHT_PX - ICON_BUTTON_SIZE_PX) / 2.;
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .pl(px(DIALOG_INSET_PX))
-        .pr(px(inset))
-        .py(px(inset))
-        .child(dialog_title(title, palette).flex_1())
-        .child(
-            ui_icon_button(
-                close_id,
-                IconName::X,
-                palette.text_secondary,
-                locale.text("approval.close"),
-                disabled,
-                palette,
-            )
-            .when(!disabled, |button| button.on_click(on_close))
-            .test_support(),
-        )
-}
 
 pub fn ui_grouped_card(palette: ThemePalette) -> Div {
     div()
