@@ -51,6 +51,8 @@ impl FileTransferView {
             .size_full()
             .flex()
             .flex_col()
+            .rounded_tr(layout.top_right)
+            .rounded_br(layout.bottom_right)
             .bg(palette.list_canvas)
             .child(views.targets.clone().cached(targets))
             .child(

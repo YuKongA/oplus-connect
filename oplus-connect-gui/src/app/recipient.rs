@@ -368,10 +368,15 @@ impl RecipientPicker {
             .close_on_backdrop_press(false)
             .backdrop(div().size_full().occlude())
             .popup(popup);
+        let inner = crate::views::components::inner_window_radii(window, cx);
         div()
             .id(&self.focus)
             .absolute()
             .inset_0()
+            .rounded_tl(inner.top_left)
+            .rounded_tr(inner.top_right)
+            .rounded_bl(inner.bottom_left)
+            .rounded_br(inner.bottom_right)
             .occlude()
             .bg(palette.scrim_light)
             .on_scroll(|_, _, cx| cx.stop_propagation())
