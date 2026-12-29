@@ -570,6 +570,8 @@ jobs:
       group: pre-release
       cancel-in-progress: false
     steps:
+      - *checkout-history
+
       - name: Download Arch package
         uses: actions/download-artifact@v8
         with:
@@ -593,11 +595,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          mkdir release-assets
+          set -euo pipefail
+
+          rm -rf release-assets
+          mkdir -p release-assets
           mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst macos-artifact/*.dmg release-assets/
           cat arch-artifact/SHA256SUMS nix-artifact/SHA256SUMS macos-artifact/SHA256SUMS > release-assets/SHA256SUMS
-          cd release-assets
-          sha256sum --check SHA256SUMS
+          (cd release-assets && sha256sum --check SHA256SUMS)
 
           # An older build or rerun must not overwrite a newer release.
           head=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
@@ -607,18 +611,44 @@ jobs:
           fi
 
           tag=pre-release
+          prev_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null || true)
+
+          notes_file="$RUNNER_TEMP/pre-release-notes.md"
+          title_file="$RUNNER_TEMP/pre-release-title.txt"
+          python3 .github/scripts/render_prerelease_notes.py \
+            --repo "$GH_REPO" \
+            --branch "$GITHUB_REF_NAME" \
+            --tag "$tag" \
+            --commit "$GITHUB_SHA" \
+            --prev-commit "$prev_sha" \
+            --assets-dir release-assets \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-number "$GITHUB_RUN_NUMBER" \
+            --server-url "$GITHUB_SERVER_URL" \
+            --notes-out "$notes_file" \
+            --title-out "$title_file"
+          release_title=$(<"$title_file")
+
+          cd release-assets
           assets=(*.pkg.tar.zst *.nar.zst *.dmg SHA256SUMS)
-          if old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+          if old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null); then
             gh release upload "$tag" "${assets[@]}" --clobber
             while IFS= read -r asset; do
               if [[ -n "$asset" && ! -f "$asset" ]]; then
                 gh release delete-asset "$tag" --yes -- "$asset"
               fi
             done <<< "$old_assets"
-            gh release edit "$tag" --prerelease --latest=false --draft=false --target "$GITHUB_SHA"
+            gh release edit "$tag" \
+              --title "$release_title" \
+              --notes-file "$notes_file" \
+              --prerelease --latest=false --draft=false \
+              --target "$GITHUB_SHA"
           else
-            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "$tag" --notes 'Automated build of the default branch.' --prerelease --latest=false
+            gh release create "$tag" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$release_title" \
+              --notes-file "$notes_file" \
+              --prerelease --latest=false
           fi
 
           gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
