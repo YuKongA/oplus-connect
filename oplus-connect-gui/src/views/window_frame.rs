@@ -29,7 +29,7 @@ impl WindowFrame {
         cx: &mut Context<crate::RootView>,
     ) -> impl IntoElement {
         let locale = Locale::current(cx);
-        let notif_count = state.notification_history.len();
+        let notif_count = state.visible_notification_count();
 
         div()
             .id("left-sidebar-pane")

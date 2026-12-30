@@ -75,6 +75,7 @@ pub fn record_list(cx: &mut Context<crate::RootView>) -> Div {
             // Leave Tab traversal and Enter/Space clicks to GPUI, including
             // nested favorite/delete controls. Only handle list-specific keys.
             if this.state.history_key_down(event, window, cx) {
+                this.flush_pending_notification_deletes(cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -129,10 +130,12 @@ pub fn record_meta(palette: ThemePalette) -> Div {
 
 /// Opacity preserves GPUI's tab registration; visibility:hidden skips paint
 /// and makes a hover-only button impossible to reach with the keyboard.
-pub fn record_delete_button(
+fn record_action_button(
     id: impl Into<ElementId>,
     label: &'static str,
     palette: ThemePalette,
+    group: &'static str,
+    icon: IconName,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -144,12 +147,36 @@ pub fn record_delete_button(
         .opacity(0.)
         .text_color(palette.text_muted)
         .focus(|s| s.opacity(1.))
-        .group_hover("record-row", |s| s.opacity(1.))
+        .group_hover(group, |s| s.opacity(1.))
         .hover(move |s| s.bg(palette.danger_bg).text_color(palette.danger))
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(IconName::Trash).size(px(15.0)))
+        .child(Icon::new(icon).size(px(15.0)))
+}
+
+pub fn record_delete_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    record_action_button(id, label, palette, "record-row", IconName::Trash)
+}
+
+pub fn record_block_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    record_action_button(id, label, palette, "record-row", IconName::Ban)
+}
+
+pub fn record_remove_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    record_action_button(id, label, palette, "blocked-app-row", IconName::X)
 }
 
 #[cfg(test)]

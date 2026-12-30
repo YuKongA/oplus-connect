@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::i18n::LanguagePreference;
-use crate::state::DeviceInfo;
+use crate::state::{BlockedNotificationApp, DeviceInfo};
 use crate::theme::ThemeMode;
 
 /// The only source of paths for a workspace's reads and writes, including
@@ -264,6 +264,53 @@ impl Store {
     }
 }
 
+const MAX_NOTIFICATION_BLOCKLIST: usize = 256;
+const MAX_NOTIFICATION_PACKAGE_LEN: usize = 256;
+
+fn load_notification_blocklist_at(path: &Path) -> Vec<BlockedNotificationApp> {
+    let apps: Vec<BlockedNotificationApp> = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    apps.into_iter()
+        .filter_map(|mut app| {
+            app.package =
+                oplus_connect_daemon::state::normalize_notification_package_name(&app.package);
+            if app.package.is_empty()
+                || app.package.len() > MAX_NOTIFICATION_PACKAGE_LEN
+                || app.package.chars().any(char::is_control)
+                || !seen.insert(app.package.clone())
+            {
+                return None;
+            }
+            Some(app)
+        })
+        .take(MAX_NOTIFICATION_BLOCKLIST)
+        .collect()
+}
+
+fn save_notification_blocklist_at(
+    path: &Path,
+    blocklist: &[BlockedNotificationApp],
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(blocklist).map_err(io::Error::other)?;
+    save_bytes(path, &bytes)
+}
+
+impl Store {
+    pub(crate) fn load_notification_blocklist(&self) -> Vec<BlockedNotificationApp> {
+        load_notification_blocklist_at(&self.0.join("notification-blocklist.json"))
+    }
+
+    pub(crate) fn save_notification_blocklist(
+        &self,
+        blocklist: &[BlockedNotificationApp],
+    ) -> io::Result<()> {
+        save_notification_blocklist_at(&self.0.join("notification-blocklist.json"), blocklist)
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct DownloadDirSettings {
     #[serde(default)]
@@ -410,6 +457,63 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn notification_blocklist_round_trip() {
+        let path = temp_path();
+        assert!(load_notification_blocklist_at(&path).is_empty());
+        let apps = vec![
+            BlockedNotificationApp {
+                package: "com.example.chat".into(),
+                label: "Chat".into(),
+                icon: Some("base64-icon".into()),
+            },
+            BlockedNotificationApp {
+                package: "  ".into(),
+                label: "Ignored".into(),
+                icon: None,
+            },
+            BlockedNotificationApp {
+                package: " COM.EXAMPLE.CHAT ".into(),
+                label: "Duplicate".into(),
+                icon: None,
+            },
+            BlockedNotificationApp {
+                package: "bad\npkg".into(),
+                label: "Control".into(),
+                icon: None,
+            },
+            BlockedNotificationApp {
+                package: "x".repeat(257),
+                label: "TooLong".into(),
+                icon: None,
+            },
+        ];
+        save_notification_blocklist_at(&path, &apps).unwrap();
+        assert_eq!(
+            load_notification_blocklist_at(&path),
+            vec![BlockedNotificationApp {
+                package: "com.example.chat".into(),
+                label: "Chat".into(),
+                icon: Some("base64-icon".into()),
+            }]
+        );
+        let many: Vec<BlockedNotificationApp> = (0..300)
+            .map(|i| BlockedNotificationApp {
+                package: format!("com.example.app{i}"),
+                label: String::new(),
+                icon: None,
+            })
+            .collect();
+        save_notification_blocklist_at(&path, &many).unwrap();
+        let loaded = load_notification_blocklist_at(&path);
+        assert_eq!(loaded.len(), 256);
+        assert_eq!(loaded[0].package, "com.example.app0");
+        assert_eq!(loaded[255].package, "com.example.app255");
+        fs::write(&path, b"not json").unwrap();
+        assert!(load_notification_blocklist_at(&path).is_empty());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

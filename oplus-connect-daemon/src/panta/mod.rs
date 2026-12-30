@@ -1438,10 +1438,20 @@ pub fn expand_cast_tablet_resolution(body: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Extracts the phone notification's key, label, title, content, and optional icon.
-pub fn notification_fields(
-    body: &[u8],
-) -> Option<(String, String, String, String, Option<String>)> {
+/// Parsed phone notification payload from a `HeySynergy_Notification_Add` frame.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotificationFields {
+    pub key: String,
+    pub pkg: String,
+    pub label: String,
+    pub title: String,
+    pub content: String,
+    pub icon: Option<String>,
+    pub when_secs: Option<u64>,
+}
+
+/// Extracts the phone notification's key, package, label, title, content, icon, and time.
+pub fn notification_fields(body: &[u8]) -> Option<NotificationFields> {
     let start = payload_json_start(body)?;
     let outer: serde_json::Value = serde_json::from_slice(&body[start..]).ok()?;
     let payload = outer["dbs_msg_payload"].as_str()?;
@@ -1451,6 +1461,10 @@ pub fn notification_fields(
     }
     let notification: serde_json::Value = serde_json::from_str(kv["value"].as_str()?).ok()?;
     let notification_key = notification["key"].as_str()?.to_string();
+    let pkg = crate::state::AppState::notification_pkg(
+        &notification_key,
+        notification["pkgName"].as_str().unwrap_or_default(),
+    );
     let details = notification.get("contractedChild").unwrap_or(&notification);
     let label = notification["label"]
         .as_str()
@@ -1469,13 +1483,21 @@ pub fn notification_fields(
         .as_str()
         .filter(|icon| !icon.is_empty())
         .map(str::to_string);
-    Some((
-        notification_key,
+    let when_secs = notification["headerView"]["whenTime"]
+        .as_u64()
+        .or_else(|| notification["whenTime"].as_u64())
+        .or_else(|| notification["when"].as_u64())
+        .map(|ms| if ms > 100_000_000_000 { ms / 1000 } else { ms })
+        .filter(|secs| *secs > 0);
+    Some(NotificationFields {
+        key: notification_key,
+        pkg,
         label,
-        text("contractedTitle"),
-        text("contractedContent"),
+        title: text("contractedTitle"),
+        content: text("contractedContent"),
         icon,
-    ))
+        when_secs,
+    })
 }
 
 fn notification_icon_file(encoded: &str) -> Option<tempfile::NamedTempFile> {
@@ -1924,6 +1946,10 @@ fn enqueue_desktop_notification(command: DesktopNotificationCommand) {
     {
         warn!("desktop notification worker unavailable: {}", error);
     }
+}
+
+fn should_show_desktop_notification(blocked: bool, title: &str, content: &str) -> bool {
+    !blocked && (!title.is_empty() || !content.is_empty())
 }
 
 /// Queues the latest snapshot without blocking the protocol runtime on D-Bus or
@@ -3736,41 +3762,60 @@ async fn run_session<F, Fut>(
                                         if topic
                                             == "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher"
                                             && key == "HeySynergy_Notification_Add"
-                                            && let Some((
-                                                notification_key,
+                                            && let Some(notification) = notification_fields(&plain)
+                                        {
+                                            let NotificationFields {
+                                                key: notification_key,
+                                                pkg,
                                                 label,
                                                 title,
                                                 content,
                                                 icon,
-                                            )) = notification_fields(&plain)
-                                        {
-                                            debug!(
-                                                "panta[{}]: notification [{}] (title={}B, body={}B)",
-                                                peer,
-                                                label,
-                                                title.len(),
-                                                content.len()
+                                                when_secs,
+                                            } = notification;
+                                            let blocked = params.lifecycle.is_some_and(|state| {
+                                                state.notification_blocked(&pkg)
+                                            });
+                                            let show_desktop = should_show_desktop_notification(
+                                                blocked, &title, &content,
                                             );
-                                            if !title.is_empty() || !content.is_empty() {
-                                                show_desktop_notification(
-                                                    &notification_key,
-                                                    &label,
-                                                    &title,
-                                                    &content,
-                                                    icon.as_deref(),
+                                            if blocked {
+                                                debug!(
+                                                    "panta[{}]: notification [{}] from blocked app {} stored hidden",
+                                                    peer, notification_key, pkg
                                                 );
+                                            } else {
+                                                debug!(
+                                                    "panta[{}]: notification [{}] (title={}B, body={}B)",
+                                                    peer,
+                                                    label,
+                                                    title.len(),
+                                                    content.len()
+                                                );
+                                                if show_desktop {
+                                                    show_desktop_notification(
+                                                        &notification_key,
+                                                        &label,
+                                                        &title,
+                                                        &content,
+                                                        icon.as_deref(),
+                                                    );
+                                                }
                                             }
                                             if let Some(broadcaster) =
                                                 params.event_broadcaster.as_ref()
                                             {
-                                                let now = std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_secs();
+                                                let now = when_secs.unwrap_or_else(|| {
+                                                    std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .unwrap_or_default()
+                                                        .as_secs()
+                                                });
                                                 let notif_evt = serde_json::json!({
                                                     "event": "notification_callback",
                                                     "data": {
                                                         "key": notification_key,
+                                                        "pkg": pkg,
                                                         "label": label,
                                                         "title": title,
                                                         "content": content,
@@ -4336,13 +4381,15 @@ mod tests {
         );
         assert_eq!(
             notification_fields(&notification),
-            Some((
-                "notice".into(),
-                "App".into(),
-                "A \"quoted\" {title}".into(),
-                "path \\ end".into(),
-                None
-            ))
+            Some(NotificationFields {
+                key: "notice".into(),
+                pkg: String::new(),
+                label: "App".into(),
+                title: "A \"quoted\" {title}".into(),
+                content: "path \\ end".into(),
+                icon: None,
+                when_secs: None,
+            })
         );
 
         let clipboard = framed_topic_message(
@@ -4964,6 +5011,16 @@ mod tests {
     }
 
     #[test]
+    fn blocked_or_empty_notifications_are_not_shown_on_desktop() {
+        assert!(!super::should_show_desktop_notification(
+            true, "Title", "Body"
+        ));
+        assert!(!super::should_show_desktop_notification(false, "", ""));
+        assert!(super::should_show_desktop_notification(false, "Title", ""));
+        assert!(super::should_show_desktop_notification(false, "", "Body"));
+    }
+
+    #[test]
     fn notification_fields_extract_title_and_content() {
         let notification = serde_json::json!({
             "key": "0|top.yukonga.mishka|1|null|10415",
@@ -4976,12 +5033,17 @@ mod tests {
             "value": notification.to_string(),
         });
         let outer = serde_json::json!({ "dbs_msg_payload": kv.to_string() });
-        let (notification_key, label, title, content, icon) =
-            notification_fields(outer.to_string().as_bytes()).expect("must parse");
-        assert_eq!(notification_key, "0|top.yukonga.mishka|1|null|10415");
-        assert_eq!(icon, None);
+        let parsed = notification_fields(outer.to_string().as_bytes()).expect("must parse");
+        assert_eq!(parsed.key, "0|top.yukonga.mishka|1|null|10415");
+        assert_eq!(parsed.pkg, "top.yukonga.mishka");
+        assert_eq!(parsed.icon, None);
+        assert_eq!(parsed.when_secs, None);
         assert_eq!(
-            (label.as_str(), title.as_str(), content.as_str()),
+            (
+                parsed.label.as_str(),
+                parsed.title.as_str(),
+                parsed.content.as_str()
+            ),
             ("Mishka", "ATRI-offline", "0 B/s")
         );
     }
@@ -4993,6 +5055,7 @@ mod tests {
             "pkgName": "com.tencent.mobileqq",
             "headerView": {
                 "label": "QQ",
+                "whenTime": 1798463447909u64,
                 "smallIconByteStr": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7V8AAAAASUVORK5CYII="
             },
             "contractedChild": {
@@ -5005,17 +5068,22 @@ mod tests {
             "value": notification.to_string(),
         });
         let outer = serde_json::json!({ "dbs_msg_payload": kv.to_string() });
-        let (notification_key, label, title, content, icon) =
-            notification_fields(outer.to_string().as_bytes()).expect("must parse");
-        assert_eq!(notification_key, "0|com.tencent.mobileqq|521|null|10430");
+        let parsed = notification_fields(outer.to_string().as_bytes()).expect("must parse");
+        assert_eq!(parsed.key, "0|com.tencent.mobileqq|521|null|10430");
+        assert_eq!(parsed.pkg, "com.tencent.mobileqq");
+        assert_eq!(parsed.when_secs, Some(1798463447));
         assert_eq!(
-            icon.as_deref(),
+            parsed.icon.as_deref(),
             Some(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7V8AAAAASUVORK5CYII="
             )
         );
         assert_eq!(
-            (label.as_str(), title.as_str(), content.as_str()),
+            (
+                parsed.label.as_str(),
+                parsed.title.as_str(),
+                parsed.content.as_str()
+            ),
             ("QQ", "YuKongA(3条新消息)", "YuKongZ: 111")
         );
     }

@@ -58,9 +58,119 @@ pub fn device_type_name(category: u64) -> &'static str {
     }
 }
 
+pub fn normalize_notification_package_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// Normalizes a phone notification's package: key segment 2, else pkgName.
+pub fn normalize_notification_package(key: &str, pkg_name: &str) -> String {
+    let from_key = key.split('|').nth(1).unwrap_or_default();
+    let value = if from_key.trim().is_empty() {
+        pkg_name
+    } else {
+        from_key
+    };
+    normalize_notification_package_name(value)
+}
+
+const MAX_NOTIFICATION_STORED: usize = 100;
+const MAX_NOTIFICATION_BLOCKLIST: usize = 256;
+const MAX_NOTIFICATION_PACKAGE_LEN: usize = 256;
+
+fn notification_blocklist_path() -> std::path::PathBuf {
+    crate::net_utils::config_dir()
+        .join("oppo-connect")
+        .join("notification-blocklist.json")
+}
+
+fn load_notification_blocklist_from(path: &std::path::Path) -> Vec<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            tracing::warn!(
+                "Cannot read notification blocklist {}: {error}",
+                path.display()
+            );
+            return Vec::new();
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!("Invalid notification blocklist {}: {error}", path.display());
+            return Vec::new();
+        }
+    };
+    let Some(items) = value.as_array() else {
+        tracing::warn!(
+            "Invalid notification blocklist {}: expected array",
+            path.display()
+        );
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut packages = Vec::new();
+    for item in items {
+        let raw = item
+            .get("package")
+            .and_then(|value| value.as_str())
+            .or_else(|| item.as_str());
+        let Some(raw) = raw else { continue };
+        let package = normalize_notification_package_name(raw);
+        if package.is_empty()
+            || package.len() > MAX_NOTIFICATION_PACKAGE_LEN
+            || package.chars().any(char::is_control)
+            || !seen.insert(package.clone())
+        {
+            continue;
+        }
+        if packages.len() >= MAX_NOTIFICATION_BLOCKLIST {
+            break;
+        }
+        packages.push(package);
+    }
+    packages
+}
+
+/// Loads the GUI-persisted blocklist so desktop notification blocking keeps
+/// working after a daemon-only restart while the GUI is closed.
+pub fn load_persisted_notification_blocklist() -> Vec<String> {
+    let packages = load_notification_blocklist_from(&notification_blocklist_path());
+    if !packages.is_empty() {
+        tracing::info!(
+            "Loaded {} persisted notification blocklist packages",
+            packages.len()
+        );
+    }
+    packages
+}
+
+/// Drops oldest blocked entries before visible ones. Returns desktop keys of
+/// evicted visible notifications so live toasts can be closed.
+fn prune_notifications(
+    notifs: &mut Vec<NotificationItem>,
+    blocked: &HashSet<String>,
+) -> Vec<String> {
+    let mut evicted_visible = Vec::new();
+    while notifs.len() > MAX_NOTIFICATION_STORED {
+        let evict = notifs
+            .iter()
+            .rposition(|n| blocked.contains(&AppState::notification_pkg(&n.key, &n.pkg)))
+            .unwrap_or(notifs.len() - 1);
+        let removed = notifs.remove(evict);
+        if !blocked.contains(&AppState::notification_pkg(&removed.key, &removed.pkg)) {
+            evicted_visible.push(removed.key);
+        }
+    }
+    evicted_visible
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationItem {
     pub key: String,
+    #[serde(default)]
+    pub pkg: String,
     pub label: String,
     pub title: String,
     pub content: String,
@@ -110,7 +220,8 @@ pub struct AppState {
     discovery_requested: Arc<AtomicBool>,
     pub active_device_id: Arc<RwLock<Option<String>>>,
     pub event_sender: broadcast::Sender<String>,
-    pub notifications: Arc<RwLock<Vec<NotificationItem>>>,
+    pub notifications: Arc<Mutex<Vec<NotificationItem>>>,
+    notification_blocklist: Arc<Mutex<HashSet<String>>>,
     pub clipboard_history: Arc<RwLock<Vec<ClipboardItem>>>,
     pub last_remote_clipboard: Arc<RwLock<Option<String>>>,
     // Drain callbacks in arrival order so a local echo follows its remote entry.
@@ -128,6 +239,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Startup constructor for real daemons; unit tests keep `new()` pure.
+    pub fn new_with_persisted_blocklist() -> Self {
+        let state = Self::new();
+        let blocklist = load_persisted_notification_blocklist();
+        if !blocklist.is_empty() {
+            state.set_notification_blocklist(&blocklist);
+        }
+        state
+    }
+
     pub fn new() -> Self {
         let (event_sender, _) = broadcast::channel(128);
         let file_share = Arc::new(FileShareRegistry::new());
@@ -142,7 +263,8 @@ impl AppState {
             discovery_requested: Arc::new(AtomicBool::new(false)),
             active_device_id: Arc::new(RwLock::new(None)),
             event_sender,
-            notifications: Arc::new(RwLock::new(Vec::new())),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            notification_blocklist: Arc::new(Mutex::new(HashSet::new())),
             clipboard_history: Arc::new(RwLock::new(Vec::new())),
             last_remote_clipboard: Arc::new(RwLock::new(None)),
             pending_clipboard: Arc::new(Mutex::new(None)),
@@ -388,6 +510,57 @@ impl AppState {
         self.handle_internal_event(event_json);
     }
 
+    /// Lowercase package name for a phone notification: key segment 2, else pkgName.
+    pub fn notification_pkg(key: &str, pkg_name: &str) -> String {
+        normalize_notification_package(key, pkg_name)
+    }
+
+    pub fn notification_blocked(&self, pkg: &str) -> bool {
+        let pkg = pkg.trim().to_ascii_lowercase();
+        !pkg.is_empty()
+            && self
+                .notification_blocklist
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&pkg)
+    }
+
+    /// Replaces the blocked package set. Stored notifications are kept hidden
+    /// so unblocking restores them; returns the keys of matching notifications
+    /// so callers can close their live desktop toasts.
+    pub fn set_notification_blocklist(&self, packages: &[String]) -> Vec<String> {
+        let normalized: HashSet<String> = packages
+            .iter()
+            .map(|pkg| pkg.trim().to_ascii_lowercase())
+            .filter(|pkg| !pkg.is_empty())
+            .collect();
+        *self
+            .notification_blocklist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalized.clone();
+        let notifs = self
+            .notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        notifs
+            .iter()
+            .filter(|item| normalized.contains(&Self::notification_pkg(&item.key, &item.pkg)))
+            .map(|item| item.key.clone())
+            .collect()
+    }
+
+    pub fn notification_blocklist(&self) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .notification_blocklist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        list.sort();
+        list
+    }
+
     fn handle_internal_event(&self, event_json: &str) {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(event_json) else {
             return;
@@ -404,6 +577,10 @@ impl AppState {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let pkg = Self::notification_pkg(
+                        &key,
+                        data.get("pkg").and_then(|v| v.as_str()).unwrap_or_default(),
+                    );
                     let label = data
                         .get("label")
                         .and_then(|v| v.as_str())
@@ -435,24 +612,38 @@ impl AppState {
                     if !key.is_empty() {
                         let item = NotificationItem {
                             key,
+                            pkg,
                             label,
                             title,
                             content,
                             icon,
                             timestamp,
                         };
-                        let notifs_lock = self.notifications.clone();
-                        tokio::spawn(async move {
-                            let mut notifs = notifs_lock.write().await;
+                        let mut evicted_desktop = Vec::new();
+                        {
+                            let mut notifs = self
+                                .notifications
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                             if let Some(pos) = notifs.iter().position(|n| n.key == item.key) {
                                 notifs[pos] = item;
                             } else {
                                 notifs.insert(0, item);
-                                if notifs.len() > 100 {
-                                    notifs.truncate(100);
+                                if notifs.len() > MAX_NOTIFICATION_STORED {
+                                    let blocked = self
+                                        .notification_blocklist
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .clone();
+                                    evicted_desktop = prune_notifications(&mut notifs, &blocked);
                                 }
                             }
-                        });
+                        }
+                        for key in &evicted_desktop {
+                            #[cfg(any(unix, windows))]
+                            crate::panta::close_desktop_notification(key);
+                            tracing::debug!("Evicted stored notification [{}]", key);
+                        }
                     }
                 }
             }
@@ -460,12 +651,10 @@ impl AppState {
                 if let Some(data) = val.get("data")
                     && let Some(key) = data.get("key").and_then(|v| v.as_str())
                 {
-                    let key = key.to_string();
-                    let notifs_lock = self.notifications.clone();
-                    tokio::spawn(async move {
-                        let mut notifs = notifs_lock.write().await;
-                        notifs.retain(|n| n.key != key);
-                    });
+                    self.notifications
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .retain(|n| n.key != key);
                 }
             }
             "clipboard_callback" => self.queue_clipboard_event(&val),
@@ -544,6 +733,8 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static NEXT_TEST_FILE: AtomicU64 = AtomicU64::new(1);
 
     #[tokio::test]
     async fn device_removed_after_last_session_closes() {
@@ -706,12 +897,16 @@ mod tests {
         state.broadcast_event(&notif_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let notifs = state.notifications.read().await;
-        assert_eq!(notifs.len(), 1);
-        assert_eq!(notifs[0].key, "test_notif_1");
-        assert_eq!(notifs[0].title, "Hello");
-        assert_eq!(notifs[0].content, "World");
-        drop(notifs);
+        {
+            let notifs = state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(notifs.len(), 1);
+            assert_eq!(notifs[0].key, "test_notif_1");
+            assert_eq!(notifs[0].title, "Hello");
+            assert_eq!(notifs[0].content, "World");
+        }
 
         let del_evt = serde_json::json!({
             "event": "notification_deleted",
@@ -722,8 +917,90 @@ mod tests {
         state.broadcast_event(&del_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let notifs = state.notifications.read().await;
+        let notifs = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(notifs.len(), 0);
+    }
+
+    #[test]
+    fn persisted_notification_blocklist_is_normalized_and_bounded() {
+        let path = std::env::temp_dir().join(format!(
+            "oplus-connect-blocklist-{}-{}.json",
+            std::process::id(),
+            NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let apps = serde_json::json!([
+            { "package": " COM.Example.Chat ", "label": "Chat" },
+            { "package": "com.example.chat", "label": "Duplicate" },
+            { "package": "bad\npkg" },
+            { "package": "" },
+            "com.example.string"
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&apps).unwrap()).unwrap();
+        assert_eq!(
+            load_notification_blocklist_from(&path),
+            vec!["com.example.chat", "com.example.string"]
+        );
+        let too_many: Vec<_> = (0..300)
+            .map(|i| serde_json::json!({ "package": format!("com.example.{i}") }))
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&too_many).unwrap()).unwrap();
+        let loaded = load_notification_blocklist_from(&path);
+        assert_eq!(loaded.len(), MAX_NOTIFICATION_BLOCKLIST);
+        assert_eq!(loaded[0], "com.example.0");
+        assert_eq!(loaded[255], "com.example.255");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_notification_blocklist_from(&path).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_notification_burst_does_not_evict_visible_records() {
+        let state = AppState::new();
+        state.set_notification_blocklist(&["com.example.blocked".into()]);
+        state.broadcast_event(
+            &serde_json::json!({
+                "event": "notification_callback",
+                "data": {
+                    "key": "0|com.example.visible|0|null|0",
+                    "label": "Visible",
+                    "title": "Keep",
+                    "content": "",
+                    "timestamp": 1,
+                }
+            })
+            .to_string(),
+        );
+        for i in 0..150 {
+            state.broadcast_event(
+                &serde_json::json!({
+                    "event": "notification_callback",
+                    "data": {
+                        "key": format!("0|com.example.blocked|{i}|null|0"),
+                        "label": "Blocked",
+                        "title": "Hidden",
+                        "content": "",
+                        "timestamp": i + 2,
+                    }
+                })
+                .to_string(),
+            );
+        }
+        let notifs = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(notifs.len(), 100);
+        assert!(notifs.iter().any(|n| n.title == "Keep"));
+        assert_eq!(
+            notifs
+                .iter()
+                .filter(|n| n.pkg == "com.example.blocked")
+                .count(),
+            99
+        );
     }
 
     #[tokio::test]

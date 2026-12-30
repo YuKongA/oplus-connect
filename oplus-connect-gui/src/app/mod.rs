@@ -1,6 +1,7 @@
 mod daemon;
 mod events;
 mod files;
+mod notifications;
 mod recipient;
 mod services;
 pub(crate) mod settings;
@@ -34,6 +35,12 @@ pub struct RootView {
     sessions: sharing::Sessions,
     poll_guard: PollGuard,
     download_dir_sync: DownloadDirSync,
+    blocklist_sync_pending: Option<Vec<String>>,
+    blocklist_sync_in_flight: bool,
+    blocklist_sync_toast_failed: bool,
+    blocklist_sync_retry: notifications::SyncRetry,
+    notification_actions: notifications::NotificationActions,
+    notification_action_retry: notifications::SyncRetry,
     services: AppServices,
     recipient: Option<recipient::RecipientPicker>,
     _window_closed: Subscription,
@@ -82,6 +89,12 @@ impl RootView {
             sessions: Default::default(),
             poll_guard: PollGuard::default(),
             download_dir_sync: DownloadDirSync::default(),
+            blocklist_sync_pending: None,
+            blocklist_sync_in_flight: false,
+            blocklist_sync_toast_failed: false,
+            blocklist_sync_retry: Default::default(),
+            notification_actions: Default::default(),
+            notification_action_retry: Default::default(),
             _window_closed: window_closed,
             settings_window: None,
             recipient: None,

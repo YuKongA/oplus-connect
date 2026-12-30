@@ -78,12 +78,33 @@ pub struct ClipboardRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub key: SharedString,
+    #[serde(default)]
+    pub pkg: SharedString,
     pub label: SharedString,
     pub title: SharedString,
     pub content: SharedString,
     #[serde(skip)]
     pub icon: Option<std::sync::Arc<crate::icons::NotificationIcon>>,
     pub timestamp: DateTime<Local>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedNotificationApp {
+    pub package: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+impl std::fmt::Debug for BlockedNotificationApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockedNotificationApp")
+            .field("package", &self.package)
+            .field("label", &self.label)
+            .field("icon_len", &self.icon.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,13 +330,26 @@ pub enum AppEvent {
     DiscoveredDevices(Vec<DiscoveredDevice>),
     IpcMessage(serde_json::Value),
     Notification(NotificationRecord),
+    NotificationSnapshot {
+        records: Vec<NotificationRecord>,
+        requested_at: std::time::Instant,
+    },
     Transfer(FileTransferRecord),
-    TabletShareRequest { device: DeviceInfo, mode: u8 },
-    PhoneCastRequest { device: DeviceInfo },
+    TabletShareRequest {
+        device: DeviceInfo,
+        mode: u8,
+    },
+    PhoneCastRequest {
+        device: DeviceInfo,
+    },
     Toast(String),
     DaemonStartup(Result<(), String>),
+    EventStreamConnected,
     EventStreamDisconnected,
-    CastChanged { generation: u64, event: CastEvent },
+    CastChanged {
+        generation: u64,
+        event: CastEvent,
+    },
 }
 
 pub struct AppState {
@@ -330,6 +364,13 @@ pub struct AppState {
     hub: std::cell::OnceCell<Vec<HubDevice>>,
     pub clipboard_history: Vec<ClipboardRecord>,
     pub notification_history: Vec<NotificationRecord>,
+    pub notification_blocklist: Vec<BlockedNotificationApp>,
+    /// Set when a keyboard delete must be mirrored to the daemon.
+    pub pending_notification_delete: Option<String>,
+    pub blocked_apps_expanded: bool,
+    pub blocked_icons: std::cell::RefCell<
+        std::collections::HashMap<String, std::sync::Arc<crate::icons::NotificationIcon>>,
+    >,
     pub(crate) transfers: TransferLog,
     pub(crate) transfer_filter: FileTransferFilter,
     pub file_share_ready: bool,
@@ -385,6 +426,10 @@ impl AppState {
             hub: Default::default(),
             clipboard_history: Vec::new(),
             notification_history: Vec::new(),
+            notification_blocklist: Vec::new(),
+            pending_notification_delete: None,
+            blocked_apps_expanded: false,
+            blocked_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             transfers: TransferLog::default(),
             transfer_filter: FileTransferFilter::All,
             file_share_ready: false,
@@ -541,6 +586,28 @@ impl AppState {
         self.clipboard_list.invalidate();
     }
 
+    pub fn visible_notification_count(&self) -> usize {
+        self.notification_history
+            .iter()
+            .filter(|record| !self.is_notification_blocked(&record.pkg))
+            .count()
+    }
+
+    pub fn is_notification_blocked(&self, pkg: &str) -> bool {
+        let pkg = oplus_connect_daemon::state::normalize_notification_package_name(pkg);
+        !pkg.is_empty()
+            && self
+                .notification_blocklist
+                .iter()
+                .any(|blocked| blocked.package == pkg)
+    }
+
+    /// Blocked records stay in history but are hidden from the list so
+    /// unblocking an app restores its notifications.
+    pub fn refresh_notification_visibility(&mut self) {
+        self.notification_list.invalidate();
+    }
+
     pub fn add_notification_record(&mut self, mut record: NotificationRecord) {
         self.notification_list.invalidate_row(&record.key);
         if let Some(pos) = self
@@ -555,9 +622,23 @@ impl AppState {
                 record.icon = previous.icon;
             }
         }
-        self.notification_history.insert(0, record);
-        if self.notification_history.len() > 200 {
-            self.notification_history.truncate(200);
+        // Newest first; equal phone timestamps put the latest arrival above
+        // earlier records from the same second.
+        let position = self
+            .notification_history
+            .iter()
+            .position(|r| r.timestamp <= record.timestamp)
+            .unwrap_or(self.notification_history.len());
+        self.notification_history.insert(position, record);
+        // Blocked bursts must not push visible notifications out of history;
+        // unblocking still restores the oldest blocked records that survive.
+        while self.notification_history.len() > 200 {
+            let evict = self
+                .notification_history
+                .iter()
+                .rposition(|r| self.is_notification_blocked(&r.pkg))
+                .unwrap_or(self.notification_history.len() - 1);
+            self.notification_history.remove(evict);
         }
     }
 
@@ -617,12 +698,96 @@ mod notification_icon_tests {
     fn record(key: &str, icon: Option<Arc<NotificationIcon>>) -> NotificationRecord {
         NotificationRecord {
             key: key.into(),
+            pkg: "".into(),
             label: "抖音".into(),
             title: "标题".into(),
             content: "内容".into(),
             icon,
             timestamp: Local::now(),
         }
+    }
+
+    #[test]
+    fn notification_history_is_sorted_newest_first() {
+        let mut state = AppState::new();
+        let make = |key: &str, ts: i64| NotificationRecord {
+            key: key.into(),
+            pkg: "com.example.app".into(),
+            label: "App".into(),
+            title: key.into(),
+            content: "".into(),
+            icon: None,
+            timestamp: chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .with_timezone(&Local),
+        };
+        state.add_notification_record(make("middle", 100));
+        state.add_notification_record(make("newest", 200));
+        state.add_notification_record(make("oldest", 50));
+        let keys: Vec<&str> = state
+            .notification_history
+            .iter()
+            .map(|r| r.key.as_ref())
+            .collect();
+        assert_eq!(keys, vec!["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn same_timestamp_keeps_latest_arrival_first() {
+        let mut state = AppState::new();
+        let timestamp = chrono::DateTime::from_timestamp(100, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        let record = |key: &str| NotificationRecord {
+            key: key.into(),
+            pkg: "com.example.app".into(),
+            label: "App".into(),
+            title: key.into(),
+            content: "".into(),
+            icon: None,
+            timestamp,
+        };
+        state.add_notification_record(record("first"));
+        state.add_notification_record(record("second"));
+        let keys: Vec<&str> = state
+            .notification_history
+            .iter()
+            .map(|r| r.key.as_ref())
+            .collect();
+        assert_eq!(keys, vec!["second", "first"]);
+    }
+
+    #[test]
+    fn blocked_packages_are_normalized_and_excluded_from_visible_count() {
+        let mut state = AppState::new();
+        state.notification_blocklist = vec![BlockedNotificationApp {
+            package: "com.example.chat".into(),
+            label: "Chat".into(),
+            icon: None,
+        }];
+        assert!(state.is_notification_blocked(" COM.Example.Chat "));
+        assert!(!state.is_notification_blocked(""));
+        let make = |key: &str, pkg: &str| NotificationRecord {
+            key: key.into(),
+            pkg: pkg.into(),
+            label: "App".into(),
+            title: key.into(),
+            content: "".into(),
+            icon: None,
+            timestamp: Local::now(),
+        };
+        state.add_notification_record(make("chat-1", "com.example.chat"));
+        state.add_notification_record(make("other-1", "com.example.other"));
+        state.refresh_notification_visibility();
+        let keys: Vec<&str> = state
+            .notification_history
+            .iter()
+            .map(|r| r.key.as_ref())
+            .collect();
+        assert_eq!(keys, vec!["other-1", "chat-1"]);
+        assert_eq!(state.visible_notification_count(), 1);
+        state.notification_blocklist.clear();
+        assert_eq!(state.visible_notification_count(), 2);
     }
 
     #[test]
@@ -638,8 +803,38 @@ mod notification_icon_tests {
             &icon
         ));
         let serialized = serde_json::to_value(&state.notification_history[0]).unwrap();
-        assert!(serialized.get("icon_base64").is_none());
         assert!(serialized.get("icon").is_none());
+    }
+
+    #[test]
+    fn blocked_overflow_evicts_oldest_blocked_before_visible_records() {
+        let mut state = AppState::new();
+        state.notification_blocklist = vec![BlockedNotificationApp {
+            package: "com.example.blocked".into(),
+            label: "Blocked".into(),
+            icon: None,
+        }];
+        let make = |key: &str, pkg: &str| NotificationRecord {
+            key: key.into(),
+            pkg: pkg.into(),
+            label: "App".into(),
+            title: key.into(),
+            content: "".into(),
+            icon: None,
+            timestamp: Local::now(),
+        };
+        state.add_notification_record(make("visible", "com.example.visible"));
+        for i in 0..250 {
+            state.add_notification_record(make(&format!("blocked-{i}"), "com.example.blocked"));
+        }
+        assert_eq!(state.notification_history.len(), 200);
+        assert!(
+            state
+                .notification_history
+                .iter()
+                .any(|record| record.key.as_str() == "visible")
+        );
+        assert_eq!(state.visible_notification_count(), 1);
     }
 
     #[test]

@@ -173,6 +173,9 @@ settings:
     download_dir_failed:
       en: "Could not save or apply the receive folder: %{detail}"
       zh-CN: "保存或应用接收目录失败：%{detail}"
+    notification_blocklist_failed:
+      en: "Could not save or apply the notification blocklist: %{detail}"
+      zh-CN: "保存或应用通知屏蔽列表失败：%{detail}"
   language:
     title:
       en: "Language"

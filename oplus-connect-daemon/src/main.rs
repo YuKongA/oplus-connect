@@ -17,7 +17,7 @@ async fn main() -> Result<(), Error> {
         .finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
-    let state = AppState::new();
+    let state = AppState::new_with_persisted_blocklist();
     #[cfg(unix)]
     let directory = RuntimeDir::new()?;
     #[cfg(unix)]

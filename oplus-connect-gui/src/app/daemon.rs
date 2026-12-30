@@ -14,7 +14,7 @@ pub(super) fn start_service(tx: mpsc::Sender<AppEvent>, initial_download_dir: Op
     // which hasn't yet acquired its IPC socket or published a handle.
     let mut slot = IN_PROCESS_DAEMON.lock().unwrap_or_else(|p| p.into_inner());
     *slot = Some(TOKIO_RT.spawn(async move {
-        let daemon_state = oplus_connect_daemon::state::AppState::new();
+        let daemon_state = oplus_connect_daemon::state::AppState::new_with_persisted_blocklist();
         if let Some(dir) = initial_download_dir
             && let Err(error) = daemon_state
                 .file_share
@@ -118,6 +118,38 @@ async fn requested_device(id: &str, kind: DeviceKind) -> Option<DeviceInfo> {
     local.sanitize_device(&mut peer).then_some(peer)
 }
 
+fn decode_notification(
+    data: &serde_json::Value,
+    icons: &mut icons::NotificationIcons,
+) -> NotificationRecord {
+    let icon_encoded = data["icon"].as_str();
+    let icon = icon_encoded.and_then(|encoded| {
+        let image = icons.decode(encoded);
+        if image.is_none() {
+            warn!("Invalid notification icon ({} bytes base64)", encoded.len());
+        }
+        image
+    });
+    let key = data["key"].as_str().unwrap_or_default();
+    let pkg = oplus_connect_daemon::state::normalize_notification_package(
+        key,
+        data["pkg"].as_str().unwrap_or_default(),
+    );
+    NotificationRecord {
+        key: key.into(),
+        pkg: pkg.into(),
+        label: data["label"].as_str().unwrap_or_default().into(),
+        title: data["title"].as_str().unwrap_or_default().into(),
+        content: data["content"].as_str().unwrap_or_default().into(),
+        icon,
+        timestamp: data["timestamp"]
+            .as_u64()
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs as i64, 0))
+            .map(|utc| utc.with_timezone(&chrono::Local))
+            .unwrap_or_else(chrono::Local::now),
+    }
+}
+
 pub(super) fn start_event_stream_listener(
     tx: mpsc::Sender<AppEvent>,
 ) -> tokio::task::JoinHandle<()> {
@@ -139,6 +171,36 @@ pub(super) fn start_event_stream_listener(
             match UnixStream::connect(&socket_path).await {
                 Ok(stream) => {
                     info!("Connected to IPC event stream at {:?}", socket_path);
+                    if tx.send(AppEvent::EventStreamConnected).await.is_err() {
+                        return;
+                    }
+                    // Phone notifications usually arrive before this stream
+                    // connects; load the daemon's stored snapshot first, then
+                    // replay buffered live events in order.
+                    let requested_at = Instant::now();
+                    match DaemonClient::new().get_notifications().await {
+                        Ok(stored) => {
+                            info!("Loaded {} stored notifications from daemon", stored.len());
+                            // The daemon stores newest first; replay oldest first so
+                            // same-second timestamps keep the daemon's order.
+                            let records: Vec<_> = stored
+                                .into_iter()
+                                .rev()
+                                .map(|item| decode_notification(&item, &mut icons))
+                                .collect();
+                            if tx
+                                .send(AppEvent::NotificationSnapshot {
+                                    records,
+                                    requested_at,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => warn!("Cannot load stored notifications: {error}"),
+                    }
                     let reader = BufReader::new(stream);
                     let mut lines = reader.lines();
 
@@ -234,26 +296,9 @@ pub(super) fn start_event_stream_listener(
                                 let Some(data) = val.get("data") else {
                                     continue;
                                 };
-                                let icon = data["icon"].as_str().and_then(|encoded| {
-                                    let image = icons.decode(encoded);
-                                    if image.is_none() {
-                                        warn!(
-                                            "Invalid notification icon ({} bytes base64)",
-                                            encoded.len()
-                                        );
-                                    }
-                                    image
-                                });
                                 // Decode before enqueue, on the ordered background stream:
                                 // neither source buffers nor late icon jobs reach the UI.
-                                AppEvent::Notification(NotificationRecord {
-                                    key: data["key"].as_str().unwrap_or_default().into(),
-                                    label: data["label"].as_str().unwrap_or_default().into(),
-                                    title: data["title"].as_str().unwrap_or_default().into(),
-                                    content: data["content"].as_str().unwrap_or_default().into(),
-                                    icon,
-                                    timestamp: chrono::Local::now(),
-                                })
+                                AppEvent::Notification(decode_notification(data, &mut icons))
                             } else {
                                 AppEvent::IpcMessage(val)
                             };

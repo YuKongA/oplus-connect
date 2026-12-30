@@ -1,8 +1,10 @@
 use crate::RootView;
-use crate::i18n::{Language, LanguagePreference, Message};
+use crate::i18n::{Language, LanguagePreference, Locale, Message, tr};
 use crate::kms_settings::{self, ExitDirection};
 use crate::persisted::{self, ExpandCastSettings};
-use crate::state::{SettingsTab, SwitchSprings, TransitionSpeed, UiTransitions};
+use crate::state::{
+    BlockedNotificationApp, SettingsTab, SwitchSprings, TransitionSpeed, UiTransitions,
+};
 use crate::theme::{Theme, ThemeMode};
 use crate::views::SettingsControls;
 use crate::views::settings_view::SettingsView;
@@ -21,6 +23,11 @@ enum Save {
     Language(LanguagePreference),
     Theme(ThemeMode),
     DownloadDir(Option<String>),
+    NotificationBlocklist {
+        apps: Vec<BlockedNotificationApp>,
+        feedback_key: &'static str,
+        app_name: String,
+    },
     Cast {
         audio: bool,
         input: bool,
@@ -44,6 +51,7 @@ impl Save {
                 }
                 store.save_download_dir(dir.as_deref())
             }
+            Self::NotificationBlocklist { apps, .. } => store.save_notification_blocklist(apps),
             Self::Cast { audio, input, h265 } => store.save_cast_settings(*audio, *input, *h265),
         }
     }
@@ -90,6 +98,7 @@ pub(super) struct SettingsWriter {
     direction: Pending<ExitDirection>,
     language: Pending<LanguagePreference>,
     download_dir: Pending<Option<String>>,
+    blocklist: Pending<Vec<BlockedNotificationApp>>,
     cast_outstanding: usize,
 }
 
@@ -136,6 +145,7 @@ impl SettingsWriter {
                 direction: Pending::default(),
                 language: Pending::default(),
                 download_dir: Pending::default(),
+                blocklist: Pending::default(),
                 cast_outstanding: 0,
             },
             results,
@@ -149,6 +159,7 @@ impl SettingsWriter {
             Save::Language(value) => self.language.enqueue(*value),
             Save::Theme(_) => {}
             Save::DownloadDir(value) => self.download_dir.enqueue(value.clone()),
+            Save::NotificationBlocklist { apps, .. } => self.blocklist.enqueue(apps.clone()),
             Save::Cast { .. } => self.cast_outstanding += 1,
         }
         self.sender
@@ -160,6 +171,16 @@ impl SettingsWriter {
 
     pub(super) fn saving_download_dir(&self) -> bool {
         self.download_dir.latest.is_some()
+    }
+
+    pub(super) fn desired_blocklist(
+        &self,
+        saved: &[BlockedNotificationApp],
+    ) -> Vec<BlockedNotificationApp> {
+        self.blocklist
+            .latest
+            .clone()
+            .unwrap_or_else(|| saved.to_vec())
     }
 
     pub(super) fn desired_tablet(&self, saved: ExpandCastSettings) -> ExpandCastSettings {
@@ -597,6 +618,23 @@ impl RootView {
         cx.notify();
     }
 
+    pub(super) fn request_notification_blocklist(
+        &mut self,
+        next: Vec<BlockedNotificationApp>,
+        feedback_key: &'static str,
+        app_name: String,
+    ) {
+        let saved = self.state.notification_blocklist.clone();
+        if next == self.services.settings.desired_blocklist(&saved) {
+            return;
+        }
+        self.services.settings.submit(Save::NotificationBlocklist {
+            apps: next,
+            feedback_key,
+            app_name,
+        });
+    }
+
     fn settings_saved(&mut self, save: Save, result: io::Result<()>, cx: &mut Context<Self>) {
         match save {
             Save::Tablet(value) => {
@@ -666,6 +704,35 @@ impl RootView {
                 if latest {
                     // If the final save failed, apply the last successful one.
                     self.push_download_dir_to_daemon(cx);
+                }
+            }
+            Save::NotificationBlocklist {
+                apps,
+                feedback_key,
+                app_name,
+            } => {
+                let latest = self.services.settings.blocklist.complete();
+                match result {
+                    Ok(()) => {
+                        self.state.notification_blocklist = apps;
+                        self.state.blocked_icons.borrow_mut().clear();
+                        self.state.refresh_notification_visibility();
+                        if latest {
+                            self.sync_notification_blocklist_to_daemon(cx);
+                            self.toast(cx, tr!(Locale::current(cx), feedback_key, app = app_name));
+                        }
+                    }
+                    Err(error) if latest => {
+                        self.toast(
+                            cx,
+                            Message::with_detail(
+                                "settings.feedback.notification_blocklist_failed",
+                                error.to_string(),
+                            ),
+                        );
+                        self.sync_notification_blocklist_to_daemon(cx);
+                    }
+                    Err(_) => {}
                 }
             }
             Save::Cast { .. } => {

@@ -51,6 +51,18 @@ struct FileCancelReq {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NotificationBlocklistReq {
+    packages: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationDeleteReq {
+    key: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DownloadDirReq {
     download_dir: Option<String>,
 }
@@ -1181,14 +1193,94 @@ async fn handle_client(
             }
         },
         ("GET", "/notifications") => {
-            let notifs = state.notifications.read().await.clone();
+            // Return every stored notification, including blocked packages:
+            // the GUI filters locally so unblocking and stream reconnects keep
+            // the same restore semantics.
+            let notifs = state
+                .notifications
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let response = ApiResponse::success(serde_json::json!({
                 "notifications": notifs,
             }));
             (200, serde_json::to_string(&response).unwrap())
         }
+        ("POST", "/notifications/delete") => {
+            let request = match serde_json::from_str::<NotificationDeleteReq>(body) {
+                Ok(req)
+                    if !req.key.trim().is_empty()
+                        && req.key.len() <= 4096
+                        && !req.key.chars().any(char::is_control) =>
+                {
+                    req
+                }
+                _ => {
+                    let response = ApiResponse::error(400, "Malformed notification delete request");
+                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
+                        .await;
+                }
+            };
+            let removed = {
+                let mut notifs = state
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let before = notifs.len();
+                notifs.retain(|item| item.key != request.key);
+                before != notifs.len()
+            };
+            if removed {
+                #[cfg(any(unix, windows))]
+                crate::panta::close_desktop_notification(&request.key);
+            }
+            let response = ApiResponse::ok();
+            (200, serde_json::to_string(&response).unwrap())
+        }
+        ("POST", "/notifications/blocklist") => {
+            let request = match serde_json::from_str::<NotificationBlocklistReq>(body) {
+                Ok(req)
+                    if req.packages.len() <= 256
+                        && req.packages.iter().all(|pkg| {
+                            pkg.trim().len() <= 256 && !pkg.chars().any(char::is_control)
+                        }) =>
+                {
+                    req
+                }
+                _ => {
+                    let response =
+                        ApiResponse::error(400, "Malformed notification blocklist request");
+                    return write_response(&mut stream, 400, &serde_json::to_string(&response)?)
+                        .await;
+                }
+            };
+            let hidden = state.set_notification_blocklist(&request.packages);
+            for key in &hidden {
+                #[cfg(any(unix, windows))]
+                crate::panta::close_desktop_notification(key);
+            }
+            debug!(
+                "notification blocklist updated: {} packages, {} stored notifications hidden",
+                state.notification_blocklist().len(),
+                hidden.len()
+            );
+            let response = ApiResponse::success(serde_json::json!({
+                "packages": state.notification_blocklist(),
+            }));
+            (200, serde_json::to_string(&response).unwrap())
+        }
         ("POST", "/notifications/clear") => {
-            state.notifications.write().await.clear();
+            let keys: Vec<String> = {
+                let mut notifs = state
+                    .notifications
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                notifs.drain(..).map(|item| item.key).collect()
+            };
+            for key in &keys {
+                #[cfg(any(unix, windows))]
+                crate::panta::close_desktop_notification(key);
+            }
             let response = ApiResponse::ok();
             (200, serde_json::to_string(&response).unwrap())
         }
@@ -2071,6 +2163,184 @@ mod tests {
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
         assert_eq!(api.data.unwrap()["history"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn notification_blocklist_hides_and_delete_clears_stored() {
+        let rpc = RpcServer::start();
+        // Add then delete without waiting: the daemon must not hold the add in
+        // an asynchronous task after returning success for the delete.
+        let quick = serde_json::json!({
+            "event": "notification_callback",
+            "data": {
+                "key": "0|com.example.quick|1|null|1",
+                "pkg": "com.example.quick",
+                "label": "Quick",
+                "title": "Gone",
+                "content": "",
+                "timestamp": 1,
+            }
+        });
+        rpc.state.broadcast_event(&quick.to_string());
+        assert!(
+            rpc.state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|item| item.key == "0|com.example.quick|1|null|1"),
+            "notification add must be visible synchronously before the delete request"
+        );
+        let del = r#"{"key":"0|com.example.quick|1|null|1"}"#;
+        let req = format!(
+            "POST /notifications/delete HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            del.len(),
+            del
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 200);
+        let response = rpc.request(b"GET /notifications HTTP/1.1\r\n\r\n").await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            api.data.unwrap()["notifications"].as_array().unwrap().len(),
+            0
+        );
+
+        let add = serde_json::json!({
+            "event": "notification_callback",
+            "data": {
+                "key": "0|com.example.chat|1|null|10415",
+                "pkg": "com.example.chat",
+                "label": "Chat",
+                "title": "Hello",
+                "content": "World",
+                "timestamp": 1234,
+            }
+        });
+        rpc.state.broadcast_event(&add.to_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let block = r#"{"packages":["COM.Example.Chat"]}"#;
+        let req = format!(
+            "POST /notifications/blocklist HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            block.len(),
+            block
+        );
+        let response = rpc.request(req.as_bytes()).await;
+        assert_status(&response, 200);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            api.data.unwrap()["packages"],
+            serde_json::json!(["com.example.chat"])
+        );
+        assert_eq!(
+            rpc.state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+        assert!(rpc.state.notification_blocked("com.example.chat"));
+        let response = rpc.request(b"GET /notifications HTTP/1.1\r\n\r\n").await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            api.data.unwrap()["notifications"].as_array().unwrap().len(),
+            1
+        );
+
+        // Notifications arriving while blocked are stored hidden so
+        // unblocking can restore them.
+        let hidden = serde_json::json!({
+            "event": "notification_callback",
+            "data": {
+                "key": "0|com.example.chat|2|null|10415",
+                "pkg": "com.example.chat",
+                "label": "Chat",
+                "title": "Hidden",
+                "content": "While blocked",
+                "timestamp": 1235,
+            }
+        });
+        rpc.state.broadcast_event(&hidden.to_string());
+        {
+            let notifications = rpc
+                .state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(notifications.len(), 2);
+            assert!(
+                notifications
+                    .iter()
+                    .any(|item| item.key == "0|com.example.chat|2|null|10415")
+            );
+        }
+
+        let malformed = r#"{"packages":"not-an-array"}"#;
+        let req = format!(
+            "POST /notifications/blocklist HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            malformed.len(),
+            malformed
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 400);
+
+        let clear = r#"{"packages":[]}"#;
+        let req = format!(
+            "POST /notifications/blocklist HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            clear.len(),
+            clear
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 200);
+        assert!(!rpc.state.notification_blocked("com.example.chat"));
+        let response = rpc.request(b"GET /notifications HTTP/1.1\r\n\r\n").await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            api.data.unwrap()["notifications"].as_array().unwrap().len(),
+            2
+        );
+
+        let too_many = serde_json::json!({ "packages": vec!["a"; 257] }).to_string();
+        let req = format!(
+            "POST /notifications/blocklist HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            too_many.len(),
+            too_many
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 400);
+
+        let control = r#"{"packages":["bad\npkg"]}"#;
+        let req = format!(
+            "POST /notifications/blocklist HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            control.len(),
+            control
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 400);
+
+        let bad_delete = r#"{"key":""}"#;
+        let req = format!(
+            "POST /notifications/delete HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            bad_delete.len(),
+            bad_delete
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 400);
+
+        let delete = r#"{"key":"0|com.example.chat|1|null|10415"}"#;
+        let req = format!(
+            "POST /notifications/delete HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            delete.len(),
+            delete
+        );
+        assert_status(&rpc.request(req.as_bytes()).await, 200);
+        let response = rpc.request(b"GET /notifications HTTP/1.1\r\n\r\n").await;
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let api: ApiResponse<serde_json::Value> = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            api.data.unwrap()["notifications"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]
