@@ -48,7 +48,7 @@ impl NotificationIcon {
                 let height = u32::try_from(size.height.0).ok()?;
                 let bytes = self.image.as_bytes(0)?;
                 let mut rgba = Vec::with_capacity(bytes.len());
-                for pixel in bytes.chunks_exact(4) {
+                for pixel in bytes.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
                 }
                 let image = image::RgbaImage::from_raw(width, height, rgba)?;

@@ -330,15 +330,26 @@ pub enum AppEvent {
     DiscoveredDevices(Vec<DiscoveredDevice>),
     IpcMessage(serde_json::Value),
     Notification(NotificationRecord),
-    NotificationSnapshot(Vec<NotificationRecord>),
+    NotificationSnapshot {
+        records: Vec<NotificationRecord>,
+        requested_at: std::time::Instant,
+    },
     Transfer(FileTransferRecord),
-    TabletShareRequest { device: DeviceInfo, mode: u8 },
-    PhoneCastRequest { device: DeviceInfo },
+    TabletShareRequest {
+        device: DeviceInfo,
+        mode: u8,
+    },
+    PhoneCastRequest {
+        device: DeviceInfo,
+    },
     Toast(String),
     DaemonStartup(Result<(), String>),
     EventStreamConnected,
     EventStreamDisconnected,
-    CastChanged { generation: u64, event: CastEvent },
+    CastChanged {
+        generation: u64,
+        event: CastEvent,
+    },
 }
 
 pub struct AppState {
@@ -358,7 +369,7 @@ pub struct AppState {
     pub pending_notification_delete: Option<String>,
     pub blocked_apps_expanded: bool,
     pub blocked_icons: std::cell::RefCell<
-        std::collections::HashMap<String, Option<std::sync::Arc<crate::icons::NotificationIcon>>>,
+        std::collections::HashMap<String, std::sync::Arc<crate::icons::NotificationIcon>>,
     >,
     pub(crate) transfers: TransferLog,
     pub(crate) transfer_filter: FileTransferFilter,

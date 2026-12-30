@@ -43,8 +43,8 @@ const MAX_NOTIFICATION_TOMBSTONES: usize = 256;
 pub(super) struct NotificationActions {
     pending: std::collections::VecDeque<NotificationAction>,
     in_flight: Option<NotificationAction>,
-    deleted_tombstones: std::collections::VecDeque<String>,
-    cleared_tombstone: bool,
+    deleted_tombstones: std::collections::VecDeque<(String, Instant)>,
+    cleared_at: Option<Instant>,
 }
 
 impl NotificationActions {
@@ -84,26 +84,30 @@ impl NotificationActions {
         Some(action)
     }
 
-    fn remember_deleted(&mut self, key: String) {
-        if self
+    fn remember_deleted(&mut self, key: String, completed_at: Instant) {
+        if let Some((_, existing_at)) = self
             .deleted_tombstones
-            .iter()
-            .any(|existing| existing == &key)
+            .iter_mut()
+            .find(|(existing, _)| existing == &key)
         {
+            *existing_at = (*existing_at).max(completed_at);
             return;
         }
         if self.deleted_tombstones.len() >= MAX_NOTIFICATION_TOMBSTONES {
             self.deleted_tombstones.pop_front();
         }
-        self.deleted_tombstones.push_back(key);
+        self.deleted_tombstones.push_back((key, completed_at));
     }
 
-    pub(super) fn succeeded(&mut self, action: NotificationAction) {
+    pub(super) fn succeeded(&mut self, action: NotificationAction, completed_at: Instant) {
         self.in_flight = None;
         match action {
-            NotificationAction::Delete(key) => self.remember_deleted(key),
+            NotificationAction::Delete(key) => self.remember_deleted(key, completed_at),
             NotificationAction::Clear => {
-                self.cleared_tombstone = true;
+                self.cleared_at = Some(
+                    self.cleared_at
+                        .map_or(completed_at, |prev| prev.max(completed_at)),
+                );
                 self.deleted_tombstones.clear();
             }
         }
@@ -142,27 +146,38 @@ impl NotificationActions {
                 .any(|action| Self::action_skips(action, key))
     }
 
-    pub(super) fn should_skip_replay(&self, key: &str) -> bool {
-        self.cleared_tombstone
-            || self.deleted_tombstones.iter().any(|deleted| deleted == key)
+    pub(super) fn should_skip_replay(&self, key: &str, snapshot_requested_at: Instant) -> bool {
+        self.cleared_at
+            .is_some_and(|completed_at| snapshot_requested_at <= completed_at)
+            || self
+                .deleted_tombstones
+                .iter()
+                .any(|(deleted, completed_at)| {
+                    deleted == key && snapshot_requested_at <= *completed_at
+                })
             || self.has_pending_skip(key)
     }
 
-    /// Snapshot confirms which keys the daemon still stores. Completed delete
-    /// tombstones disappear once absent, and the Clear marker has done its job
-    /// once one snapshot has been filtered.
-    pub(super) fn confirm_snapshot(&mut self, keys: &[String]) {
+    /// A snapshot requested after a delete/clear completed proves the daemon
+    /// already applied it, so older completed tombstones are no longer needed.
+    pub(super) fn confirm_snapshot(&mut self, snapshot_requested_at: Instant) {
         self.deleted_tombstones
-            .retain(|deleted| keys.iter().any(|key| key == deleted));
-        self.cleared_tombstone = false;
+            .retain(|(_, completed_at)| snapshot_requested_at <= *completed_at);
+        if self
+            .cleared_at
+            .is_some_and(|completed_at| snapshot_requested_at > completed_at)
+        {
+            self.cleared_at = None;
+        }
     }
 
     /// A live notification from the phone proves the stream moved past the
     /// cleared/deleted moment; drop the completed tombstone so it cannot block
     /// same-key updates forever.
     pub(super) fn expire_live_tombstone(&mut self, key: &str) {
-        self.deleted_tombstones.retain(|deleted| deleted != key);
-        self.cleared_tombstone = false;
+        self.deleted_tombstones
+            .retain(|(deleted, _)| deleted != key);
+        self.cleared_at = None;
     }
 
     /// A live notification is only dropped while its delete/clear RPC is still
@@ -270,7 +285,7 @@ impl RootView {
     /// One request is in flight at a time so daemon state always converges on
     /// the latest GUI snapshot instead of racing older blocklist posts.
     pub(super) fn flush_blocklist_sync(&mut self, cx: &mut Context<Self>) {
-        if self.blocklist_sync_in_flight {
+        if !self.state.daemon_running || self.blocklist_sync_in_flight {
             return;
         }
         let Some(packages) = self.blocklist_sync_pending.take() else {
@@ -347,17 +362,18 @@ impl RootView {
     pub(super) fn handle_notification_snapshot(
         &mut self,
         records: Vec<NotificationRecord>,
+        requested_at: Instant,
         cx: &mut Context<Self>,
     ) -> bool {
-        let keys: Vec<String> = records
-            .iter()
-            .map(|record| record.key.to_string())
-            .collect();
         let mut changed = false;
         for record in records {
             // A failed delete/clear may still be queued when the event stream
-            // reconnects and replays the daemon snapshot.
-            if self.notification_actions.should_skip_replay(&record.key) {
+            // reconnects and replays the daemon snapshot, or this snapshot may
+            // have been fetched before a recent delete/clear finished.
+            if self
+                .notification_actions
+                .should_skip_replay(&record.key, requested_at)
+            {
                 continue;
             }
             if let Some(icon) = &record.icon {
@@ -366,7 +382,7 @@ impl RootView {
             self.state.add_notification_record(record);
             changed = true;
         }
-        self.notification_actions.confirm_snapshot(&keys);
+        self.notification_actions.confirm_snapshot(requested_at);
         changed
     }
 
@@ -377,6 +393,9 @@ impl RootView {
     }
 
     pub(super) fn flush_notification_actions(&mut self, cx: &mut Context<Self>) {
+        if !self.state.daemon_running {
+            return;
+        }
         let Some(action) = self.notification_actions.start_next() else {
             return;
         };
@@ -398,7 +417,7 @@ impl RootView {
                 .and_then(|result| result);
             let _ = this.update(app, |view, cx| match result {
                 Ok(()) => {
-                    view.notification_actions.succeeded(action);
+                    view.notification_actions.succeeded(action, Instant::now());
                     if view.notification_actions.has_pending() {
                         view.notification_action_retry.arm();
                         view.flush_notification_actions(cx);
@@ -459,6 +478,7 @@ mod tests {
     #[test]
     fn notification_actions_serialize_and_clear_subsumes_queued_deletes() {
         let mut actions = NotificationActions::default();
+        let now = Instant::now();
         actions.push(NotificationAction::Delete("a".into()));
         actions.push(NotificationAction::Delete("a".into()));
         actions.push(NotificationAction::Delete("b".into()));
@@ -467,80 +487,96 @@ mod tests {
         let action = actions.start_next().unwrap();
         assert_eq!(action, NotificationAction::Clear);
         assert_eq!(actions.start_next(), None);
-        actions.succeeded(action);
+        actions.succeeded(action, now);
         let action = actions.start_next().unwrap();
         assert_eq!(action, NotificationAction::Delete("c".into()));
-        actions.succeeded(action);
+        actions.succeeded(action, now);
         assert!(!actions.has_pending());
     }
 
     #[test]
-    fn replay_skips_pending_deletes_and_clears_until_confirmed() {
+    fn replay_skips_stale_snapshots_but_accepts_newer_reconnect_snapshots() {
         let mut actions = NotificationActions::default();
-        actions.push(NotificationAction::Delete("a".into()));
-        assert!(actions.should_skip_replay("a"));
-        assert!(!actions.should_skip_replay("b"));
-        let action = actions.start_next().unwrap();
-        assert!(actions.should_skip_replay("a"));
-        actions.failed(action);
-        assert!(actions.should_skip_replay("a"));
-        let action = actions.start_next().unwrap();
-        actions.succeeded(action);
-        assert!(actions.should_skip_replay("a"));
-        actions.confirm_snapshot(&["a".into()]);
-        assert!(actions.should_skip_replay("a"));
-        actions.confirm_snapshot(&[]);
-        assert!(!actions.should_skip_replay("a"));
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(10);
+        let t2 = t1 + Duration::from_millis(10);
 
+        actions.push(NotificationAction::Delete("a".into()));
+        assert!(actions.should_skip_replay("a", t2));
+        assert!(!actions.should_skip_replay("b", t2));
+        let action = actions.start_next().unwrap();
+        assert!(actions.should_skip_replay("a", t2));
+        actions.failed(action);
+        assert!(actions.should_skip_replay("a", t2));
+        let action = actions.start_next().unwrap();
+        actions.succeeded(action, t1);
+        // A snapshot fetched before the delete completed is skipped, while a
+        // later reconnect snapshot containing the same reused key is accepted.
+        assert!(actions.should_skip_replay("a", t0));
+        assert!(actions.should_skip_replay("a", t1));
+        assert!(!actions.should_skip_replay("a", t2));
+        actions.confirm_snapshot(t0);
+        assert!(actions.should_skip_replay("a", t1));
+        actions.confirm_snapshot(t2);
+        assert!(!actions.should_skip_replay("a", t1));
+
+        let t3 = t2 + Duration::from_millis(10);
+        let t4 = t3 + Duration::from_millis(10);
         actions.push(NotificationAction::Delete("b".into()));
         actions.push(NotificationAction::Clear);
-        assert!(actions.should_skip_replay("anything"));
+        assert!(actions.should_skip_replay("anything", t4));
         let action = actions.start_next().unwrap();
-        assert!(actions.should_skip_replay("anything"));
+        assert!(actions.should_skip_replay("anything", t4));
         actions.failed(action);
-        assert!(actions.should_skip_replay("anything"));
+        assert!(actions.should_skip_replay("anything", t4));
         let action = actions.start_next().unwrap();
-        actions.succeeded(action);
-        assert!(actions.should_skip_replay("anything"));
-        actions.confirm_snapshot(&[]);
-        assert!(!actions.should_skip_replay("anything"));
+        actions.succeeded(action, t3);
+        // Stale pre-clear snapshot is filtered; post-clear reconnect snapshot
+        // with new notifications arriving while disconnected is accepted.
+        assert!(actions.should_skip_replay("anything", t2));
+        assert!(actions.should_skip_replay("anything", t3));
+        assert!(!actions.should_skip_replay("new-after-clear", t4));
+        actions.confirm_snapshot(t4);
+        assert!(!actions.should_skip_replay("anything", t3));
     }
 
     #[test]
     fn completed_tombstones_do_not_swallow_live_notifications() {
         let mut actions = NotificationActions::default();
+        let now = Instant::now();
         actions.push(NotificationAction::Delete("a".into()));
         let action = actions.start_next().unwrap();
-        actions.succeeded(action);
-        assert!(actions.should_skip_replay("a"));
+        actions.succeeded(action, now);
+        assert!(actions.should_skip_replay("a", now));
         assert!(!actions.skip_live_notification("a"));
-        assert!(!actions.should_skip_replay("a"));
+        assert!(!actions.should_skip_replay("a", now));
 
         actions.push(NotificationAction::Clear);
         let action = actions.start_next().unwrap();
-        actions.succeeded(action);
-        assert!(actions.should_skip_replay("anything"));
+        actions.succeeded(action, now);
+        assert!(actions.should_skip_replay("anything", now));
         assert!(!actions.skip_live_notification("new-key"));
-        assert!(!actions.should_skip_replay("anything"));
+        assert!(!actions.should_skip_replay("anything", now));
 
         actions.push(NotificationAction::Delete("b".into()));
         let action = actions.start_next().unwrap();
         assert!(actions.skip_live_notification("b"));
-        assert!(actions.should_skip_replay("b"));
+        assert!(actions.should_skip_replay("b", now));
         actions.failed(action);
     }
 
     #[test]
     fn delete_tombstones_are_bounded_to_256_keys() {
         let mut actions = NotificationActions::default();
+        let now = Instant::now();
         for i in 0..300 {
             actions.push(NotificationAction::Delete(format!("k{i}")));
             let action = actions.start_next().unwrap();
-            actions.succeeded(action);
+            actions.succeeded(action, now);
         }
-        assert!(!actions.should_skip_replay("k0"));
-        assert!(!actions.should_skip_replay("k43"));
-        assert!(actions.should_skip_replay("k44"));
-        assert!(actions.should_skip_replay("k299"));
+        assert!(!actions.should_skip_replay("k0", now));
+        assert!(!actions.should_skip_replay("k43", now));
+        assert!(actions.should_skip_replay("k44", now));
+        assert!(actions.should_skip_replay("k299", now));
     }
 }

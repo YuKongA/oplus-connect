@@ -246,6 +246,10 @@ impl RootView {
                     self.state.download_dir = None;
                     if running {
                         self.sync_notification_blocklist_to_daemon(cx);
+                        if self.notification_actions.has_pending() {
+                            self.notification_action_retry.arm();
+                            self.flush_notification_actions(cx);
+                        }
                     }
                     changed = true;
                 }
@@ -387,9 +391,10 @@ impl RootView {
                 true
             }
             AppEvent::Notification(record) => self.handle_notification(record, cx),
-            AppEvent::NotificationSnapshot(records) => {
-                self.handle_notification_snapshot(records, cx)
-            }
+            AppEvent::NotificationSnapshot {
+                records,
+                requested_at,
+            } => self.handle_notification_snapshot(records, requested_at, cx),
             AppEvent::Transfer(record) => {
                 self.update_transfers(cx, |log, notify| log.apply_event(record, notify));
                 false

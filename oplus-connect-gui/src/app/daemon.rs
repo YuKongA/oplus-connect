@@ -177,6 +177,7 @@ pub(super) fn start_event_stream_listener(
                     // Phone notifications usually arrive before this stream
                     // connects; load the daemon's stored snapshot first, then
                     // replay buffered live events in order.
+                    let requested_at = Instant::now();
                     match DaemonClient::new().get_notifications().await {
                         Ok(stored) => {
                             info!("Loaded {} stored notifications from daemon", stored.len());
@@ -187,11 +188,13 @@ pub(super) fn start_event_stream_listener(
                                 .rev()
                                 .map(|item| decode_notification(&item, &mut icons))
                                 .collect();
-                            if !records.is_empty()
-                                && tx
-                                    .send(AppEvent::NotificationSnapshot(records))
-                                    .await
-                                    .is_err()
+                            if tx
+                                .send(AppEvent::NotificationSnapshot {
+                                    records,
+                                    requested_at,
+                                })
+                                .await
+                                .is_err()
                             {
                                 return;
                             }

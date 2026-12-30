@@ -897,15 +897,16 @@ mod tests {
         state.broadcast_event(&notif_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let notifs = state
-            .notifications
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        assert_eq!(notifs.len(), 1);
-        assert_eq!(notifs[0].key, "test_notif_1");
-        assert_eq!(notifs[0].title, "Hello");
-        assert_eq!(notifs[0].content, "World");
-        drop(notifs);
+        {
+            let notifs = state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(notifs.len(), 1);
+            assert_eq!(notifs[0].key, "test_notif_1");
+            assert_eq!(notifs[0].title, "Hello");
+            assert_eq!(notifs[0].content, "World");
+        }
 
         let del_evt = serde_json::json!({
             "event": "notification_deleted",

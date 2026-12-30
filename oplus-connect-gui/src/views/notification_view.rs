@@ -19,24 +19,28 @@ fn blocked_app_icon(
     cx: &mut Context<crate::RootView>,
 ) -> Option<std::sync::Arc<crate::icons::NotificationIcon>> {
     if let Some(cached) = state.blocked_icons.borrow().get(&app.package) {
-        return cached.clone();
+        return Some(cached.clone());
     }
-    let icon = if let Some(encoded) = app.icon.as_deref() {
-        crate::icons::NotificationIcons::default().decode(encoded)
-    } else {
-        state
-            .notification_history
-            .iter()
-            .find(|record| record.icon.is_some() && record.pkg.eq_ignore_ascii_case(&app.package))
-            .and_then(|record| record.icon.clone())
-    };
+    let icon = app
+        .icon
+        .as_deref()
+        .and_then(|encoded| crate::icons::NotificationIcons::default().decode(encoded))
+        .or_else(|| {
+            state
+                .notification_history
+                .iter()
+                .find(|record| {
+                    record.icon.is_some() && record.pkg.eq_ignore_ascii_case(&app.package)
+                })
+                .and_then(|record| record.icon.clone())
+        });
     if let Some(icon) = &icon {
         icon.attach(cx);
         // Do not cache a miss: a later notification may supply the icon.
         state
             .blocked_icons
             .borrow_mut()
-            .insert(app.package.clone(), Some(icon.clone()));
+            .insert(app.package.clone(), icon.clone());
     }
     icon
 }
