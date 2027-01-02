@@ -216,6 +216,7 @@ DBS 外层 JSON envelope 包含 `dbs_msg_topic`（`dbs_topic_name`、`dbs_topic_
 
 #### 媒体栈与反控
 - **WebRTC 与 SDP 约束**：Linux 与 macOS 共用纯 Rust `str0m`（单线程驱动、单次变更排空不变量）。视频 peer 仅协商视频（H.264 PT 100 `profile-level-id=42e01f` 或 H.265 PT 35 `tx-mode=SRST`）与 `OdmfDataChannel`；音频 peer 仅协商 Opus PT 111（`minptime=10;sr=48000;stereo=1;useinbandfec=0`）。外发 offer 端口归一化为 `9`，保持引擎原始 `a=mid`，offer 必须排在 ICE candidate 之前，candidate 内层 JSON 须携带 `id`（实际 mid）与 `label`（索引）。
+- **媒体启动协商**：收到视频 peer 的文本 `{"COMMAND":"interaction"}` 后，PC 在自己创建的 `OdmfDataChannel` 上回复文本 `SET_PARAMETER`（1080×2376 @ 60 fps，`foldRotatesWithContent:false`、`rotatesWithContent:true`）。这一步独立于 TCP `/cast/configure`。
 - **解码与播放**：
   - **Linux**：FFmpeg `libavcodec`（优先 VA-API 硬解，失败回退单切片软件解码）+ `libswscale` 缩放至 BGRA（长边上限 1560）+ `libopus` 解码经原生 PipeWire `pw_stream` 播放（上限 150 ms 环形缓冲）。
   - **macOS 14+**：`VideoToolbox` 硬件解码与缩放 + `AudioToolbox` 原生 Opus 播放。

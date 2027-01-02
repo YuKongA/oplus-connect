@@ -3,8 +3,8 @@
 //! resolution.
 use crate::cast_input::{ControlPermission, InputFrame, InputPermit};
 use crate::cast_media::{
-    CastPeerRole, FrameSender, MediaCommand, MediaEvent, MediaInput, MediaReceiver, ReceiverConfig,
-    SignalingMessage, probe_config, spawn_receiver,
+    CAST_VIDEO_FPS, CAST_VIDEO_WIDTH, CastPeerRole, FrameSender, MediaCommand, MediaEvent,
+    MediaInput, MediaReceiver, ReceiverConfig, SignalingMessage, probe_config, spawn_receiver,
 };
 use crate::client::{CastRequestRejected, DaemonClient};
 use crate::diagnostic::{self, LocalizedContext};
@@ -620,7 +620,9 @@ async fn pump_peer(
                 &json!({"cmd":"send","codec":codec,"type":"pc_codec"}),
             )
             .await?;
-        client.cast_configure(device_id, id, 1080, 60).await?;
+        client
+            .cast_configure(device_id, id, CAST_VIDEO_WIDTH, CAST_VIDEO_FPS)
+            .await?;
     }
     let mut last_dimensions = None;
     let mut last_input_status = PeerInputStatus::default();

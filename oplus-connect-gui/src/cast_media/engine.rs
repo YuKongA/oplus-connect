@@ -4,9 +4,9 @@ use super::linux::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 #[cfg(target_os = "macos")]
 use super::macos::{OpusAudioPlayer, VideoCodec, VideoDecoder};
 use super::{
-    CastPeerRole, DESCRIPTION_TIMEOUT, FrameSender, MAX_PENDING_ICE, MediaCommand, MediaEvent,
-    MediaInput, PeerFrames, ReceiverConfig, ReceiverStatus, SharedStatus, SignalingMessage,
-    flush_pending_ice, normalize_offer, offer_mids,
+    CAST_VIDEO_FPS, CAST_VIDEO_WIDTH, CastPeerRole, DESCRIPTION_TIMEOUT, FrameSender,
+    MAX_PENDING_ICE, MediaCommand, MediaEvent, MediaInput, PeerFrames, ReceiverConfig,
+    ReceiverStatus, SharedStatus, SignalingMessage, flush_pending_ice, normalize_offer, offer_mids,
 };
 use crate::cast_input::{
     InputFrame, InputPermit, InputRouter, InputWrite, KEYCODE_WAKE_LOCK_SCREEN, LOCK_DISPLAY,
@@ -16,6 +16,7 @@ use crate::webrtc_net::{
     BoundSocket, bind_udp_sockets, parse_remote_candidate, poll_readable_socket,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::ErrorKind,
@@ -30,7 +31,7 @@ use std::{
 use str0m::{
     Candidate, Event, IceConnectionState, Input, Output, Rtc,
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
-    channel::ChannelId,
+    channel::{ChannelData, ChannelId},
     media::{Direction, KeyframeRequestKind, MediaKind, Pt},
     net::{Protocol, Receive},
     rtp::Extension,
@@ -450,6 +451,32 @@ fn write_input(rtc: &mut Rtc, cid: ChannelId, frame: InputFrame, millis: u64) ->
     Ok(())
 }
 
+fn is_sink_interaction(data: &ChannelData) -> bool {
+    !data.binary
+        && serde_json::from_slice::<Value>(&data.data)
+            .is_ok_and(|message| message["COMMAND"] == "interaction")
+}
+
+fn write_sink_parameters(rtc: &mut Rtc, local_channel: ChannelId) -> Result<bool> {
+    let Some(mut channel) = rtc.channel(local_channel) else {
+        return Ok(false);
+    };
+    // The DataChannel consult needs a concrete portrait size; the TCP
+    // height=0 request is a separate negotiation.
+    let message = json!({
+        "COMMAND":"SET_PARAMETER",
+        "width":CAST_VIDEO_WIDTH,
+        "height":2376,
+        "fps":CAST_VIDEO_FPS,
+        "foldRotatesWithContent":false,
+        "rotatesWithContent":true,
+    });
+    if !channel.write(false, message.to_string().as_bytes())? {
+        bail!("cast media consult data channel send buffer full");
+    }
+    Ok(true)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DrainStep {
     Finished,
@@ -605,19 +632,17 @@ fn run_pipeline(
         bail!("cast media peer configured with neither video nor audio");
     }
 
-    let (offer, pending_offer, video_mid, audio_mid) = {
+    let (offer, pending_offer, video_mid, audio_mid, local_channel) = {
         let mut sdp = rtc.sdp_api();
         let video_mid = wants_video
             .then(|| sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
         let audio_mid = wants_audio
             .then(|| sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
-        if wants_video {
-            let _dc = sdp.add_channel("OdmfDataChannel".into());
-        }
+        let local_channel = wants_video.then(|| sdp.add_channel("OdmfDataChannel".into()));
         let (offer, pending) = sdp
             .apply()
             .ok_or_else(|| anyhow!("str0m failed to produce initial SDP offer"))?;
-        (offer, pending, video_mid, audio_mid)
+        (offer, pending, video_mid, audio_mid, local_channel)
     };
 
     let offer_sdp = normalize_str0m_offer(&offer.to_sdp_string());
@@ -655,6 +680,7 @@ fn run_pipeline(
     let mut remote_ice_pending: VecDeque<String> = VecDeque::with_capacity(MAX_PENDING_ICE);
     let mut pending_dc_writes = PendingDcWrites::default();
     let mut data_channel: Option<ChannelId> = None;
+    let mut sink_consult_pending = false;
     let video_decoder = if wants_video {
         Some(VideoDecodeWorker::spawn(
             if config.h265_enabled {
@@ -719,11 +745,17 @@ fn run_pipeline(
                         // releases written by a pause just before a local stop.
                         pending_dc_writes.buffered = false;
                     }
+                    Event::ChannelData(data) if wants_video && is_sink_interaction(&data) => {
+                        tracing::info!(channel = ?data.id, "cast media received interaction request");
+                        sink_consult_pending = true;
+                    }
                     Event::MediaData(media) if !stop.load(Ordering::Acquire) => {
                         if let (Some(vmid), Some(decoder)) = (video_mid, video_decoder.as_ref())
                             && media.mid == vmid
                         {
-                            status.frames_received.fetch_add(1, Ordering::Relaxed);
+                            if status.frames_received.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::info!("cast media received first video frame");
+                            }
                             status.video_pad_seen.store(true, Ordering::Release);
                             if !media.contiguous {
                                 decoder.request_pli();
@@ -844,6 +876,16 @@ fn run_pipeline(
             && let Some(cand) = parse_remote_candidate(&candidate)
         {
             rtc.add_remote_candidate(cand);
+            continue;
+        }
+
+        // Reply on our own channel, even if the request arrived before it opened.
+        if sink_consult_pending
+            && let Some(cid) = local_channel
+            && write_sink_parameters(&mut rtc, cid)?
+        {
+            tracing::info!(channel = ?cid, "cast media sent SET_PARAMETER on DataChannel");
+            sink_consult_pending = false;
             continue;
         }
 
@@ -1266,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn str0m_loopback_opens_datachannel_and_delivers_binary_input() {
+    fn str0m_loopback_replies_to_interaction_on_the_pc_channel() {
         use std::net::SocketAddr;
 
         let now = Instant::now();
@@ -1284,71 +1326,75 @@ mod tests {
         client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
         phone.add_local_candidate(Candidate::host(phone_addr, Protocol::Udp).unwrap());
 
-        let (offer, pending) = {
+        let (offer, pending, client_dc) = {
             let mut sdp = client.sdp_api();
             let _v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
             let _a = sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-            let _dc = sdp.add_channel("data".into());
-            sdp.apply().unwrap()
+            let dc = sdp.add_channel("data".into());
+            let (offer, pending) = sdp.apply().unwrap();
+            (offer, pending, dc)
         };
         let normalized_offer = normalize_offer(&offer.to_sdp_string());
         let remote_offer = SdpOffer::from_sdp_string(&normalized_offer).unwrap();
         let answer = phone.sdp_api().accept_offer(remote_offer).unwrap();
         client.sdp_api().accept_answer(pending, answer).unwrap();
+        let phone_dc = phone
+            .direct_api()
+            .create_data_channel(str0m::channel::ChannelConfig {
+                label: "phone".into(),
+                ..Default::default()
+            });
+        assert!(!write_sink_parameters(&mut client, client_dc).unwrap());
 
         fn drain(
             rtc: &mut Rtc,
             out: &mut VecDeque<str0m::net::Transmit>,
-            dc: &mut Option<ChannelId>,
-            received: &mut Option<Vec<u8>>,
+            received: &mut Vec<ChannelData>,
         ) {
             loop {
                 match rtc.poll_output().unwrap() {
                     Output::Timeout(_) => break,
                     Output::Transmit(tx) => out.push_back(tx),
-                    Output::Event(Event::ChannelOpen(cid, _)) => *dc = Some(cid),
-                    Output::Event(Event::ChannelData(data)) => *received = Some(data.data),
+                    Output::Event(Event::ChannelData(data)) => received.push(data),
                     Output::Event(_) => {}
                 }
             }
         }
 
         let mut t = now;
-        let mut client_dc = None;
-        let mut phone_dc = None;
-        let mut client_received = None;
-        let mut sent = false;
-        let mut received_payload: Option<Vec<u8>> = None;
+        let mut client_received = Vec::new();
+        let mut phone_received = Vec::new();
+        let mut request_sent = false;
+        let mut consult_pending = false;
+        let mut replied = false;
         let payload = b"oplus-cast-input-frame";
         let mut to_phone = VecDeque::new();
         let mut to_client = VecDeque::new();
 
         for _ in 0..200 {
-            drain(
-                &mut client,
-                &mut to_phone,
-                &mut client_dc,
-                &mut client_received,
-            );
-            drain(
-                &mut phone,
-                &mut to_client,
-                &mut phone_dc,
-                &mut received_payload,
-            );
+            drain(&mut client, &mut to_phone, &mut client_received);
+            drain(&mut phone, &mut to_client, &mut phone_received);
 
-            if !sent
-                && let Some(cid) = client_dc
-                && let Some(mut ch) = client.channel(cid)
-            {
-                ch.write(true, payload).unwrap();
-                sent = true;
-                drain(
-                    &mut client,
-                    &mut to_phone,
-                    &mut client_dc,
-                    &mut client_received,
+            if !request_sent && let Some(mut ch) = phone.channel(phone_dc) {
+                assert!(ch.write(false, br#"{"COMMAND":"interaction"}"#).unwrap());
+                request_sent = true;
+                drain(&mut phone, &mut to_client, &mut phone_received);
+            }
+            consult_pending |= client_received
+                .drain(..)
+                .any(|data| is_sink_interaction(&data));
+            if consult_pending && write_sink_parameters(&mut client, client_dc).unwrap() {
+                consult_pending = false;
+                replied = true;
+                drain(&mut client, &mut to_phone, &mut client_received);
+                assert!(
+                    client
+                        .channel(client_dc)
+                        .unwrap()
+                        .write(true, payload)
+                        .unwrap()
                 );
+                drain(&mut client, &mut to_phone, &mut client_received);
             }
 
             while let Some(tx) = to_phone.pop_front() {
@@ -1359,12 +1405,7 @@ mod tests {
                     contents: (&*tx.contents).try_into().unwrap(),
                 };
                 phone.handle_input(Input::Receive(t, recv)).unwrap();
-                drain(
-                    &mut phone,
-                    &mut to_client,
-                    &mut phone_dc,
-                    &mut received_payload,
-                );
+                drain(&mut phone, &mut to_client, &mut phone_received);
             }
 
             while let Some(tx) = to_client.pop_front() {
@@ -1375,15 +1416,10 @@ mod tests {
                     contents: (&*tx.contents).try_into().unwrap(),
                 };
                 client.handle_input(Input::Receive(t, recv)).unwrap();
-                drain(
-                    &mut client,
-                    &mut to_phone,
-                    &mut client_dc,
-                    &mut client_received,
-                );
+                drain(&mut client, &mut to_phone, &mut client_received);
             }
 
-            if received_payload.is_some() {
+            if phone_received.len() >= 2 {
                 break;
             }
             t += Duration::from_millis(10);
@@ -1391,8 +1427,43 @@ mod tests {
             phone.handle_input(Input::Timeout(t)).unwrap();
         }
 
-        assert!(client_dc.is_some(), "DataChannel never opened");
-        assert_eq!(received_payload.as_deref(), Some(payload.as_slice()));
+        assert!(replied, "PC did not answer the interaction");
+        let [consult, input] = phone_received.as_slice() else {
+            panic!("expected a text consult and a binary input frame");
+        };
+        assert_ne!(consult.id, phone_dc);
+        assert!(!consult.binary);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&consult.data).unwrap(),
+            json!({
+                "COMMAND":"SET_PARAMETER", "width":1080, "height":2376, "fps":60,
+                "foldRotatesWithContent":false, "rotatesWithContent":true,
+            })
+        );
+        assert_eq!(input.id, consult.id);
+        assert!(input.binary);
+        assert_eq!(input.data.as_slice(), payload);
+    }
+
+    #[test]
+    fn sink_consult_ignores_binary_and_unrelated_messages() {
+        let mut rtc = build_rtc(&ReceiverConfig::default(), Instant::now()).unwrap();
+        let id = rtc.sdp_api().add_channel("test".into());
+        for (binary, payload) in [
+            (true, r#"{"COMMAND":"interaction"}"#),
+            (
+                false,
+                r#"{"COMMAND":"SET_PARAMETER","value":"interaction"}"#,
+            ),
+            (false, r#""interaction""#),
+            (false, "not JSON"),
+        ] {
+            assert!(!is_sink_interaction(&ChannelData {
+                id,
+                binary,
+                data: payload.as_bytes().to_vec(),
+            }));
+        }
     }
 
     #[test]
