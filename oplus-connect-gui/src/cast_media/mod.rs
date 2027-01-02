@@ -64,6 +64,9 @@ pub struct ReceiverConfig {
     pub role: CastPeerRole,
 }
 
+pub(crate) const CAST_VIDEO_WIDTH: u32 = 1080;
+pub(crate) const CAST_VIDEO_FPS: u32 = 60;
+
 impl Default for ReceiverConfig {
     fn default() -> Self {
         Self {
